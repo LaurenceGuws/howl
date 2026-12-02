@@ -1,7 +1,7 @@
 //! Black-box proofs of the actual optional opaque owner, without Render access.
 const std = @import("std");
 const output = @import("howl_vt_output");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const a = std.testing.allocator;
 
 fn font(size: u16) !*text.FontSet {

@@ -226,21 +226,21 @@ pub fn build(b: *std.Build) void {
 /// Plain VT construction never calls this factory or acquires a Text dependency.
 pub fn addOutputModules(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, vt: *std.Build.Module, text: *std.Build.Module, commands: *std.Build.Module, limits: *std.Build.Module) struct { owner: *std.Build.Module, cache: *std.Build.Module, testing: *std.Build.Module, glyphs: *std.Build.Module, support: *std.Build.Module } {
     const cache = b.createModule(.{ .root_source_file = package_root.path(b, "src/output/glyph_cache.zig"), .target = target, .optimize = optimize });
-    cache.addImport("howl_text", text);
+    cache.addImport("wattle_text", text);
     cache.addImport("limits", limits);
     const support = b.createModule(.{ .root_source_file = package_root.path(b, "src/output/text_support.zig"), .target = target, .optimize = optimize });
-    support.addImport("howl_text", text);
+    support.addImport("wattle_text", text);
     support.addImport("glyph_cache", cache);
     support.addImport("frame", commands);
     const glyphs = b.createModule(.{ .root_source_file = package_root.path(b, "src/output/glyph_rows.zig"), .target = target, .optimize = optimize });
     glyphs.addImport("howl_vt", vt);
-    glyphs.addImport("howl_text", text);
+    glyphs.addImport("wattle_text", text);
     glyphs.addImport("glyph_cache", cache);
     glyphs.addImport("frame", commands);
     glyphs.addImport("limits", limits);
     const state = b.createModule(.{ .root_source_file = package_root.path(b, "src/output/state.zig"), .target = target, .optimize = optimize });
     state.addImport("howl_vt", vt);
-    state.addImport("howl_text", text);
+    state.addImport("wattle_text", text);
     state.addImport("glyph_cache", cache);
     state.addImport("frame", commands);
     state.addImport("limits", limits);
@@ -250,7 +250,7 @@ pub fn addOutputModules(b: *std.Build, package_root: std.Build.LazyPath, target:
     owner.addImport("output_state", state);
     owner.addImport("text_support", support);
     owner.addImport("howl_vt", vt);
-    owner.addImport("howl_text", text);
+    owner.addImport("wattle_text", text);
     owner.addImport("glyph_cache", cache);
     owner.addImport("frame", commands);
     owner.addImport("limits", limits);

@@ -3,7 +3,7 @@
 const std = @import("std");
 const c = @import("desktop");
 const output = @import("howl_vt_output");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 
 const buckets_per_style = 2;
 const bucket_count = 4 * buckets_per_style;

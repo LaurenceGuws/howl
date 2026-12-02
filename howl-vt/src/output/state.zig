@@ -9,7 +9,7 @@
 //! Feed uses whole-slice VT.feed, not app service-boundary consumed-tail handling.
 const std = @import("std");
 const VT = @import("howl_vt").Terminal;
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const cache = @import("glyph_cache");
 const frame = @import("frame");
 const support = @import("text_support");

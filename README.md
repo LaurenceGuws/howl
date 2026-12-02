@@ -7,8 +7,8 @@ without importing or knowing about Session or Server machinery.
 
 ## Repository layout and release snapshot
 
-The four maintained packages are direct children of this repository:
-`howl-vt`, `howl-pty`, `howl-text`, and `howl-app`.
+The three maintained packages are direct children of this repository:
+`howl-vt`, `howl-pty`, and `howl-app`.
 Each owns its own build, version, proofs and release boundary.
 Core is an ownership/capability designation, not a directory name.
 
@@ -21,6 +21,11 @@ the exact tested package versions and Zig pin; VERSION names that combination.
 The Git revision fixes all source bytes in this one-repository snapshot. Packages
 may advance independently; update the changed package and its snapshot entry.
 The audit also checks host-advertised versions against their owning packages.
+Text has moved to the independent Wattle Text package. The root and app
+select Text from the same immutable Wattle distribution dependency; its
+package version and proofs belong to Wattle, not this snapshot. Plain VT
+and PTY acquire no Text or UI dependency. Historical Howl Text archives
+remain immutable.
 The root composes their qualified gates without changing package ownership.
 
 Independent core source releases use
@@ -37,7 +42,7 @@ The terminal layers are deliberately narrow:
 | --- | --- |
 | `howl-vt` | terminal parsing, semantic state, history, images, input encoding, replies, consequences |
 | `howl-pty` | platform process-terminal transport and child lifecycle: Linux PTY or Windows ConPTY |
-| `howl-text` | font metrics, fallback, shaping, source clusters, glyph lookup, bounded alpha rasterization |
+| `wattle-text` (external) | font metrics, fallback, shaping, source clusters, glyph lookup, bounded alpha rasterization |
 | `howl-app` | local SDL shell, one PTY/VT per pane, direct VT/Text output, host scheduling and presentation |
 
 A host owns its terminal's PTY lifetime, mutable VT, geometry and consequences.
@@ -47,7 +52,7 @@ platform lifecycle. Observers cannot pace canonical progress or silently resize 
 
 ## Product boundary and maintained hosts
 
-Howl's VT, PTY and Text can be embedded without a Session, Server, socket or
+Howl's VT and PTY, and Wattle Text, can be embedded without a Session, Server, socket or
 observation serialization. Optional Server/Session orchestration is a separate
 product in howl-sessions and never changes this local composition.
 
@@ -130,6 +135,8 @@ install historical Flutter, and does not build any moved Server product.
 
 The root distribution exports exact child-owned Zig module identities,
 including VT's pure OSC 52 grammar and standalone VT native artifact.
+It forwards the selected `wattle_text` module and its owned test font
+identities rather than rebuilding them.
 It does not re-create the optional VT/Text output owner as a public root
 module or export Server client, protocol, terminal codec, CLI or remote host
 artifacts. Consumers should pin immutable module releases.

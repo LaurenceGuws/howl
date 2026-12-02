@@ -5,7 +5,7 @@
 //! input has committed. This is not a PTY service owner.
 const std = @import("std");
 const vt = @import("howl_vt");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const cache = @import("glyph_cache");
 const state = @import("output_state");
 const support = @import("text_support");

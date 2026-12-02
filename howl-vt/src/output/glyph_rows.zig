@@ -3,7 +3,7 @@
 const std = @import("std");
 const howl_vt = @import("howl_vt");
 const VT = howl_vt.Terminal;
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const cache = @import("glyph_cache");
 const frame = @import("frame");
 /// Specializes the same native row algorithm without production counters.

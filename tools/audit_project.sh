@@ -97,7 +97,7 @@ for exact in ('module.addImport("vt_clipboard_grammar", clipboard_grammar);',):
     if len(re.findall(r"^\s*" + re.escape(exact) + r"$", vt_build, re.MULTILINE)) != 1:
         raise SystemExit("VT must own the exact clipboard grammar module")
 
-for package in ("howl-vt", "howl-pty", "howl-text"):
+for package in ("howl-vt", "howl-pty"):
     root = Path(package)
     files = list((root / "src").rglob("*.zig")) + [root / "build.zig", root / "build.zig.zon"]
     for path in files:
@@ -226,6 +226,20 @@ def package_version(directory):
     return match.group(1)
 
 require(package_version(".") == snapshot["version"], "build.zig.zon: workspace snapshot version mismatch")
+# Wattle owns Text. The root and independently packaged app must consume
+# the same immutable distribution identity; plain VT/PTy remain free of it.
+pins = []
+for manifest in ("build.zig.zon", "howl-app/build.zig.zon"):
+    value = re.search(r'\.wattle\s*=\s*\.\{\s*\.url\s*=\s*"([^"]+)"\s*,\s*\.hash\s*=\s*"([^"]+)"\s*,?\s*\}', Path(manifest).read_text())
+    require(value is not None, f"{manifest}: missing immutable Wattle Text dependency")
+    require(re.fullmatch(r"git\+https://github\.com/LaurenceGuws/wattle\.git#[0-9a-f]{40}", value[1]) is not None,
+            f"{manifest}: Wattle dependency is not an exact revision")
+    pins.append(value.groups())
+require(pins[0] == pins[1], "root and app Wattle dependency identities differ")
+for package in ("howl-vt", "howl-pty"):
+    require(".wattle =" not in (Path(package) / "build.zig.zon").read_text(),
+            f"{package}: pure core acquires Wattle dependency")
+
 tracked = subprocess.check_output(["git", "ls-files", "*build.zig.zon"], text=True).splitlines()
 packages = {str(Path(path).parent): package_version(Path(path).parent)
             for path in tracked if Path(path).parent != Path(".")}
@@ -233,7 +247,7 @@ require(snapshot["packages"] == packages, "snapshot.json: package inventory/vers
 
 for path in tracked:
     package = Path(path).parent
-    if package not in {Path(name) for name in ("howl-vt", "howl-pty", "howl-text")}:
+    if package not in {Path(name) for name in ("howl-vt", "howl-pty")}:
         continue
     for relative in re.findall(r'\.path\s*=\s*"([^"]+)"', Path(path).read_text()):
         dependency = (root / package / relative).resolve()

@@ -1341,7 +1341,7 @@ test "cursor shapes blink and outline above selection at fractional scales witho
 
 test "accepted output snapshot carries canonical selection colors and not future overrides" {
     const output = @import("howl_vt_output");
-    const font = try @import("howl_text").FontSet.init(std.testing.allocator, .{
+    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{
         .primary = @import("test_fonts").primary_font,
         .size = .{ .pixels = 12 },
     });
@@ -1973,7 +1973,7 @@ test "clipped row subset repairs retained pixels exactly and intersects the pane
 
 test "VT block cursor final commands paint fill and ink through Canvas" {
     const output = @import("howl_vt_output");
-    const font = try @import("howl_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 18 } });
+    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 18 } });
     defer font.deinit();
     const owner = try output.Terminal.init(std.testing.allocator, font);
     // zig-audit: acknowledge catch_unreachable
@@ -2019,7 +2019,7 @@ test "VT block cursor final commands paint fill and ink through Canvas" {
 fn expectDirectCanvasPixelParity(input: []const u8) !void {
     const output = @import("howl_vt_output");
     const a = std.testing.allocator;
-    const font = try @import("howl_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .fallbacks = &.{@import("test_fonts").colour_font}, .size = .{ .pixels = 20 } });
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .fallbacks = &.{@import("test_fonts").colour_font}, .size = .{ .pixels = 20 } });
     defer font.deinit();
     const atlas: output.AtlasConfig = .{ .width = 256, .height = 256, .color_height = 256, .entry_capacity = 128 };
     const direct = try output.Terminal.initConfig(a, font, .{ .atlas = atlas });
@@ -2203,7 +2203,7 @@ test "direct worker retained Canvas matches its complete direct cut" {
 
 test "direct retained row repair matches full repaint across viewport changes and recovery" {
     const output = @import("howl_vt_output");
-    const font = try @import("howl_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
+    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
     defer font.deinit();
     const owner = try output.Terminal.initConfig(std.testing.allocator, font, .{ .history_capacity = 8 });
     // zig-audit: acknowledge catch_unreachable
@@ -2526,7 +2526,7 @@ test "direct graphics depth bands and removal repaint exact pixels" {
 
 test "native VT image-only removal invalidates Canvas without synthetic revisions" {
     const output = @import("howl_vt_output");
-    const font = try @import("howl_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
+    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
     defer font.deinit();
     const owner = try output.Terminal.init(std.testing.allocator, font);
     // zig-audit: acknowledge catch_unreachable
@@ -2628,7 +2628,7 @@ test "split selection draws both runs without painting their gap" {
 test "WezTerm RGBA pixels compose once through retained narrow and missed-cut repairs" {
     const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
-    const font = try @import("howl_text").FontSet.init(allocator, .{
+    const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = @import("test_fonts").primary_font,
         .size = .{ .pixels = 20 },
     });
@@ -2715,7 +2715,7 @@ test "intrinsic colour glyph pixels ignore RGBA foreground alpha without suppres
     const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
     const fonts = @import("test_fonts");
-    const font = try @import("howl_text").FontSet.init(allocator, .{
+    const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = fonts.primary_font,
         .fallbacks = &.{fonts.colour_font},
         .size = .{ .pixels = 20 },
@@ -2774,7 +2774,7 @@ test "intrinsic colour glyph pixels ignore RGBA foreground alpha without suppres
 test "Mintty shadow pixels compose muted underlay before original ink" {
     const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
-    const font = try @import("howl_text").FontSet.init(allocator, .{
+    const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = @import("test_fonts").primary_font,
         .size = .{ .pixels = 20 },
     });
@@ -2825,7 +2825,7 @@ test "Mintty shadow pixels compose muted underlay before original ink" {
 test "ECMA enclosures and Mintty script ink have distinct bounded SDL pixels" {
     const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
-    const font = try @import("howl_text").FontSet.init(allocator, .{
+    const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = @import("test_fonts").primary_font,
         .size = .{ .pixels = 20 },
     });
@@ -2895,7 +2895,7 @@ test "ECMA enclosures and Mintty script ink have distinct bounded SDL pixels" {
 test "Canvas draws all canonical image slots and retires high identities across cuts" {
     const allocator = std.testing.allocator;
     const output = @import("howl_vt_output");
-    const font = try @import("howl_text").FontSet.init(allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
+    const font = try @import("wattle_text").FontSet.init(allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
     defer font.deinit();
     const owner = try output.Terminal.init(allocator, font);
     // zig-audit: acknowledge catch_unreachable

@@ -1,6 +1,6 @@
 //! One shared native text lane: borrowed external serialization or owned claims.
 const std = @import("std");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const glyph_cache = @import("glyph_cache");
 const commands = @import("frame");
 const FontFaces = glyph_cache.FontFaces;

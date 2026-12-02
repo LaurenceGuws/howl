@@ -15,7 +15,7 @@ test "root exposes the complete native consumer vocabulary" {
     // zig-audit: acknowledge discard
     // reason: This consumer proof resolves the named public module; it owns no runtime value to retire.
     _ = @import("howl_pty");
-    const text = @import("howl_text");
+    const text = @import("wattle_text");
     try std.testing.expect(@hasDecl(text, "FontSet"));
     // zig-audit: acknowledge discard
     // reason: This consumer proof resolves the named public module; it owns no runtime value to retire.
@@ -25,7 +25,7 @@ test "root exposes the complete native consumer vocabulary" {
     _ = @import("howl_vt_output_limits");
     // zig-audit: acknowledge discard
     // reason: This consumer proof resolves the named public module; it owns no runtime value to retire.
-    _ = @import("howl_text_test_fonts");
+    _ = @import("wattle_text_test_fonts");
     const commands = @import("howl_vt_output_commands");
     try std.testing.expect(@hasDecl(commands, "Command"));
 }

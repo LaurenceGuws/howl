@@ -2,7 +2,7 @@ schema: 1
 version: 0.1.13-dev
 
 objective: >-
-  Keep independently versioned VT, PTY and Text primitives with one direct-local
+  Keep independently versioned VT and PTY primitives with Wattle Text and one direct-local
   app. Retire legacy Instance/Render products and their duplicate presentation
   path, while preserving VT-owned direct output and its independent proofs.
   Server and remote clients remain in howl-sessions.
@@ -10,7 +10,7 @@ objective: >-
 accepted:
   vt: bounded caller-neutral terminal semantics, history, graphics, replies, input encoding, consequences, Unicode 17 occupancy, and grapheme ownership
   pty: caller-polled platform process-terminal ownership with Linux PTY and Windows ConPTY child-process lifecycle
-  text: tracked bounded native font metrics, fallback, shaping, source-cluster identity, glyph lookup, and natural alpha rasterization
+  text: independently owned Wattle Text, bounded font metrics, fallback, shaping, source-cluster identity, glyph lookup, and natural alpha rasterization
   app: direct PTY/VT lifecycle, bounded ordered I/O, geometry, signals, consequences and borrowed VT/Text immutable output without an intermediate instance or renderer
 
 invariants:

@@ -4,7 +4,7 @@ const output = @import("howl_vt_output");
 const state = @import("output_state");
 const support = @import("text_support");
 const cache = @import("glyph_cache");
-const shaped_text = @import("howl_text");
+const shaped_text = @import("wattle_text");
 const a = std.testing.allocator;
 
 const DiscoveryProof = struct {
@@ -387,7 +387,7 @@ test "borrowed output initialization failures retain canonical and shared owners
 }
 
 test "shared short scratch preserves long contextual shaping" {
-    const text = @import("howl_text");
+    const text = @import("wattle_text");
     const path = @import("test_fonts").normal_ligature_font;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();

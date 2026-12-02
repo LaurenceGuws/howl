@@ -33567,10 +33567,14 @@ specifications:
       - file: howl-vt/test/output_owner.zig
         test: Unicode Core natural scaled images and explicit width strings retain distinct shaped runs
         relation: protocol-family
-      - file: howl-text/src/native_test.zig
-        test: single glyph shaping searches configured faces and preserves caller storage on absence
-        relation: protocol-family
       evidence:
+        wattle_text_transfer_20261202:
+          scope: The previously local protocol-family Text proof moved unchanged to Wattle Text; the local VT/output
+            tests above remain the terminal qualification. No semantic or disposition change.
+          method: >-
+            Exact source declaration in https://github.com/LaurenceGuws/wattle/blob/2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1/wattle-text/src/native_test.zig
+            test "single glyph shaping searches configured faces and preserves caller storage on absence". Wattle Text Safe/Fast and bundled proofs passed.
+          baseline: 2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1
         howl_qualification_20261126_unicode_core_01:
           scope: One per-screen consecutive-write witness uses actual lead position, cursor identity/cut and row generation;
             reused generated Unicode17 grapheme transitions. Selected RI, Prepend+ASCII, combining with interposed SGR, ZWJ/modifier
@@ -33679,13 +33683,17 @@ specifications:
       - file: howl-vt/test/output_owner.zig
         test: Unicode Core searches later joined faces without collapsing explicit width strings
         relation: protocol-family
-      - file: howl-text/src/native_test.zig
-        test: single glyph shaping searches configured faces and preserves caller storage on absence
-        relation: protocol-family
       - file: howl-vt/test/output_owner.zig
         test: Unicode Core natural scaled images and explicit width strings retain distinct shaped runs
         relation: protocol-family
       evidence:
+        wattle_text_transfer_20261202:
+          scope: The previously local protocol-family Text proof moved unchanged to Wattle Text; the local VT/output
+            tests above remain the terminal qualification. No semantic or disposition change.
+          method: >-
+            Exact source declaration in https://github.com/LaurenceGuws/wattle/blob/2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1/wattle-text/src/native_test.zig
+            test "single glyph shaping searches configured faces and preserves caller storage on absence". Wattle Text Safe/Fast and bundled proofs passed.
+          baseline: 2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1
         howl_qualification_20261126_unicode_core_01:
           scope: Representative emoji ZWJ/modifier sequence retains one scalar cluster occupying two cells, no extra logical
             advance. Exact cursor and subsequent text witness. Font fallback/single-image visual policy not yet qualified,
@@ -33753,10 +33761,14 @@ specifications:
       - file: howl-vt/test/output_owner.zig
         test: Unicode selectors prefer text and colour faces without changing negotiated occupancy
         relation: protocol-family
-      - file: howl-text/src/native_test.zig
-        test: unsupported variants retain a supported base after exact fallback selection
-        relation: protocol-family
       evidence:
+        wattle_text_transfer_20261202:
+          scope: The previously local protocol-family Text proof moved unchanged to Wattle Text; the local VT/output
+            tests above remain the terminal qualification. No semantic or disposition change.
+          method: >-
+            Exact source declaration in https://github.com/LaurenceGuws/wattle/blob/2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1/wattle-text/src/native_test.zig
+            test "unsupported variants retain a supported base after exact fallback selection". Wattle Text Safe/Fast and bundled proofs passed.
+          baseline: 2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1
         howl_qualification_20261126_unicode_core_01:
           scope: Enabled later VS16 forces width2 for admitted joined unlocked unscaled cluster, including A example, rather
             than requiring Kitty eligible emoji base. Existing explicit-width and scaled/fractional OSC66 geometry authority
@@ -33803,10 +33815,14 @@ specifications:
       - file: howl-vt/test/output_owner.zig
         test: Unicode selectors prefer text and colour faces without changing negotiated occupancy
         relation: protocol-family
-      - file: howl-text/src/native_test.zig
-        test: unsupported variants retain a supported base after exact fallback selection
-        relation: protocol-family
       evidence:
+        wattle_text_transfer_20261202:
+          scope: The previously local protocol-family Text proof moved unchanged to Wattle Text; the local VT/output
+            tests above remain the terminal qualification. No semantic or disposition change.
+          method: >-
+            Exact source declaration in https://github.com/LaurenceGuws/wattle/blob/2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1/wattle-text/src/native_test.zig
+            test "unsupported variants retain a supported base after exact fallback selection". Wattle Text Safe/Fast and bundled proofs passed.
+          baseline: 2a223d6ab8ccd0d2e5a8fbd526425afce37fedb1
         howl_qualification_20261126_unicode_core_01:
           scope: Enabled later VS15 preserves existing width (wide emoji stays2) whereas resetting2027 restores Kitty natural-width
             narrowing (same emoji becomes1). Both use existing scalar continuation and output owners. OSC66 in-command premeasurement

@@ -1,10 +1,10 @@
 //! Private bounded text-shape and independently packed glyph-plane caches for terminal presentation.
 //!
-//! This module consumes only howl-text. It owns no terminal/client semantics,
+//! This module consumes only Wattle Text. It owns no terminal/client semantics,
 //! renderer resources, host topology, or backend state.
 
 const std = @import("std");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const generated = text.generated;
 const limits = @import("limits");
 
@@ -115,7 +115,7 @@ pub const AtlasConfig = struct {
     };
 };
 
-/// Caller-selected retained-shaping bounds for one fixed howl-text face family.
+/// Caller-selected retained-shaping bounds for one fixed Wattle Text face family.
 ///
 /// Exact scalar sequences are the cache key. Retained glyph clusters are relative
 /// to that sequence and are rebased to each immutable view during projection.

@@ -8,8 +8,11 @@ core:
     role: terminal parsing, semantic state, history, images, input encoding, replies, protocol consequences, and the pure shared OSC 52 grammar; no observation transport codec
   howl-pty:
     role: platform process-terminal ownership covering Linux PTY or Windows ConPTY, child process/control lifetime, descriptors or handles, resize, signals, and cleanup
-  howl-text:
-    role: tracked native font metrics, fallback, shaping, source-cluster identity, glyph lookup, bounded natural alpha rasterization, and generated terminal-cell glyphs
+
+external_mechanisms:
+  wattle-text:
+    role: independently owned font metrics, fallback, shaping, source-cluster identity, glyph lookup, bounded rasterization, and generated glyph production
+    selection: exact Wattle distribution pin shared by root and app; no Text dependency in plain VT or PTY
 
 composition:
   - howl-app is Local-only: one app-owned PTY and canonical VT per pane, with borrowed VT/Text output and no Server/Session, endpoint, wire transport or attachment/detach subsystem
@@ -48,7 +51,7 @@ ownership:
   - separately released Server/Session orchestration depends downward on VT/PTY primitives and must never become a prerequisite for local terminal composition
 
 workspace:
-  packages: howl-vt, howl-pty, howl-text, howl-app; sibling roots preserve independent ownership
+  packages: howl-vt, howl-pty, howl-app; sibling roots preserve independent ownership
   versions: package-owned; VERSION labels the exact snapshot.json combination
   local_root_gate: all retained Zig package check/test graphs, including direct-local hosts, versioned VT example and external core consumer proof
   distribution_root: forwards child-owned modules and artifacts without reconstructing their type identities

@@ -24,8 +24,8 @@ pub fn build(b: *std.Build) void {
     if (bundled_ttf) |ttf| translation.addIncludePath(ttf.path("include"));
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("howl_text", .{ .target = target, .optimize = optimize, .bundled = static_gui });
-    const direct_output = vt_build.addOutputModules(b, vt.path("."), target, optimize, vt.module("howl_vt"), text.module("howl_text"), vt.module("howl_vt_output_commands"), vt.module("howl_vt_output_limits"));
+    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-bundled" = static_gui });
+    const direct_output = vt_build.addOutputModules(b, vt.path("."), target, optimize, vt.module("howl_vt"), text.module("wattle_text"), vt.module("howl_vt_output_commands"), vt.module("howl_vt_output_limits"));
     const root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -35,12 +35,12 @@ pub fn build(b: *std.Build) void {
     root.addImport("desktop", translation.createModule());
     root.addImport("howl_pty", pty.module("howl_pty"));
     root.addImport("howl_vt", vt.module("howl_vt"));
-    root.addImport("howl_text", text.module("howl_text"));
+    root.addImport("wattle_text", text.module("wattle_text"));
     root.addImport("howl_vt_output", direct_output.owner);
     root.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     root.addImport("howl_vt_output_commands", vt.module("howl_vt_output_commands"));
     root.addImport("howl_vt_output_limits", vt.module("howl_vt_output_limits"));
-    root.addImport("test_fonts", text.module("howl_text_test_fonts"));
+    root.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     if (static_gui) {
         if (target.result.os.tag != .linux or target.result.cpu.arch != b.graph.host.result.cpu.arch or target.result.abi != b.graph.host.result.abi)
             // zig-audit: acknowledge panic
@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
     output_proof.addImport("howl_pty", pty.module("howl_pty"));
     output_proof.addImport("howl_vt_output", direct_output.owner);
     output_proof.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
-    output_proof.addImport("test_fonts", text.module("howl_text_test_fonts"));
+    output_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = true, .use_lld = false });
     const check = b.step("check", "Compile the direct Zig SDL app and its proofs");
     check.dependOn(&app.step);

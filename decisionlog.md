@@ -1663,3 +1663,19 @@ changes are direct regression proofs. VT Debug/ReleaseFast and
 root ReleaseFast check/test, all seven Zig/project package audits,
 Nu protocol validation with sixteen fixtures, Zig formatting and
 diff checks passed. No installed binary or running session changed.
+
+## Text ownership transfer (2 December 2026)
+
+> comrade, I propose lifting text from howl, into wattle.
+> but its a bit terminal shaped atm not general text boxy type api? I have no idea what these should look like optimally?
+
+> ok aligned comrade lets do it!
+
+Wattle Text is the successor owner of the exact existing Text engine.
+Howl consumes its immutable distribution pin, with no local engine copy.
+Plain VT/PTY remain independent; optional output retains its low-level glyph
+path and terminal-specific placement/cache ownership. General text layout
+will grow in Text separately from this source transfer. Historical Text
+releases remain immutable. Four moved Text proof references in the protocol
+index retain exact external declaration provenance in their evidence records;
+the local VT and output test links and all protocol decisions remain unchanged.

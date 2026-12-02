@@ -5,7 +5,6 @@
   "exclude": [
     "howl-app",
     "howl-pty",
-    "howl-text",
     "howl-vt",
     "test/consumer"
   ]

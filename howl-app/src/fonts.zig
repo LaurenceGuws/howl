@@ -158,7 +158,7 @@ fn match(allocator: std.mem.Allocator, pattern: [:0]const u8) ![]const u8 {
     return allocator.dupe(u8, text);
 }
 
-/// Owns SDL's UI/preedit faces; the canonical terminal font stack remains howl-text.
+/// Owns SDL's UI/preedit faces; the canonical terminal font stack remains Wattle Text.
 pub const TextFonts = struct {
     faces: [3]*c.TTF_Font,
 
