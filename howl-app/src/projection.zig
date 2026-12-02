@@ -132,19 +132,36 @@ pub const Projection = struct {
     /// Rejects a stale/foreign previous frame before retiring the live pin.
     /// Readiness and serial preflight preserve the old lease on failure.
     pub fn replace(self: *Projection, previous: ?Frame) ReplaceError!Frame {
+        return self.replaceWithDamage(previous, null, 0);
+    }
+
+    /// Compute an optional bounded row hint from the actual owner-held cut.
+    /// Validate its lease before inspecting blocks; the copied descriptor
+    /// cannot select different storage. Refused replacement leaves hint
+    /// and pin untouched; successful replacement may decline a damage hint.
+    pub fn replaceWithDamage(self: *Projection, previous: ?Frame, hint: ?*state.HeldDamage, budget: usize) ReplaceError!Frame {
         if (!self.direct.ready) return error.NotReady;
         if (self.serial == std.math.maxInt(u64)) return error.LeaseSequenceOverflow;
         if (previous) |old| {
-            try self.release(old);
-        } else if (self.direct.leased) return error.LeaseBusy;
+            try self.validateLease(old);
+            if (hint) |h| h.* = self.direct.damageFromHeld(budget);
+            self.direct.release();
+        } else {
+            if (self.direct.leased) return error.LeaseBusy;
+            if (hint) |h| h.* = .{};
+        }
         return self.hold();
+    }
+
+    fn validateLease(self: *const Projection, frame: Frame) ReleaseError!void {
+        if (frame.owner != self or frame.occurrence != self.canonical.observation().occurrenceIdentity() or
+            !self.direct.leased or frame.serial != self.serial)
+            return error.InvalidLease;
     }
 
     /// Validate before touching internal pinned row or resource storage.
     pub fn release(self: *Projection, frame: Frame) ReleaseError!void {
-        if (frame.owner != self or frame.occurrence != self.canonical.observation().occurrenceIdentity() or
-            !self.direct.leased or frame.serial != self.serial)
-            return error.InvalidLease;
+        try self.validateLease(frame);
         self.direct.release();
     }
 };
@@ -177,7 +194,13 @@ test "app-owned borrowed projection rejects foreign and stale leases without rel
     defer b.destroy();
     try std.testing.expectEqual(@as(u32, 3), output.presentationStoreReferences(store));
 
-    try std.testing.expect((try canonical_a.feed("A")).stateChanged());
+    var not_ready_hint: state.HeldDamage = .{ .status = .budget, .compared_commands = 71 };
+    const not_ready_expected = not_ready_hint;
+    try std.testing.expectError(error.NotReady, a.replaceWithDamage(null, &not_ready_hint, 1024));
+    try std.testing.expectEqualDeep(not_ready_expected, not_ready_hint);
+    try std.testing.expect(!a.direct.leased);
+
+    try std.testing.expect((try canonical_a.feed("AB")).stateChanged());
     try std.testing.expect((try canonical_b.feed("B")).stateChanged());
     try a.prepare(0);
     try b.prepare(0);
@@ -188,20 +211,49 @@ test "app-owned borrowed projection rejects foreign and stale leases without rel
     defer allocator.free(original);
     try std.testing.expectError(error.PublicationBorrowed, a.tryDestroy());
     try std.testing.expectError(error.InvalidLease, a.replace(held_b));
+    const sentinel: state.HeldDamage = .{ .status = .budget, .compared_commands = 91 };
+    var hint = sentinel;
+    try std.testing.expectError(error.InvalidLease, a.replaceWithDamage(held_b, &hint, 1024));
+    try std.testing.expectEqualDeep(sentinel, hint);
+    var wrong_occurrence = held_a;
+    wrong_occurrence.occurrence += 1;
+    try std.testing.expectError(error.InvalidLease, a.replaceWithDamage(wrong_occurrence, &hint, 1024));
+    try std.testing.expectEqualDeep(sentinel, hint);
+    try std.testing.expectError(error.LeaseBusy, a.replaceWithDamage(null, &hint, 1024));
+    try std.testing.expectEqualDeep(sentinel, hint);
     try std.testing.expectError(error.InvalidLease, b.release(held_a));
     try std.testing.expectError(error.LeaseBusy, a.hold());
     try std.testing.expect(a.direct.leased);
     try std.testing.expect(b.direct.leased);
 
-    try std.testing.expect((try canonical_a.feed("C")).stateChanged());
+    try std.testing.expect((try canonical_a.feed("\x1b[HA")).stateChanged());
+    try a.prepare(0);
+    try std.testing.expect((try canonical_a.feed("\x1b[1;2HA")).stateChanged());
     try a.prepare(0);
     try std.testing.expectEqualDeep(original, held_a.snapshot.glyphs[0]);
-    const fresh = try a.replace(held_a);
+    // A copied descriptor cannot select different owner-held blocks.
+    var altered = held_a;
+    altered.snapshot.content_revision = std.math.maxInt(u64);
+    altered.snapshot.visual_context = 0;
+    altered.snapshot.rows = 0;
+    altered.snapshot.row_generations = @splat(0);
+    const fresh = try a.replaceWithDamage(altered, &hint, 1024);
+    try std.testing.expectEqual(.ready, hint.status);
+    try std.testing.expectEqual(held_a.snapshot.content_revision, hint.before_revision);
+    try std.testing.expectEqual(fresh.snapshot.content_revision, hint.after_revision);
+    const band = hint.bands[0] orelse return error.MissingDamage;
+    try std.testing.expect(band.first < band.after);
+    try std.testing.expectEqual(@as(?state.RowDamage, null), hint.bands[1]);
     try std.testing.expect(fresh.serial > held_a.serial);
     try std.testing.expect(fresh.snapshot.terminal_revision > held_a.snapshot.terminal_revision);
     try std.testing.expectError(error.InvalidLease, a.release(held_a));
+    const admitted = hint;
+    try std.testing.expectError(error.InvalidLease, a.replaceWithDamage(held_a, &hint, 1024));
+    try std.testing.expectEqualDeep(admitted, hint);
     a.serial = std.math.maxInt(u64);
     try std.testing.expectError(error.LeaseSequenceOverflow, a.replace(fresh));
+    try std.testing.expectError(error.LeaseSequenceOverflow, a.replaceWithDamage(fresh, &hint, 1024));
+    try std.testing.expectEqualDeep(admitted, hint);
     a.serial = fresh.serial;
     try std.testing.expect(a.direct.leased);
     try a.release(fresh);

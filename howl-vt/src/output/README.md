@@ -53,6 +53,27 @@ damage transition, background restoration and intersecting content replay.
 The public-output proof suite checks this invariant on acquired leases;
 no runtime certificate, additional scan, or renderer policy is introduced.
 
+The internal app handoff may optionally compare the current accepted row
+blocks with the still-pinned preceding cut before replacing its lease.
+This is an exact ordered command comparison, not a revision journal or
+hash-based equality test. The owner records a compact held context when
+pinning; its existing pinned block and resource indices supply the rest of
+the identity. Matching visual context, origin, blink phase and exact
+resource slots are required. A caller supplies a command-inspection budget;
+preflight counts old and new command entries requiring comparison before
+inspecting them. Unchanged blocks and valid immediate-transition bands
+need no new command comparison. Budget refusal or incompatible context
+supplies no usable bands. A ready hint names the exact before/after
+content revisions and conservative horizontal bands; an empty band is
+possible after content restoration. Null bands retain ordinary fallback
+semantics. The comparison excludes cursor overlays and does not admit
+graphics repair or choose renderer damage policy. App replacement validates
+the actual owner/occurrence/serial, ignores copied snapshot metadata when
+selecting blocks, and leaves both pin and hint unchanged on a failed
+replacement. The existing serialized transfer boundary still permits
+canonical service without waiting on the consumer. No new command storage
+or canonical VT state is retained.
+
 One producer owns canonical and working state. Feed can proceed before trying the
 external transfer mutex. Flush and accepted-output pin/release/getters use that
 mutex; immutable leased rows/pixels can be drawn outside it. Wrong-owner, stale

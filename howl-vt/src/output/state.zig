@@ -128,6 +128,26 @@ const Slot = struct {
     generation: u64 = 0,
     damage: ?RowDamage = null,
 };
+// Only identity not already retained by the pin's resource/block indices.
+// Visual context changes on accepted geometry, view, presentation, graphics,
+// or structural replacement. Origin and blink can change independently.
+const HeldContext = struct {
+    content_revision: u64,
+    visual_context: u64,
+    row_origin: u16,
+    text_blink_visible: bool,
+};
+
+/// Bounded, exact comparison of one held cut with the current accepted cut.
+pub const HeldDamage = struct {
+    status: enum { unavailable, budget, ready } = .unavailable,
+    before_revision: u64 = 0,
+    after_revision: u64 = 0,
+    bands: [rows]?RowDamage = @splat(null),
+    compared_commands: usize = 0,
+    compared_rows: usize = 0,
+};
+
 /// Borrowed immutable output pinned until the matching release.
 /// In an owner-issued cut, each row's background/decoration/glyph solid
 /// rectangle or sampled clip is contained by [0,surface.width) x
@@ -357,6 +377,7 @@ pub fn State(comptime instrumented: bool) type {
         config_pending: bool = false,
         ready: bool = false,
         leased: bool = false,
+        held_context: HeldContext = undefined,
         lease_serial: u64 = 0,
         fail_after_rows: if (instrumented) ?usize else void = if (instrumented) null else {},
         fail_after_resource: if (instrumented) bool else void = if (instrumented) false else {},
@@ -474,6 +495,7 @@ pub fn State(comptime instrumented: bool) type {
             self.config_pending = false;
             self.ready = false;
             self.leased = false;
+            self.held_context = undefined;
             self.lease_serial = 0;
             if (instrumented) self.fail_after_rows = null;
             if (instrumented) self.fail_after_resource = false;
@@ -792,10 +814,69 @@ pub fn State(comptime instrumented: bool) type {
             self.color_held = self.color_current;
             self.graphics_held = self.graphics_current;
             self.cursor_slot.held = self.cursor_slot.current;
+            self.held_context = .{
+                .content_revision = self.accepted_content_revision,
+                .visual_context = self.visual_context,
+                .row_origin = self.origin,
+                .text_blink_visible = self.accepted_text_blink_visible,
+            };
             self.leased = true;
             if (instrumented) self.stats.descriptor_bytes_written += @sizeOf(Snapshot);
             return result;
         }
+        /// Compare the owner's actual pinned blocks with the accepted cut.
+        /// Internal caller serializes access and checks its exact live lease.
+        /// No borrowed descriptor fields are input to damage admission.
+        pub fn damageFromHeld(self: *const Candidate, command_budget: usize) HeldDamage {
+            if (!self.leased or !self.ready) return .{};
+            const held_context = self.held_context;
+            if (held_context.visual_context != self.visual_context or
+                held_context.row_origin != self.origin or
+                held_context.text_blink_visible != self.accepted_text_blink_visible or
+                self.resource_held != self.resource_current or self.color_held != self.color_current or
+                self.graphics_held != self.graphics_current) return .{};
+            std.debug.assert(held_context.content_revision <= self.accepted_content_revision);
+            var result: HeldDamage = .{};
+            result.before_revision = held_context.content_revision;
+            result.after_revision = self.accepted_content_revision;
+            if (held_context.content_revision == self.accepted_content_revision) {
+                result.status = .ready;
+                return result;
+            }
+            const consecutive = self.accepted_content_revision - held_context.content_revision == 1;
+            const slots = self.slots[0..self.accepted_rows];
+            // The held index cannot be recycled during the borrow. Equal
+            // indices prove identity without copying row generations.
+            // Preflight in physical order, no modulo or per-command scans.
+            var remaining = command_budget;
+            for (slots) |*slot| {
+                const held = slot.held orelse return .{};
+                if (held == slot.current or (consecutive and slot.damage != null)) continue;
+                const old = &slot.blocks[held];
+                const current = &slot.blocks[slot.current];
+                if (old.count > remaining or current.count > remaining - old.count) {
+                    return .{ .status = .budget, .compared_commands = command_budget - remaining, .compared_rows = result.compared_rows };
+                }
+                remaining -= old.count + current.count;
+                result.compared_rows += 1;
+            }
+            result.compared_commands = command_budget - remaining;
+            result.status = .ready;
+            const width = self.accepted_cols * self.cell_width;
+            // Rotate once per row. Unchanged rows need no comparison.
+            for (slots, 0..) |*slot, physical| {
+                const held = slot.held.?;
+                if (held == slot.current) continue;
+                const logical = if (physical >= self.origin) physical - self.origin else physical + slots.len - self.origin;
+                if (consecutive) if (slot.damage) |band| {
+                    result.bands[logical] = band;
+                    continue;
+                };
+                result.bands[logical] = changedRow(&slot.blocks[held], &slot.blocks[slot.current], width);
+            }
+            return result;
+        }
+
         /// Releases the single internal pin after its consumer finishes.
         pub fn release(self: *Candidate) void {
             std.debug.assert(self.leased);

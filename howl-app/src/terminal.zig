@@ -222,6 +222,12 @@ pub const Terminal = opaque {
     pub fn replaceFrame(self: *Terminal, previous: ?*Frame, paint: ?*selection.Paint) FrameError!?Frame {
         return self.state().replaceFrame(previous, paint);
     }
+    /// Optionally compare the exact old pin with the accepted cut before
+    /// replacing it. No ready cut leaves both the pin and hint unchanged.
+    pub fn replaceFrameWithDamage(self: *Terminal, previous: ?*Frame, hint: *@import("output_state").HeldDamage, budget: usize) FrameError!?Frame {
+        return self.state().replaceFrameWithDamage(previous, null, hint, budget);
+    }
+
     /// Retires the host's held cut before destroying the terminal worker.
     pub fn releaseFrame(self: *Terminal, lease: Frame) projection.ReleaseError!void {
         const owned = self.state();
@@ -466,6 +472,10 @@ const State = struct {
     }
 
     fn replaceFrame(self: *State, previous: ?*Frame, paint: ?*selection.Paint) FrameError!?Frame {
+        return self.replaceFrameWithDamage(previous, paint, null, 0);
+    }
+
+    fn replaceFrameWithDamage(self: *State, previous: ?*Frame, paint: ?*selection.Paint, hint: ?*@import("output_state").HeldDamage, budget: usize) FrameError!?Frame {
         if (!self.new_frame.load(.acquire)) return null;
         self.frame_mutex.lockUncancelable(self.io);
         defer {
@@ -473,7 +483,7 @@ const State = struct {
             if (self.credit.load(.acquire)) self.wake();
         }
         if (!self.new_frame.load(.acquire)) return null;
-        const lease = try self.projection.replace(if (previous) |lease| lease.* else null);
+        const lease = try self.projection.replaceWithDamage(if (previous) |lease| lease.* else null, hint, budget);
         if (paint) |output| output.* = self.paint;
         self.new_frame.store(false, .release);
         return lease;
