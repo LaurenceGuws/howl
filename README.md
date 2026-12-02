@@ -24,7 +24,10 @@ The audit also checks host-advertised versions against their owning packages.
 Text has moved to the independent Wattle Text package. The root and app
 select Text from the same immutable Wattle distribution dependency; its
 package version and proofs belong to Wattle, not this snapshot. Plain VT
-and PTY acquire no Text or UI dependency. Historical Howl Text archives
+and PTY acquire no Text or UI dependency. VT selects only the independently
+published pure Zig Wattle Unicode package for grapheme boundaries; it
+retains terminal width and presentation policy. The standalone VT
+manifest acquires no Text distribution or font libraries. Historical Howl Text archives
 remain immutable.
 The root composes their qualified gates without changing package ownership.
 

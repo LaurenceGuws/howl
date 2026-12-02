@@ -10,6 +10,9 @@ core:
     role: platform process-terminal ownership covering Linux PTY or Windows ConPTY, child process/control lifetime, descriptors or handles, resize, signals, and cleanup
 
 external_mechanisms:
+  wattle-unicode:
+    role: pure Unicode 17 default extended grapheme boundary mechanism
+    selection: standalone immutable child release, sole external dependency of plain VT; combined VT width/class flags retain exact shared property IDs
   wattle-text:
     role: independently owned font metrics, fallback, shaping, source-cluster identity, glyph lookup, bounded rasterization, and generated glyph production
     selection: exact Wattle distribution pin shared by root and app; no Text dependency in plain VT or PTY

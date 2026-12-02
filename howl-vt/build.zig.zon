@@ -3,7 +3,9 @@
     .version = "0.1.9-dev",
     .fingerprint = 0xaf7816cf792bd20c,
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{},
+    .dependencies = .{
+        .wattle_unicode = .{ .url = "https://github.com/LaurenceGuws/wattle/releases/download/wattle-unicode-v0.1.0-dev/wattle-unicode-0.1.0-dev.tar.gz", .hash = "wattle_unicode-0.1.0-dev-VDtiAKQZAQD_yXnAZ-AOEfSXN9H76iicISS8LR554lrt" },
+    },
     .paths = .{
         ".gitignore",
         ".zig-audit.json",
@@ -17,6 +19,7 @@
         "simulation",
         "simulation_main.zig",
         "benchmark",
+        "tools",
         "design.md",
         "native.md",
         "examples",

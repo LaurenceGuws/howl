@@ -3441,6 +3441,19 @@ pub const Screen = struct {
         return true;
     }
 
+    // Reconstruct the retained logical sequence only after the ordinary
+    // Other/Extend/Hangul shortcuts refuse. Keep this bounded replay out
+    // of the common writer's instruction footprint.
+    noinline fn replayGrapheme(accepted: []const u32, next: unicode.Properties) bool {
+        var state: unicode.GraphemeState = .{};
+        for (accepted) |scalar| {
+            // zig-audit: acknowledge discard
+            // reason: Establish the preceding context before testing the next property.
+            _ = state.pushProperty(unicode.properties(@intCast(scalar)).graphemeProperty());
+        }
+        return !state.pushProperty(next.graphemeProperty());
+    }
+
     fn appendGraphemeToLeadCell(
         self: *Screen,
         cp: u21,
@@ -3486,10 +3499,7 @@ pub const Screen = struct {
             var scalars: [scalar_storage.maximum_scalars]u32 = undefined;
             const accepted = self.copyLeadScalars(lead_cell, idx, &scalars);
             std.debug.assert(accepted.len != 0);
-            var state = unicode.GraphemeState{};
-            for (accepted) |scalar|
-                state = state.step(unicode.properties(@intCast(scalar)));
-            if (!state.step(properties).joinsCurrent()) return null;
+            if (!replayGrapheme(accepted, properties)) return null;
             if (cp == 0xfe0f or cp == 0xfe0e)
                 previous = unicode.properties(@intCast(accepted[accepted.len - 1]));
         }

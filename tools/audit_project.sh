@@ -145,6 +145,12 @@ while pending:
     for name in imports(path):
         if name.endswith(".zig"):
             pending.append(relative(path, name))
+        elif name == "wattle_unicode":
+            if path != root / "unicode_17.zig":
+                raise SystemExit(f"{path}: shared Unicode imports belong to the terminal property adapter")
+        elif name == "wattle_unicode":
+            if path != root / "unicode_17.zig":
+                raise SystemExit(f"{path}: shared Unicode imports belong to the terminal property adapter")
         elif name not in ("std", "builtin", "vt_clipboard_grammar"):
             raise SystemExit(f"{path}: live VT imports noncanonical module {name}")
 
@@ -227,7 +233,7 @@ def package_version(directory):
 
 require(package_version(".") == snapshot["version"], "build.zig.zon: workspace snapshot version mismatch")
 # Wattle owns Text. The root and independently packaged app must consume
-# the same immutable distribution identity; plain VT/PTy remain free of it.
+# the same immutable Text distribution identity; plain VT/PTy remain free of it.
 pins = []
 for manifest in ("build.zig.zon", "howl-app/build.zig.zon"):
     value = re.search(r'\.wattle\s*=\s*\.\{\s*\.url\s*=\s*"([^"]+)"\s*,\s*\.hash\s*=\s*"([^"]+)"\s*,?\s*\}', Path(manifest).read_text())
@@ -236,9 +242,17 @@ for manifest in ("build.zig.zon", "howl-app/build.zig.zon"):
             f"{manifest}: Wattle dependency is not an exact revision")
     pins.append(value.groups())
 require(pins[0] == pins[1], "root and app Wattle dependency identities differ")
-for package in ("howl-vt", "howl-pty"):
-    require(".wattle =" not in (Path(package) / "build.zig.zon").read_text(),
-            f"{package}: pure core acquires Wattle dependency")
+# The canonical VT dependency set is exactly one pure child archive,
+# not the Wattle distribution. PTY still has no dependency.
+vt_manifest = Path("howl-vt/build.zig.zon").read_text()
+vt_dep = vt_manifest.split(".dependencies = .{", 1)[1].split(".paths", 1)[0]
+require(re.findall(r"\.(\w+)\s*=\s*\.\{", vt_dep) == ["wattle_unicode"],
+        "plain VT must acquire only standalone Wattle Unicode")
+unicode_pin = re.search(r'\.wattle_unicode\s*=\s*\.\{\s*\.url\s*=\s*"([^"]+)"\s*,\s*\.hash\s*=\s*"([^"]+)"', vt_dep)
+require(unicode_pin is not None and re.fullmatch(
+    r"https://github\.com/LaurenceGuws/wattle/releases/download/wattle-unicode-v[0-9A-Za-z.+-]+/wattle-unicode-[0-9A-Za-z.+-]+\.tar\.gz", unicode_pin[1]) and
+    unicode_pin[2].startswith("wattle_unicode-"), "plain VT Unicode dependency must identify a standalone child release")
+require(".wattle =" not in Path("howl-pty/build.zig.zon").read_text(), "PTY acquires Wattle dependency")
 
 tracked = subprocess.check_output(["git", "ls-files", "*build.zig.zon"], text=True).splitlines()
 packages = {str(Path(path).parent): package_version(Path(path).parent)

@@ -14637,7 +14637,7 @@ specifications:
         test: OSC 66 natural cluster iteration retains exact offsets and rejects overflowing clusters
         relation: protocol-family
       - file: howl-vt/src/unicode_17.zig
-        test: Unicode 17 generated transitions pass Kitty's complete grapheme proof
+        test: Unicode 17 terminal properties reuse exact Wattle grapheme classification
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_test.zig
         test: OSC 66 service resumes from the retained parser payload under scalar pressure
@@ -14658,6 +14658,14 @@ specifications:
         test: OSC 66 explicit width ownership survives compact history restore and reflow
         relation: protocol-family
       evidence:
+        wattle_unicode_transfer_20261202:
+          scope: Terminal width and attachment policy retained; shared Unicode 17 default grapheme boundaries now come from
+            Wattle Unicode. All valid scalar property IDs checked against the pinned owner. Old Kitty-derived corpus proof
+            is historical; official Unicode 17 corpus passes independently. No rule, decision or disposition change.
+          method: >-
+            https://github.com/LaurenceGuws/wattle/blob/99e03091be6b346267ab2bde0e4eac427cf0e4a8/wattle-unicode/src/grapheme_test.zig
+            test "Unicode 17 official corpus exact scalar and UTF8 boundaries"; standalone child archive pinned in VT.
+          baseline: 99e03091be6b346267ab2bde0e4eac427cf0e4a8
         howl_qualification_20261126_text_size_02:
           scope: OSC66 natural-width admission and emission now share one bounded cluster iterator driven by existing generated
             Unicode17 properties and UAX29 state transitions. Pinned author char-props-data.h and GraphemeBreakTest.json are
@@ -14702,9 +14710,17 @@ specifications:
         test: Unicode 17 generated properties preserve width and presentation values
         relation: protocol-family
       - file: howl-vt/src/unicode_17.zig
-        test: Unicode 17 generated transitions pass Kitty's complete grapheme proof
+        test: Unicode 17 terminal properties reuse exact Wattle grapheme classification
         relation: protocol-family
       evidence:
+        wattle_unicode_transfer_20261202:
+          scope: Terminal width and attachment policy retained; shared Unicode 17 default grapheme boundaries now come from
+            Wattle Unicode. All valid scalar property IDs checked against the pinned owner. Old Kitty-derived corpus proof
+            is historical; official Unicode 17 corpus passes independently. No rule, decision or disposition change.
+          method: >-
+            https://github.com/LaurenceGuws/wattle/blob/99e03091be6b346267ab2bde0e4eac427cf0e4a8/wattle-unicode/src/grapheme_test.zig
+            test "Unicode 17 official corpus exact scalar and UTF8 boundaries"; standalone child archive pinned in VT.
+          baseline: 99e03091be6b346267ab2bde0e4eac427cf0e4a8
         howl_qualification_20261126_text_size_02:
           scope: Natural OSC66 clusters start at generated scalar width1 or2, then measure joined presentation/spacing adjustments
             before integer scaling; generated property data and complete grapheme corpus match pinned author hashes. CJK,
@@ -33547,7 +33563,7 @@ specifications:
         test: Unicode Core distinguishes addressed overwrite from consecutive grapheme input
         relation: protocol-family
       - file: howl-vt/src/unicode_17.zig
-        test: Unicode 17 generated transitions pass Kitty's complete grapheme proof
+        test: Unicode 17 terminal properties reuse exact Wattle grapheme classification
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_test.zig
         test: VS16 relocation shares complete-span placement with ordinary and sized text
@@ -33568,6 +33584,14 @@ specifications:
         test: Unicode Core natural scaled images and explicit width strings retain distinct shaped runs
         relation: protocol-family
       evidence:
+        wattle_unicode_transfer_20261202:
+          scope: Terminal width and attachment policy retained; shared Unicode 17 default grapheme boundaries now come from
+            Wattle Unicode. All valid scalar property IDs checked against the pinned owner. Old Kitty-derived corpus proof
+            is historical; official Unicode 17 corpus passes independently. No rule, decision or disposition change.
+          method: >-
+            https://github.com/LaurenceGuws/wattle/blob/99e03091be6b346267ab2bde0e4eac427cf0e4a8/wattle-unicode/src/grapheme_test.zig
+            test "Unicode 17 official corpus exact scalar and UTF8 boundaries"; standalone child archive pinned in VT.
+          baseline: 99e03091be6b346267ab2bde0e4eac427cf0e4a8
         wattle_text_transfer_20261202:
           scope: The previously local protocol-family Text proof moved unchanged to Wattle Text; the local VT/output
             tests above remain the terminal qualification. No semantic or disposition change.

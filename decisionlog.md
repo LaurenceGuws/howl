@@ -1679,3 +1679,20 @@ will grow in Text separately from this source transfer. Historical Text
 releases remain immutable. Four moved Text proof references in the protocol
 index retain exact external declaration provenance in their evidence records;
 the local VT and output test links and all protocol decisions remain unchanged.
+
+## Shared pure Unicode owner (2 December 2026)
+
+> ok we call it a sibling project, but hmm, then we need to ensure we dont pull in freetype/harfbuzz for a skinny vt build?
+
+> happy with that, do we still have a comp time switch between a semantical and a draw-command output api?
+
+> ok aligned comrade we can continue
+
+Plain VT may acquire the independent pure Zig Wattle Unicode package,
+not Text or graphical dependencies. Semantic access remains always
+available; optional drawing still selects the existing output factory.
+Retain terminal width/presentation flags, storage limits and continuation
+policy; use the same width lookup to retrieve exact shared property IDs.
+Remove the previous independent segmentation machine only after actual
+terminal and skinny dependency proofs. Keep old corpus provenance
+historical; current conformance follows the shared Unicode 17 owner.

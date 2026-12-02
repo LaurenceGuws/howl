@@ -2697,3 +2697,19 @@ test "Kitty underline styles and colour lifetime survive every wire split and bo
         }
     }
 }
+
+test "Unicode 17 regional indicator pairing after carriage return preserves both terminal profiles" {
+    for ([_][]const u8{ "", "\x1b[?2027h" }) |mode| {
+        var terminal = try Terminal.init(std.testing.allocator, 2, 40);
+        defer terminal.deinit();
+        try feed(&terminal, mode);
+        try feed(&terminal, "ASCII\r🇿🇦🇺");
+        const view = terminal.semanticView(0);
+        var scalars: [24]u21 = undefined;
+        try std.testing.expectEqualSlices(u21, &.{ 0x1f1ff, 0x1f1e6 }, view.cellScalarsAt(0, 0, &scalars));
+        const width = view.cellInfoAt(0, 0).width;
+        try std.testing.expectEqual(@as(u8, 2), width);
+        try std.testing.expectEqualSlices(u21, &.{0x1f1fa}, view.cellScalarsAt(0, width, &scalars));
+        try std.testing.expectEqual(@as(u16, 4), view.cursor_col);
+    }
+}

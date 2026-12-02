@@ -1,28 +1,25 @@
-//! Owns Kitty-equivalent generated Unicode 17 width and grapheme properties.
+//! Owns terminal width/presentation flags with exact Wattle Unicode 17
+//! grapheme property IDs; segmentation is owned by the shared package.
 //!
-//! Provenance: Kitty d4106ef2db687579a69fefc949a6dc1b662f3ca8
-//! `kitty/char-props-data.h` SHA-256
+//! Kitty width source: d4106ef2db687579a69fefc949a6dc1b662f3ca8,
+//! kitty/char-props-data.h SHA-256
 //! b93c81a8c54e2cfaa7b62585f0dc93172bbe2a4e21cec6def23065720c4bfdb4.
-//! `kitty_tests/GraphemeBreakTest.json` SHA-256
-//! 680e34a2773ab34d2ee0b4f3ee9a362cb95115ef54b1ad155cf746914f27c4d1.
-//! Regenerate or check with the two `tools/generate_unicode_17*.py` tools.
+//! Shared Unicode: wattle-unicode-v0.1.0-dev, Unicode17.0.0/UAX29 rev47.
+//! Regenerate/check with tools/generate_unicode_17.py and exact
+//! wattle-unicode/src/data inputs. No second transition table.
 
 const std = @import("std");
-
+const shared = @import("wattle_unicode");
 const data = @embedFile("unicode_17.bin");
-const grapheme_tests = @embedFile("unicode_17_graphemes.bin");
 const char_page_count = 4352;
 const char_value_count = 46592;
 const char_property_count = 106;
-const grapheme_page_count = 4096;
 const char_page_offset = 0;
 const char_value_offset = char_page_offset + char_page_count;
 const char_property_offset = char_value_offset + char_value_count;
-const grapheme_page_offset = char_property_offset + char_property_count * 4;
-const grapheme_value_offset = grapheme_page_offset + grapheme_page_count;
 
 comptime {
-    if (data.len != 61224) @compileError("invalid Unicode 17 table extent");
+    if (data.len != 51368) @compileError("invalid terminal Unicode 17 table extent");
 }
 
 // These class values are encoded by tools/generate_unicode_17.py.
@@ -128,29 +125,14 @@ pub const Properties = struct {
         };
     }
 
-    fn graphemeProperty(self: Properties) u7 {
-        return @intCast(self.value >> 25);
+    /// Reuse the exact shared classification without a second lookup.
+    pub fn graphemeProperty(self: Properties) shared.Property {
+        return @fromBackingInt(@as(u8, @truncate(self.value & 31)));
     }
 };
 
-/// Retains Kitty's generated bounded grapheme-transition state.
-pub const GraphemeState = struct {
-    value: u16 = 0,
-
-    /// Advances the generated transition machine by one scalar property.
-    pub fn step(self: GraphemeState, char_properties: Properties) GraphemeState {
-        const key = (@as(usize, self.value >> 7) << 7) |
-            char_properties.graphemeProperty();
-        const page = data[grapheme_page_offset + (key >> 4)];
-        const index = (@as(usize, page) << 4) | (key & 0xf);
-        return .{ .value = readU16(grapheme_value_offset + index * 2) };
-    }
-
-    /// Reports whether the most recent transition joins the current grapheme.
-    pub fn joinsCurrent(self: GraphemeState) bool {
-        return self.value & (@as(u16, 1) << 6) != 0;
-    }
-};
+/// One shared Unicode boundary state, with no terminal-owned machine.
+pub const GraphemeState = shared.State;
 
 /// Returns generated Unicode 17 properties for one scalar.
 pub fn properties(codepoint: u21) Properties {
@@ -159,10 +141,6 @@ pub fn properties(codepoint: u21) Properties {
     const index = (@as(usize, page) << 8) | (value & 0xff);
     const property_index: usize = data[char_value_offset + index];
     return .{ .value = readU32(char_property_offset + property_index * 4) };
-}
-
-fn readU16(offset: usize) u16 {
-    return std.mem.readInt(u16, data[offset..][0..2], .little);
 }
 
 fn readU32(offset: usize) u32 {
@@ -180,58 +158,12 @@ test "Unicode 17 generated properties preserve width and presentation values" {
     try std.testing.expect(properties(0xd800).isInvalid());
 }
 
-test "Unicode 17 generated grapheme transitions preserve cluster boundaries" {
-    var state = GraphemeState{};
-    state = state.step(properties('a'));
-    try std.testing.expect(state.joinsCurrent());
-    state = state.step(properties(0x0301));
-    try std.testing.expect(state.joinsCurrent());
-    state = state.step(properties('b'));
-    try std.testing.expect(!state.joinsCurrent());
-}
-
-test "Unicode 17 generated transitions pass Kitty's complete grapheme proof" {
-    var offset: usize = 0;
-    const test_count = readTestU16(&offset);
-    for (0..test_count) |_| {
-        const grapheme_count = grapheme_tests[offset];
-        offset += 1;
-        var state = GraphemeState{};
-        for (0..grapheme_count) |grapheme_index| {
-            const scalar_count = grapheme_tests[offset];
-            offset += 1;
-            for (0..scalar_count) |scalar_index| {
-                const codepoint = readTestU32(&offset);
-                state = state.step(properties(@intCast(codepoint)));
-                if (scalar_index == 0 and grapheme_index != 0) {
-                    try std.testing.expect(!state.joinsCurrent());
-                } else {
-                    try std.testing.expect(state.joinsCurrent());
-                }
-            }
-        }
+test "Unicode 17 terminal properties reuse exact Wattle grapheme classification" {
+    for (0..0x110000) |cp| {
+        if (cp >= 0xd800 and cp <= 0xdfff) continue;
+        const scalar: u21 = @intCast(cp);
+        try std.testing.expectEqual(try shared.property(scalar), properties(scalar).graphemeProperty());
     }
-    try std.testing.expectEqual(grapheme_tests.len, offset);
-}
-
-fn readTestU16(offset: *usize) u16 {
-    const result = std.mem.readInt(
-        u16,
-        grapheme_tests[offset.*..][0..2],
-        .little,
-    );
-    offset.* += 2;
-    return result;
-}
-
-fn readTestU32(offset: *usize) u32 {
-    const result = std.mem.readInt(
-        u32,
-        grapheme_tests[offset.*..][0..4],
-        .little,
-    );
-    offset.* += 4;
-    return result;
 }
 
 test "extend shortcut agrees with every generated grapheme state" {
@@ -240,9 +172,12 @@ test "extend shortcut agrees with every generated grapheme state" {
         for (0..char_property_count) |previous_index| {
             const previous: Properties = .{ .value = readU32(char_property_offset + previous_index * 4) };
             if (!next.extendJoinsAfter(previous)) continue;
-            for (0..512) |state_index| {
-                const prior: GraphemeState = .{ .value = @intCast(state_index << 7) };
-                try std.testing.expect(prior.step(previous).step(next).joinsCurrent());
+            for (std.enums.values(@TypeOf((GraphemeState{}).state))) |prior| {
+                var state: GraphemeState = .{ .state = prior };
+                // zig-audit: acknowledge discard
+                // reason: Establish the preceding property before checking the exact shortcut.
+                _ = state.pushProperty(previous.graphemeProperty());
+                try std.testing.expect(!state.pushProperty(next.graphemeProperty()));
             }
         }
     }
@@ -256,9 +191,12 @@ test "hangul shortcut agrees with every generated grapheme state" {
         for (0..char_property_count) |previous_index| {
             const previous: Properties = .{ .value = readU32(char_property_offset + previous_index * 4) };
             if (!next.hangulJoinsAfter(previous)) continue;
-            for (0..512) |state_index| {
-                const prior: GraphemeState = .{ .value = @intCast(state_index << 7) };
-                try std.testing.expect(prior.step(previous).step(next).joinsCurrent());
+            for (std.enums.values(@TypeOf((GraphemeState{}).state))) |prior| {
+                var state: GraphemeState = .{ .state = prior };
+                // zig-audit: acknowledge discard
+                // reason: Establish the preceding property before checking the exact shortcut.
+                _ = state.pushProperty(previous.graphemeProperty());
+                try std.testing.expect(!state.pushProperty(next.graphemeProperty()));
             }
             checked += 1;
         }
@@ -273,8 +211,9 @@ test "single-scalar GCB None pairs break across every generated property pair" {
         for (0..char_property_count) |previous_index| {
             const previous: Properties = .{ .value = readU32(char_property_offset + previous_index * 4) };
             if (!next.separatesSingleOther(previous)) continue;
-            const accepted = (GraphemeState{}).step(previous).step(next);
-            try std.testing.expect(!accepted.joinsCurrent());
+            var state: GraphemeState = .{};
+            try std.testing.expect(state.pushProperty(previous.graphemeProperty()));
+            try std.testing.expect(state.pushProperty(next.graphemeProperty()));
             checked += 1;
         }
     }

@@ -8,7 +8,7 @@ objective: >-
   Server and remote clients remain in howl-sessions.
 
 accepted:
-  vt: bounded caller-neutral terminal semantics, history, graphics, replies, input encoding, consequences, Unicode 17 occupancy, and grapheme ownership
+  vt: bounded caller-neutral terminal semantics, history, graphics, replies, input encoding, consequences, Unicode 17 occupancy, and terminal grapheme attachment policy using standalone Wattle Unicode
   pty: caller-polled platform process-terminal ownership with Linux PTY and Windows ConPTY child-process lifecycle
   text: independently owned Wattle Text, bounded font metrics, fallback, shaping, source-cluster identity, glyph lookup, and natural alpha rasterization
   app: direct PTY/VT lifecycle, bounded ordered I/O, geometry, signals, consequences and borrowed VT/Text immutable output without an intermediate instance or renderer

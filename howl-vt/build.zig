@@ -3,6 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
+    const unicode_module = unicode.module("wattle_unicode");
+
     // Pure optional-output leaves: no Text or canonical Terminal import.
     // zig-audit: acknowledge discard
     // reason: The named pure module remains registered for consumers; no local handle is needed.
@@ -23,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     module.addImport("vt_clipboard_grammar", clipboard_grammar);
+    module.addImport("wattle_unicode", unicode_module);
     const native_types = b.addTranslateC(.{ .root_source_file = b.path("include/howl_vt_native.h"), .target = target, .optimize = optimize });
     const native = b.addModule("howl_vt_native", .{ .root_source_file = b.path("src/native.zig"), .target = target, .optimize = optimize });
     native.addImport("howl_vt", module);
@@ -57,6 +61,10 @@ pub fn build(b: *std.Build) void {
     audit.dependOn(&zig_audit.step);
     check.dependOn(audit);
     const test_step = b.step("test", "Run every owned VT proof");
+    // Unicode's exact independent proof module is part of the VT gate.
+    // The pure dependency has no font, renderer or C library graph.
+    check.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
+    test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
 
     // Pure final vocabulary/validation proofs never load Text or the optional owner.
     for ([_][]const u8{ "commands", "validation", "limits" }) |leaf| {
@@ -135,6 +143,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     unit_module.addImport("vt_clipboard_grammar", clipboard_grammar);
+    unit_module.addImport("wattle_unicode", unicode_module);
     const unit = b.addTest(.{
         .name = "howl-vt-unit",
         .root_module = unit_module,
@@ -190,6 +199,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     simulation_module.addImport("vt_clipboard_grammar", clipboard_grammar);
+    simulation_module.addImport("wattle_unicode", unicode_module);
     const simulation = b.addExecutable(.{
         .name = "howl-vt-simulate",
         .root_module = simulation_module,

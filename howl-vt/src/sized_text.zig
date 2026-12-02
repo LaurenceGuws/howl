@@ -94,9 +94,10 @@ pub const Clusters = struct {
             if (self.explicit_width == 0) {
                 const props = unicode.properties(cp);
                 if (props.isInvalid()) continue;
-                const stepped = self.grapheme.step(props);
+                var stepped = self.grapheme;
+                const joins = !stepped.pushProperty(props.graphemeProperty());
                 const width = props.width();
-                if (cluster.count != 0 and width != 0 and !stepped.joinsCurrent()) {
+                if (cluster.count != 0 and width != 0 and !joins) {
                     self.utf8.i = start;
                     break;
                 }
@@ -104,7 +105,7 @@ pub const Clusters = struct {
                 if (cluster.count == 0) {
                     if (width == 0) continue;
                     cluster.width = if (width == 2) 2 else 1;
-                } else if (stepped.joinsCurrent()) {
+                } else if (joins) {
                     // Measure the completed grapheme before scaling it,
                     // as the author does for an in-command natural block.
                     if (cp == 0xfe0f and cluster.width == 1 and previous.?.isEmojiPresentationBase()) {
