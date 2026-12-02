@@ -25,6 +25,49 @@ fn release(owner: *output.Terminal, lease: output.Lease) void {
     owner.release(lease) catch unreachable;
 }
 
+// Test-only independent footprint oracle for owner-issued immutable cuts.
+// The original sampling destination may overhang; its clip must not.
+fn expectContained(rect: output.commands.Rect, bounds: output.commands.Rect) !void {
+    try std.testing.expect(rect.width != 0 and rect.height != 0);
+    try std.testing.expect(rect.x >= bounds.x and rect.y >= bounds.y);
+    try std.testing.expect(@as(i64, rect.x) + rect.width <= @as(i64, bounds.x) + bounds.width);
+    try std.testing.expect(@as(i64, rect.y) + rect.height <= @as(i64, bounds.y) + bounds.height);
+}
+
+fn expectCommandContained(command: output.commands.Command, bounds: output.commands.Rect) !void {
+    const clip = switch (command) {
+        .solid => |value| value.rect,
+        .alpha_mask => |value| value.clip,
+        .rgba => |value| value.clip,
+    };
+    try expectContained(clip, bounds);
+}
+
+fn checkedHold(owner: *output.Terminal) !output.Lease {
+    const lease = try owner.hold();
+    errdefer release(owner, lease);
+    const s = &lease.snapshot;
+    const strip: output.commands.Rect = .{ .x = 0, .y = 0, .width = s.surface.width, .height = s.cell_height };
+    for (0..s.rows) |row| {
+        inline for (.{ "backgrounds", "decorations", "glyphs" }) |phase| {
+            for (@field(s, phase)[row]) |command| try expectCommandContained(command, strip);
+        }
+    }
+    // Cursor commands are a separate surface-coordinate suffix; image
+    // planes are deliberately not classified as row-local text.
+    if (s.cursor) |cursor| {
+        const cell = s.cursor_cell orelse return error.MissingCursorCell;
+        try expectContained(cell, .{ .x = 0, .y = 0, .width = s.surface.width, .height = s.surface.height });
+        try std.testing.expectEqual(s.cell_height, cell.height);
+        try std.testing.expectEqual(@as(i32, 0), @mod(cell.y, @as(i32, s.cell_height)));
+        try expectCommandContained(cursor, cell);
+        for (s.cursor_ink) |command| try expectCommandContained(command, cell);
+    } else {
+        try std.testing.expect(s.cursor_cell == null and s.cursor_ink.len == 0);
+    }
+    return lease;
+}
+
 test "public owner holds exact bytes across placeholder input and font replacement" {
     const f = try font(12);
     defer f.deinit();
@@ -32,7 +75,7 @@ test "public owner holds exact bytes across placeholder input and font replaceme
     defer larger.deinit();
     const owner = try ready(a, f);
     defer destroy(owner);
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const pixels = try a.dupe(u8, held.snapshot.atlas_pixels);
     defer a.free(pixels);
@@ -62,7 +105,7 @@ test "accepted output cut freezes transparent color opacity across canonical mut
     try owner.feed("\x1b]21;transparent_background_color2=#112233@0.5\x1b\\");
     try owner.flush();
 
-    const old = try owner.hold();
+    const old = try checkedHold(owner);
     var old_held = true;
     defer if (old_held) release(owner, old);
     const held = old.snapshot.transparent_background[1].?;
@@ -87,7 +130,7 @@ test "accepted output cut freezes transparent color opacity across canonical mut
 
     release(owner, old);
     old_held = false;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expect(next.snapshot.content_revision > revision);
     try std.testing.expectEqualDeep(
@@ -104,7 +147,7 @@ test "native output retains SGR blink glyph tags and phase without reprojecting 
     defer destroy(owner);
     try owner.feed("\x1b[?25l\x1b[5mA\x1b[25mB");
     try owner.flush();
-    const old = try owner.hold();
+    const old = try checkedHold(owner);
     var held = true;
     defer if (held) release(owner, old);
     try std.testing.expect(old.snapshot.text_blink_rows[0]);
@@ -131,7 +174,7 @@ test "native output retains SGR blink glyph tags and phase without reprojecting 
     try std.testing.expectEqualDeep(glyphs, old.snapshot.glyphs[0]);
     release(owner, old);
     held = false;
-    const current = try owner.hold();
+    const current = try checkedHold(owner);
     defer release(owner, current);
     try std.testing.expect(!current.snapshot.text_blink_visible);
     try std.testing.expect(current.snapshot.text_blink_rows[0]);
@@ -156,7 +199,7 @@ test "native image output resolves physical P Q ancestry without mutating held c
     try std.testing.expectEqual(row, after_cursor.cursor_row);
     try std.testing.expectEqual(col, after_cursor.cursor_col);
     try owner.flush();
-    const first = try owner.hold();
+    const first = try checkedHold(owner);
     var held = true;
     defer if (held) release(owner, first);
     try std.testing.expectEqual(@as(usize, 2), first.snapshot.graphics.positive.len);
@@ -177,7 +220,7 @@ test "native image output resolves physical P Q ancestry without mutating held c
     try std.testing.expectEqualSlices(u8, image_bytes, first.snapshot.graphics.images[1].pixels);
     release(owner, first);
     held = false;
-    const moved = try owner.hold();
+    const moved = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 2), moved.snapshot.graphics.positive.len);
     const moved_child = moved.snapshot.graphics.positive[1].rgba.destination;
     try std.testing.expectEqual(@as(i32, 3) * cell_width, moved_child.x);
@@ -187,7 +230,7 @@ test "native image output resolves physical P Q ancestry without mutating held c
     // Exact signed left clipping is not expressible by a u16 cell-column.
     try owner.feed("\x1b_Ga=p,i=92,p=4,P=91,Q=3,H=-2,V=0,c=3,z=1,q=2\x1b\\");
     try owner.flush();
-    const clipped = try owner.hold();
+    const clipped = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 2), clipped.snapshot.graphics.positive.len);
     const negative = clipped.snapshot.graphics.positive[1].rgba.destination;
     try std.testing.expectEqual(-cell_width, negative.x);
@@ -199,7 +242,7 @@ test "native image output resolves physical P Q ancestry without mutating held c
     try std.testing.expectEqualDeep(negative, clipped.snapshot.graphics.positive[1].rgba.destination);
     try std.testing.expectEqualSlices(u8, image_bytes, clipped.snapshot.graphics.images[1].pixels);
     release(owner, clipped);
-    const deleted = try owner.hold();
+    const deleted = try checkedHold(owner);
     defer release(owner, deleted);
     try std.testing.expectEqual(@as(usize, 0), deleted.snapshot.graphics.positive.len);
     try std.testing.expectEqual(@as(usize, 0), deleted.snapshot.graphics.images.len);
@@ -217,13 +260,13 @@ test "native image output follows Unicode virtual parent cells with immutable he
         "\x1b_Ga=t,f=32,s=1,v=1,i=43,q=2;AQIDBA==\x1b\\" ++
         "\x1b_Ga=p,i=43,p=4,P=42,Q=3,H=2,V=1,z=1,q=2\x1b\\");
     try owner.flush();
-    const unanchored = try owner.hold();
+    const unanchored = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 0), unanchored.snapshot.graphics.positive.len);
     try owner.release(unanchored);
 
     try owner.feed("\x1b[2;3H" ++ styled);
     try owner.flush();
-    const initial = try owner.hold();
+    const initial = try checkedHold(owner);
     var holding = true;
     defer if (holding) release(owner, initial);
     try std.testing.expectEqual(@as(usize, 1), initial.snapshot.graphics.positive.len);
@@ -244,7 +287,7 @@ test "native image output follows Unicode virtual parent cells with immutable he
     try std.testing.expectEqualSlices(u8, old_bytes, initial.snapshot.graphics.images[1].pixels);
     release(owner, initial);
     holding = false;
-    const moved = try owner.hold();
+    const moved = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 1), moved.snapshot.graphics.positive.len);
     const relocated = moved.snapshot.graphics.positive[0].rgba.destination;
     try std.testing.expectEqual(@as(i32, 6) * width, relocated.x);
@@ -254,7 +297,7 @@ test "native image output follows Unicode virtual parent cells with immutable he
 
     try owner.feed("\x1b[4;5H\x1b[X");
     try owner.flush();
-    const absent = try owner.hold();
+    const absent = try checkedHold(owner);
     defer release(owner, absent);
     try std.testing.expectEqual(@as(usize, 0), absent.snapshot.graphics.positive.len);
     try std.testing.expectEqual(data_revision, owner.observation().images(0).content_generation);
@@ -269,7 +312,7 @@ test "native indexed Kitty images refresh palette-derived pixels without changin
         "\x1b_Ga=T,f=8,s=2,v=1,i=91,z=1,C=1,q=2;Afg=\x1b\\" ++
         "\x1b[3;2H\x1b_Ga=T,f=16,s=2,v=1,i=92,z=1,C=1,q=2;AoD5/w==\x1b\\");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var holding = true;
     defer if (holding) release(owner, held);
     try std.testing.expectEqual(@as(usize, 2), held.snapshot.graphics.images.len);
@@ -294,7 +337,7 @@ test "native indexed Kitty images refresh palette-derived pixels without changin
     release(owner, held);
     holding = false;
 
-    const updated = try owner.hold();
+    const updated = try checkedHold(owner);
     try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 255, 0x77, 0x88, 0x99, 255 }, updated.snapshot.graphics.images[0].pixels);
     try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb, 0xcc, 128, 0x44, 0x55, 0x66, 255 }, updated.snapshot.graphics.images[1].pixels);
     try std.testing.expect(@backingInt(updated.snapshot.graphics.images[0].resource.generation) > @backingInt(first_generation));
@@ -307,7 +350,7 @@ test "native indexed Kitty images refresh palette-derived pixels without changin
     try owner.feed("\x1b]4;17;#123456\x1b\\");
     try owner.flush();
     try std.testing.expectEqual(unchanged, owner.observation().images(0).content_generation);
-    const unrelated = try owner.hold();
+    const unrelated = try checkedHold(owner);
     defer release(owner, unrelated);
     try std.testing.expectEqualDeep(refreshed_resource, unrelated.snapshot.graphics.images[0].resource);
     try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 255, 0x77, 0x88, 0x99, 255 }, unrelated.snapshot.graphics.images[0].pixels);
@@ -319,7 +362,7 @@ test "public output OOM preserves held output and retries newer canonical input"
     var failing = std.testing.FailingAllocator.init(a, .{});
     const owner = try ready(failing.allocator(), f);
     defer destroy(owner);
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const pixels = try a.dupe(u8, held.snapshot.atlas_pixels);
     defer a.free(pixels);
@@ -346,13 +389,13 @@ test "public leases reject wrong owner duplicate stale and destruction while hel
     try owner.flush();
     const other = try ready(a, f);
     defer destroy(other);
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     try std.testing.expectError(error.LeaseBusy, owner.hold());
     try std.testing.expectError(error.LeaseBusy, owner.deinit());
     try std.testing.expectError(error.InvalidLease, other.release(held));
     try owner.release(held);
     try std.testing.expectError(error.InvalidLease, owner.release(held));
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expectError(error.InvalidLease, owner.release(held));
 }
@@ -364,13 +407,13 @@ test "canonical occurrence rejects old lease when fixed buffer reuses owner addr
     defer a.free(storage);
     var fixed = std.heap.FixedBufferAllocator.init(storage);
     const first = try ready(fixed.allocator(), f);
-    const old = try first.hold();
+    const old = try checkedHold(first);
     try first.release(old);
     try first.deinit();
     fixed.reset();
     const second = try ready(fixed.allocator(), f);
     defer destroy(second);
-    const current = try second.hold();
+    const current = try checkedHold(second);
     defer release(second, current);
     try std.testing.expect(first == second);
     try std.testing.expectEqual(old.serial, current.serial);
@@ -415,7 +458,7 @@ test "default owner feeds before busy transfer tryLock and later flushes latest 
     transfer.lockUncancelable(io);
     var locked = true;
     defer if (locked) transfer.unlock(io);
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var held_live = true;
     defer if (held_live) release(owner, held);
     const pixels = try a.dupe(u8, held.snapshot.atlas_pixels);
@@ -435,7 +478,7 @@ test "default owner feeds before busy transfer tryLock and later flushes latest 
     try std.testing.expect(transfer.tryLock());
     defer transfer.unlock(io);
     try owner.flush();
-    const latest = try owner.hold();
+    const latest = try checkedHold(owner);
     defer release(owner, latest);
     try std.testing.expect(latest.snapshot.glyphs[0].len >= 6);
 }
@@ -509,7 +552,7 @@ test "public owner presents history beyond the proof bound" {
     for (0..64) |_| try owner.feed("line\r\n");
     owner.selectHistoryOffset(32);
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u32, 32), held.snapshot.history_offset);
     try std.testing.expect(held.snapshot.history_count >= 32);
@@ -526,7 +569,7 @@ test "public owner renders beyond the proof geometry and at the product bounds" 
     try owner.feed("\x1b[42;128HX");
     try owner.flush();
     {
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         defer release(owner, held);
         try std.testing.expectEqual(@as(u16, 42), held.snapshot.rows);
         try std.testing.expectEqual(@as(u16, 128), held.snapshot.cols);
@@ -535,7 +578,7 @@ test "public owner renders beyond the proof geometry and at the product bounds" 
     try owner.resize(192, 512);
     try owner.feed("\x1b[192;512HY");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u16, 192), held.snapshot.rows);
     try std.testing.expectEqual(@as(u16, 512), held.snapshot.cols);
@@ -553,7 +596,7 @@ test "wide contextual row and held output survive resize" {
     try owner.resize(42, 128);
     try owner.feed("\x1b[Hheld");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const old = try a.dupe(output.commands.Command, held.snapshot.glyphs[0]);
     defer a.free(old);
@@ -596,7 +639,7 @@ test "block cursor emits recolored ink and held cursor survives movement" {
     defer destroy(owner);
     try owner.feed("A\x1b[H");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const cursor = held.snapshot.cursor.?.solid;
     try std.testing.expectEqual(@as(?@import("howl_vt").Terminal.CursorShape, .block), held.snapshot.cursor_shape);
@@ -632,7 +675,7 @@ test "block cursor allocation failure preserves accepted output and retries" {
     defer destroy(owner);
     try owner.feed("\x1b[?25lA\x1b[H");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expect(held.snapshot.cursor == null);
     try owner.feed("\x1b[?25h");
@@ -651,7 +694,7 @@ test "public owner emits generated box and block glyphs" {
     defer destroy(owner);
     try owner.feed("\x1b[?25l┌─┐\r\n│█│\r\n└─┘");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expect(held.snapshot.glyphs[0].len >= 3);
     try std.testing.expect(held.snapshot.glyphs[1].len >= 3);
@@ -665,7 +708,7 @@ test "public owner emits all underline styles and dim text" {
     defer destroy(owner);
     try owner.feed("\x1b[?25l\x1b[2;4:2mA\x1b[4:3mB\x1b[4:4mC\x1b[4:5mD");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expect(held.snapshot.decorations[0].len >= 4);
     try std.testing.expect(held.snapshot.glyphs[0].len == 4);
@@ -679,7 +722,7 @@ test "row command limit preserves held output and accepts a simpler later scene"
     defer destroy(owner);
     try owner.feed("\x1b[?25lA");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const saved = try a.dupe(output.commands.Command, held.snapshot.glyphs[0]);
     defer a.free(saved);
@@ -700,7 +743,7 @@ test "full-width dotted underline stays within the ordinary row command bound" {
     try owner.feed("\x1b[?25l\x1b[?7l\x1b[4:4m");
     try owner.feed(&@as([512]u8, @splat('A')));
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 512), held.snapshot.decorations[0].len);
     try std.testing.expectEqual(@as(usize, 512), held.snapshot.glyphs[0].len);
@@ -715,19 +758,19 @@ test "accepted content revision follows output not cursor-only changes" {
     defer destroy(owner);
     try owner.feed("A\x1b[H");
     try owner.flush();
-    const first = try owner.hold();
+    const first = try checkedHold(owner);
     const content = first.snapshot.content_revision;
     const semantic = first.snapshot.terminal_revision;
     try owner.release(first);
     try owner.feed("\x1b[2;2H");
     try owner.flush();
-    const moved = try owner.hold();
+    const moved = try checkedHold(owner);
     try std.testing.expectEqual(content, moved.snapshot.content_revision);
     try std.testing.expect(moved.snapshot.terminal_revision > semantic);
     try owner.release(moved);
     try owner.replaceWorkingBorrowed(larger, .{});
     try owner.flush();
-    const replaced = try owner.hold();
+    const replaced = try checkedHold(owner);
     defer release(owner, replaced);
     try std.testing.expect(replaced.snapshot.content_revision > content);
 }
@@ -739,7 +782,7 @@ test "held cursor metadata stays tied to its accepted frame" {
     defer destroy(owner);
     try owner.feed("\x1b[?12lA\x1b[H");
     try owner.flush();
-    const old = try owner.hold();
+    const old = try checkedHold(owner);
     try std.testing.expect(!old.snapshot.cursor_blink);
     const revision = old.snapshot.terminal_revision;
     try owner.feed("\x1b[?12h");
@@ -747,7 +790,7 @@ test "held cursor metadata stays tied to its accepted frame" {
     try std.testing.expect(!old.snapshot.cursor_blink);
     try std.testing.expectEqual(revision, old.snapshot.terminal_revision);
     try owner.release(old);
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expect(next.snapshot.cursor_blink);
     try std.testing.expect(next.snapshot.terminal_revision > revision);
@@ -760,7 +803,7 @@ test "color glyph uses its own immutable resource including block cursor ink" {
     defer destroy(owner);
     try owner.feed("M😀\x1b[2G");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const color = held.snapshot.color_resource orelse return error.MissingColorResource;
     try std.testing.expect(!std.meta.eql(color, held.snapshot.resource));
@@ -792,7 +835,7 @@ fn colorAllocationProof(allocator: std.mem.Allocator, f: *text.FontSet) !void {
     defer destroy(owner);
     try owner.feed("M😀\x1b[2G");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expect(held.snapshot.color_resource != null);
 }
@@ -810,7 +853,7 @@ test "warmed alpha and color rows keep accepted resource identities" {
     defer destroy(owner);
     try owner.feed("\x1b[?25lA😀B");
     try owner.flush();
-    const first = try owner.hold();
+    const first = try checkedHold(owner);
     const alpha = first.snapshot.resource;
     const color = first.snapshot.color_resource orelse return error.MissingColorResource;
     try owner.release(first);
@@ -819,7 +862,7 @@ test "warmed alpha and color rows keep accepted resource identities" {
     // atlas; the emitter must name accepted resources without a rebind pass.
     try owner.feed("\x1b[1;6HA😀");
     try owner.flush();
-    const warmed = try owner.hold();
+    const warmed = try checkedHold(owner);
     defer release(owner, warmed);
     try std.testing.expectEqualDeep(alpha, warmed.snapshot.resource);
     try std.testing.expectEqualDeep(color, warmed.snapshot.color_resource orelse return error.MissingColorResource);
@@ -846,7 +889,7 @@ test "cursor cell geometry is retained independently of its painted shape" {
     defer destroy(owner);
     try owner.feed("\x1b[6 q界\x1b[H");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const cell = held.snapshot.cursor_cell.?;
     const painted = held.snapshot.cursor.?.solid.rect;
@@ -866,7 +909,7 @@ test "DEC sized rows and cursor are accepted without changing held output" {
     try owner.resize(4, 79);
     try owner.feed("\x1b[2J\x1b[H\x1b#6Wide\x1b[2;1H\x1b#3Tall\x1b[3;1H\x1b#4Tall\x1b[1;2H\x1b[?25h");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     const generation = held.snapshot.row_generations[0];
     const cell = held.snapshot.cursor_cell.?;
     try std.testing.expectEqual(held.snapshot.cell_width * 2, cell.width);
@@ -878,7 +921,7 @@ test "DEC sized rows and cursor are accepted without changing held output" {
     try owner.flush();
     try std.testing.expectEqualDeep(first, held.snapshot.glyphs[0]);
     try owner.release(held);
-    const narrow = try owner.hold();
+    const narrow = try checkedHold(owner);
     defer release(owner, narrow);
     try std.testing.expect(narrow.snapshot.glyphs[0].len > 0);
     try std.testing.expect(narrow.snapshot.row_generations[0] != generation);
@@ -892,7 +935,7 @@ test "public output reports narrow command damage only for exact incremental row
     try owner.resize(4, 20);
     try owner.feed("\x1b[?25lABCDEFXY");
     try owner.flush();
-    const initial = try owner.hold();
+    const initial = try checkedHold(owner);
     const revision = initial.snapshot.content_revision;
     try std.testing.expect(initial.snapshot.row_damage[0] == null);
     try owner.release(initial);
@@ -901,7 +944,7 @@ test "public output reports narrow command damage only for exact incremental row
     // must leave the other glyphs and their resource generation identical.
     try owner.feed("\x1b[1;3HX");
     try owner.flush();
-    const changed = try owner.hold();
+    const changed = try checkedHold(owner);
     try std.testing.expectEqual(revision + 1, changed.snapshot.content_revision);
     const band = changed.snapshot.row_damage[0] orelse return error.MissingDamage;
     try std.testing.expect(band.first > 0 and band.after < changed.snapshot.surface.width);
@@ -913,7 +956,7 @@ test "public output reports narrow command damage only for exact incremental row
     // one row's source cells are relevant to a particular consumer.
     try owner.feed("\x1b[?5h");
     try owner.flush();
-    const reversed = try owner.hold();
+    const reversed = try checkedHold(owner);
     defer release(owner, reversed);
     try std.testing.expect(reversed.snapshot.row_damage[0] == null);
     try std.testing.expect(reversed.snapshot.visual_context > changed.snapshot.visual_context);
@@ -930,7 +973,7 @@ test "dense decorated row fits ordinary command capacity" {
         if (i % 2 == 0) try owner.feed("\x1b[41mA") else try owner.feed("\x1b[44mA");
     }
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 512), held.snapshot.glyphs[0].len);
 }
@@ -947,7 +990,7 @@ test "dense decorated multi-glyph row fits the automatic command bound" {
         try owner.feed("x\u{0301}\u{0301}\u{0301}\u{0301}");
     }
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const count = held.snapshot.backgrounds[0].len + held.snapshot.decorations[0].len + held.snapshot.glyphs[0].len;
     try std.testing.expect(count > 512 * 5);
@@ -962,7 +1005,7 @@ test "dense output allocation failure preserves the held frame and retries" {
     try owner.resize(1, 512);
     try owner.feed("\x1b[?25lA");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const before = try a.dupe(output.commands.Command, held.snapshot.glyphs[0]);
     defer a.free(before);
@@ -991,7 +1034,7 @@ test "single-row explicit-width OSC 66 remains drawable with cursor on any cell"
         const move = try std.fmt.bufPrint(&sequence, "\x1b[1;{d}H", .{col + 1});
         try owner.feed(move);
         try owner.flush();
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         try std.testing.expect(held.snapshot.glyphs[0].len != 0);
         try std.testing.expectEqual(@as(i32, @intCast(col * held.snapshot.cell_width)), held.snapshot.cursor_cell.?.x);
         try owner.release(held);
@@ -1011,7 +1054,7 @@ test "single-row explicit-width OSC 66 remains drawable in history" {
     try owner.feed("\x1b[?25l\x1b]66;s=1:w=7;X\x07\r\nnext\r\n");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u32, 1), held.snapshot.history_offset);
     try std.testing.expectEqual(@as(u21, 'X'), owner.observation().semanticView(1).cellAt(0, 0));
@@ -1026,7 +1069,7 @@ test "scaled row strips repair together while a prior frame is held" {
     try owner.resize(3, 12);
     try owner.feed("\x1b[H\x1b]66;s=2;X\x07");
     try owner.flush();
-    const old = try owner.hold();
+    const old = try checkedHold(owner);
     defer release(owner, old);
     try std.testing.expect(old.snapshot.glyphs[0].len != 0);
     try std.testing.expect(old.snapshot.glyphs[1].len != 0);
@@ -1050,14 +1093,14 @@ test "fractional single-row text remains drawable in history" {
     try owner.resize(2, 12);
     try owner.feed("\x1b[?25l\x1b[4:3m\x1b]66;s=1:n=1:d=2:h=2:v=2;e\u{0301}\x07\x1b[0m");
     try owner.flush();
-    const live = try owner.hold();
+    const live = try checkedHold(owner);
     try std.testing.expect(live.snapshot.glyphs[0].len != 0);
     const live_glyph = live.snapshot.glyphs[0][0].alpha_mask;
     release(owner, live);
     try owner.feed("\r\nnext\r\n");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u32, 1), held.snapshot.history_offset);
     try std.testing.expectEqual(@as(u21, 'e'), owner.observation().semanticView(1).cellAt(0, 0));
@@ -1078,7 +1121,7 @@ test "unplaced image does not prevent text output" {
     try owner.feed("\x1b_Ga=t,f=32,s=1,v=1,i=56,q=2;/wAA/w==\x1b\\after");
     try std.testing.expectEqual(@as(usize, 1), owner.observation().images(0).imageCount());
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     try std.testing.expect(held.snapshot.glyphs[0].len != 0);
     const glyphs = try a.dupe(output.commands.Command, held.snapshot.glyphs[0]);
     defer a.free(glyphs);
@@ -1087,7 +1130,7 @@ test "unplaced image does not prevent text output" {
     try std.testing.expectEqualDeep(glyphs, held.snapshot.glyphs[0]);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     release(owner, held);
-    const placed = try owner.hold();
+    const placed = try checkedHold(owner);
     defer release(owner, placed);
     try std.testing.expectEqual(@as(usize, 1), placed.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), placed.snapshot.graphics.positive.len);
@@ -1101,7 +1144,7 @@ test "held RGBA graphics survives deletion and replacement without canonical rep
     defer destroy(owner);
     try owner.feed("\x1b_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\x1b\\");
     try owner.flush();
-    const original = try owner.hold();
+    const original = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 1), original.snapshot.graphics.images.len);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, original.snapshot.graphics.images[0].pixels);
     const first_resource = original.snapshot.graphics.images[0].resource;
@@ -1113,13 +1156,13 @@ test "held RGBA graphics survives deletion and replacement without canonical rep
     try std.testing.expectEqualDeep(first_command, original.snapshot.graphics.positive[0]);
     release(owner, original);
 
-    const empty = try owner.hold();
+    const empty = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 0), empty.snapshot.graphics.images.len);
     release(owner, empty);
 
     try owner.feed("\x1b_Ga=T,f=32,s=1,v=1,i=57,C=1,q=2;AAD//w==\x1b\\");
     try owner.flush();
-    const blue = try owner.hold();
+    const blue = try checkedHold(owner);
     defer release(owner, blue);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, blue.snapshot.graphics.images[0].pixels);
     try std.testing.expectEqual(first_resource.resource, blue.snapshot.graphics.images[0].resource.resource);
@@ -1134,7 +1177,7 @@ test "Unicode-placeholder Kitty image projects without rasterizing its reserved 
     const placeholder = "\x1b[1;1H\x1b[38;5;56m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\x1b[0m";
     try owner.feed("\x1b_Ga=t,f=32,s=1,v=1,i=56,q=2;/wAA/w==\x1b\\" ++ placeholder);
     try owner.flush();
-    const missing = try owner.hold();
+    const missing = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 0), missing.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 0), missing.snapshot.glyphs[0].len);
     release(owner, missing);
@@ -1144,7 +1187,7 @@ test "Unicode-placeholder Kitty image projects without rasterizing its reserved 
     try std.testing.expectEqual(@as(usize, 2), canonical_images.placementCount());
     try std.testing.expect(canonical_images.placement(1) != null);
     try owner.flush();
-    const shown = try owner.hold();
+    const shown = try checkedHold(owner);
     var shown_pinned = true;
     defer if (shown_pinned) release(owner, shown);
     try std.testing.expectEqual(@as(usize, 1), shown.snapshot.graphics.images.len);
@@ -1159,14 +1202,14 @@ test "Unicode-placeholder Kitty image projects without rasterizing its reserved 
 
     try owner.feed("\x1b[1;2H");
     try owner.flush();
-    const cursor_only = try owner.hold();
+    const cursor_only = try checkedHold(owner);
     try std.testing.expectEqual(image_generation, cursor_only.snapshot.graphics.images[0].resource.generation);
     try std.testing.expectEqual(content_revision, cursor_only.snapshot.content_revision);
     release(owner, cursor_only);
 
     try owner.feed("\x1b[1;1HX");
     try owner.flush();
-    const erased = try owner.hold();
+    const erased = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 0), erased.snapshot.graphics.images.len);
     release(owner, erased);
 
@@ -1174,13 +1217,13 @@ test "Unicode-placeholder Kitty image projects without rasterizing its reserved 
     // It must nevertheless reproject the virtual image from canonical cells.
     try owner.feed(placeholder);
     try owner.flush();
-    const returned = try owner.hold();
+    const returned = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 1), returned.snapshot.graphics.negative.len);
     release(owner, returned);
 
     try owner.feed("\x1b_Ga=d,d=i,i=56,p=7,q=2\x1b\\");
     try owner.flush();
-    const removed = try owner.hold();
+    const removed = try checkedHold(owner);
     defer release(owner, removed);
     try std.testing.expectEqual(@as(usize, 0), removed.snapshot.graphics.images.len);
 }
@@ -1191,7 +1234,7 @@ test "all canonical Kitty image identities publish with exact bindings and immut
     const owner = try ready(a, f);
     defer destroy(owner);
     const count = @import("howl_vt").Terminal.maximum_images;
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var holding = true;
     defer if (holding) release(owner, held);
     const original = try a.dupe(output.commands.Command, held.snapshot.glyphs[0]);
@@ -1210,7 +1253,7 @@ test "all canonical Kitty image identities publish with exact bindings and immut
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     release(owner, held);
     holding = false;
-    const full = try owner.hold();
+    const full = try checkedHold(owner);
     var full_held = true;
     defer if (full_held) release(owner, full);
     try std.testing.expectEqual(count, full.snapshot.graphics.images.len);
@@ -1234,7 +1277,7 @@ test "all canonical Kitty image identities publish with exact bindings and immut
     release(owner, full);
     full_held = false;
     {
-        const changed = try owner.hold();
+        const changed = try checkedHold(owner);
         defer release(owner, changed);
         try std.testing.expectEqual(count, changed.snapshot.graphics.images.len);
         try std.testing.expectEqual(count + 1, changed.snapshot.graphics.positive.len);
@@ -1244,7 +1287,7 @@ test "all canonical Kitty image identities publish with exact bindings and immut
     }
     try owner.feed("\x1b_Ga=d,d=A,q=2\x1b\\");
     try owner.flush();
-    const recovered = try owner.hold();
+    const recovered = try checkedHold(owner);
     defer release(owner, recovered);
     try std.testing.expectEqual(@as(usize, 0), recovered.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 0), recovered.snapshot.graphics.positive.len);
@@ -1269,7 +1312,7 @@ test "eight completely clipped Kitty images do not consume output resource quota
     }
     try owner.replaceWorkingBorrowed(small, .{});
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.positive.len);
@@ -1289,7 +1332,7 @@ test "malformed Kitty placeholder run does not hide later valid runs on its row"
             "\x1b[2;1H" ++ valid ++ "\x1b[0m",
     );
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 2), held.snapshot.graphics.negative.len);
@@ -1308,7 +1351,7 @@ test "direct Kitty images have deterministic deep negative and positive paint or
             "\x1b[H\x1b_Ga=T,f=32,s=1,v=1,i=3,z=1,C=1,q=2;AAD//w==\x1b\\",
     );
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 3), held.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.deep.len);
@@ -1333,7 +1376,7 @@ test "direct output preserves Kitty source crop and destination pixel offsets" {
             "\x1b[1;1H\x1b_Ga=p,i=11,p=3,x=1,y=0,w=1,h=2,c=2,r=3,X=2,Y=4,z=-7,C=1,q=2\x1b\\",
     );
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.negative.len);
     const command = held.snapshot.graphics.negative[0].rgba;
@@ -1363,7 +1406,7 @@ test "tall physical image survives scrolling when its anchor is above the viewpo
     try owner.resize(4, 4);
     try owner.feed("\x1b[H\x1b_Ga=T,f=32,s=1,v=4,i=56,r=3,C=1,q=2;/wAA//8AAP//AAD//wAA/w==\x1b\\");
     try owner.flush();
-    const first = try owner.hold();
+    const first = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 1), first.snapshot.graphics.positive.len);
     try std.testing.expectEqual(@as(i32, 0), first.snapshot.graphics.positive[0].rgba.destination.y);
     const cell_height = first.snapshot.cell_height;
@@ -1372,14 +1415,14 @@ test "tall physical image survives scrolling when its anchor is above the viewpo
     try std.testing.expectEqual(@as(i32, 0), first.snapshot.graphics.positive[0].rgba.destination.y);
     release(owner, first);
 
-    const scrolled = try owner.hold();
+    const scrolled = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 1), scrolled.snapshot.graphics.positive.len);
     try std.testing.expectEqual(-@as(i32, cell_height), scrolled.snapshot.graphics.positive[0].rgba.destination.y);
     release(owner, scrolled);
 
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const history = try owner.hold();
+    const history = try checkedHold(owner);
     defer release(owner, history);
     try std.testing.expectEqual(@as(u32, 1), history.snapshot.history_offset);
     try std.testing.expectEqual(@as(i32, 0), history.snapshot.graphics.positive[0].rgba.destination.y);
@@ -1392,7 +1435,7 @@ test "Sixel decoded pixels reach direct graphics commands without Render" {
     defer destroy(owner);
     try owner.feed("\x1b[H\x1bPq\"1;1;3;6#1;2;100;0;0!3~\x1b\\");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.positive.len);
@@ -1410,7 +1453,7 @@ test "every graphics staging allocation failure retains the previous cut and ret
     var failing = std.testing.FailingAllocator.init(a, .{});
     const owner = try ready(failing.allocator(), f);
     defer destroy(owner);
-    const original = try owner.hold();
+    const original = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 0), original.snapshot.graphics.images.len);
     const glyphs = try a.dupe(output.commands.Command, original.snapshot.glyphs[0]);
     defer a.free(glyphs);
@@ -1427,7 +1470,7 @@ test "every graphics staging allocation failure retains the previous cut and ret
     try owner.flush();
     try std.testing.expectEqualDeep(glyphs, original.snapshot.glyphs[0]);
     release(owner, original);
-    const recovered = try owner.hold();
+    const recovered = try checkedHold(owner);
     defer release(owner, recovered);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, recovered.snapshot.graphics.images[0].pixels);
 }
@@ -1440,7 +1483,7 @@ test "fractional generated and colour glyphs survive history" {
     try owner.resize(2, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=1:n=1:d=2;─\x07\x1b[1;5H\x1b]66;s=1:n=1:d=2;😀\x07");
     try owner.flush();
-    const live = try owner.hold();
+    const live = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 2), live.snapshot.glyphs[0].len);
     const alpha = live.snapshot.glyphs[0][0].alpha_mask;
     const rgba = live.snapshot.glyphs[0][1].rgba;
@@ -1448,7 +1491,7 @@ test "fractional generated and colour glyphs survive history" {
     try owner.feed("\r\nnext\r\n");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 2), held.snapshot.glyphs[0].len);
     const history_alpha = held.snapshot.glyphs[0][0].alpha_mask;
@@ -1468,7 +1511,7 @@ test "primary image does not block a clean alternate screen" {
     defer destroy(owner);
     try owner.feed("\x1b_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\x1b\\\x1b[?1049hALT");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     try std.testing.expect(held.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     try std.testing.expect(held.snapshot.glyphs[0].len != 0);
@@ -1478,7 +1521,7 @@ test "primary image does not block a clean alternate screen" {
     try owner.flush();
     try std.testing.expectEqualDeep(glyphs, held.snapshot.glyphs[0]);
     release(owner, held);
-    const primary = try owner.hold();
+    const primary = try checkedHold(owner);
     defer release(owner, primary);
     try std.testing.expect(!primary.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 1), primary.snapshot.graphics.images.len);
@@ -1492,7 +1535,7 @@ test "alternate image does not block a clean primary screen" {
     defer destroy(owner);
     try owner.feed("\x1b[?47h\x1b_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\x1b\\\x1b[?47lPRIMARY");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     try std.testing.expect(!held.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     try std.testing.expect(held.snapshot.glyphs[0].len != 0);
@@ -1502,7 +1545,7 @@ test "alternate image does not block a clean primary screen" {
     try owner.flush();
     try std.testing.expectEqualDeep(glyphs, held.snapshot.glyphs[0]);
     release(owner, held);
-    const alternate = try owner.hold();
+    const alternate = try checkedHold(owner);
     defer release(owner, alternate);
     try std.testing.expect(alternate.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 1), alternate.snapshot.graphics.images.len);
@@ -1515,13 +1558,13 @@ test "an inactive placement does not hide an active placement" {
     defer destroy(owner);
     try owner.feed("\x1b_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\x1b\\\x1b[?47hALT\x1b_Ga=T,f=32,s=1,v=1,i=57,C=1,q=2;/wAA/w==\x1b\\");
     try owner.flush();
-    const with_image = try owner.hold();
+    const with_image = try checkedHold(owner);
     try std.testing.expectEqual(@as(usize, 1), with_image.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), with_image.snapshot.graphics.positive.len);
     release(owner, with_image);
     try owner.feed("\x1b_Ga=d,d=i,i=57,q=2\x1b\\");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     try std.testing.expect(held.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     try std.testing.expect(held.snapshot.glyphs[0].len != 0);
@@ -1529,7 +1572,7 @@ test "an inactive placement does not hide an active placement" {
     try owner.flush();
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
     release(owner, held);
-    const primary = try owner.hold();
+    const primary = try checkedHold(owner);
     defer release(owner, primary);
     try std.testing.expectEqual(@as(usize, 1), primary.snapshot.graphics.images.len);
 }
@@ -1542,13 +1585,13 @@ test "direct output resolves a multi-row lead across the history boundary" {
     try owner.resize(3, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=2;X\x07");
     try owner.flush();
-    var held = try owner.hold();
+    var held = try checkedHold(owner);
     try std.testing.expect(held.snapshot.glyphs[1].len != 0);
     const lower = held.snapshot.glyphs[1][0].alpha_mask;
     release(owner, held);
     try owner.feed("\x1b[S");
     try owner.flush();
-    held = try owner.hold();
+    held = try checkedHold(owner);
     try std.testing.expect(held.snapshot.glyphs[0].len != 0);
     const after = held.snapshot.glyphs[0][0].alpha_mask;
     try std.testing.expectEqualDeep(lower.destination, after.destination);
@@ -1558,7 +1601,7 @@ test "direct output resolves a multi-row lead across the history boundary" {
     release(owner, held);
     owner.selectHistoryOffset(1);
     try owner.flush();
-    held = try owner.hold();
+    held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u32, 1), held.snapshot.history_offset);
     try std.testing.expect(held.snapshot.glyphs[0].len != 0);
@@ -1573,14 +1616,14 @@ test "evicting a multi-row lead retires live fragments without stale output" {
     try owner.resize(3, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=3;X\x07\x1b[S");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     try std.testing.expect(held.snapshot.glyphs[1].len != 0);
     const old = held.snapshot.glyphs[1][0];
     try owner.feed("\x1b[S");
     try owner.flush();
     try std.testing.expectEqualDeep(old, held.snapshot.glyphs[1][0]);
     release(owner, held);
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expectEqual(@as(usize, 0), next.snapshot.glyphs[0].len);
     try std.testing.expectEqual(@as(u8, 1), owner.observation().semanticView(0).cellInfoAt(0, 0).width);
@@ -1594,7 +1637,7 @@ test "maximum-height cluster retires every live fragment when its lead is evicte
     try owner.resize(8, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=7;X\x07\x1b[S");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var pinned = true;
     defer if (pinned) release(owner, held);
     var glyph_row: ?usize = null;
@@ -1611,7 +1654,7 @@ test "maximum-height cluster retires every live fragment when its lead is evicte
     try std.testing.expectEqualDeep(old, held.snapshot.glyphs[selected_row][0]);
     release(owner, held);
     pinned = false;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     for (0..5) |row| {
         try std.testing.expectEqual(@as(usize, 0), next.snapshot.glyphs[row].len);
@@ -1627,7 +1670,7 @@ test "resizing across a retained multi-row boundary preserves text and held outp
     try owner.resize(3, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=2;X\x07\x1b[S");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var pinned = true;
     defer if (pinned) release(owner, held);
     const old = held.snapshot.glyphs[0][0];
@@ -1637,7 +1680,7 @@ test "resizing across a retained multi-row boundary preserves text and held outp
     try std.testing.expectEqualDeep(old, held.snapshot.glyphs[0][0]);
     release(owner, held);
     pinned = false;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     var glyph_count: usize = 0;
     for (next.snapshot.glyphs[0..next.snapshot.rows]) |row| glyph_count += row.len;
@@ -1658,7 +1701,7 @@ test "height-only resize preserves text across a retained multi-row boundary" {
     try owner.resize(3, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=2;X\x07\x1b[S");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var pinned = true;
     defer if (pinned) release(owner, held);
     const old = held.snapshot.glyphs[0][0];
@@ -1668,7 +1711,7 @@ test "height-only resize preserves text across a retained multi-row boundary" {
     try std.testing.expectEqualDeep(old, held.snapshot.glyphs[0][0]);
     release(owner, held);
     pinned = false;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     var glyph_count: usize = 0;
     for (next.snapshot.glyphs[0..next.snapshot.rows]) |row| glyph_count += row.len;
@@ -1690,7 +1733,7 @@ test "a history viewport can begin on a retained cluster continuation" {
     try owner.feed("\x1b[?25l\x1b]66;s=3;X\x07\x1b[2S");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u32, 1), held.snapshot.history_offset);
     try std.testing.expectEqual(@as(u8, 1), owner.observation().semanticView(1).cellInfoAt(0, 0).y);
@@ -1706,7 +1749,7 @@ test "history output tolerates a continuation whose lead was evicted" {
     try owner.feed("\x1b[?25l\x1b]66;s=3;X\x07\x1b[2S");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(u32, 1), held.snapshot.history_offset);
     for (held.snapshot.glyphs[0..held.snapshot.rows]) |row| try std.testing.expectEqual(@as(usize, 0), row.len);
@@ -1746,7 +1789,7 @@ test "multi-row history output reads the complete cold scalar tail" {
     try owner.resize(3, 12);
     try owner.feed("\x1b[?25l\x1b]66;s=2;e\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}\x07\x1b[S");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     var scalars: [24]u21 = undefined;
     const view = owner.observation().semanticView(1);
@@ -1768,7 +1811,7 @@ test "OSC 66 fractional glyph and colour alignment use the scaled render area on
                 var wire: [128]u8 = undefined;
                 try owner.feed(try std.fmt.bufPrint(&wire, "\x1b[2J\x1b[H\x1b[?25l\x1b]66;s=2:w=2:n=1:d={d}:v={d}:h={d};{s}\x07", .{ denominator, vertical, horizontal, glyph }));
                 try owner.flush();
-                const held = try owner.hold();
+                const held = try checkedHold(owner);
                 defer release(owner, held);
                 const snap = held.snapshot;
                 const width = snap.cell_width * 4;
@@ -1839,7 +1882,7 @@ test "Unicode Core renders unsupported emoji ZWJ clusters as one bounded replace
     try owner.resize(3, 12);
     try owner.feed("\x1b[?25l\x1b[?2027h👩‍💻X\r\n👩‍🔧Y\r\n👩‍🚀Z");
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const view = owner.observation().semanticView(0);
     try std.testing.expectEqual(@as(u16, 3), view.cursor_col);
@@ -1876,7 +1919,7 @@ test "Unicode Core renders unsupported emoji ZWJ clusters as one bounded replace
     try std.testing.expectEqualSlices(output.commands.Command, before, held.?.snapshot.glyphs[1]);
     try owner.release(held.?);
     held = null;
-    const retained = try owner.hold();
+    const retained = try checkedHold(owner);
     defer release(owner, retained);
     try std.testing.expectEqualSlices(output.commands.Command, before, retained.snapshot.glyphs[1]);
     try std.testing.expectEqualSlices(u21, &.{ 0x1f469, 0x200d, 0x1f527 }, owner.observation().semanticView(1).cellScalarsAt(1, 0, &scalars));
@@ -1896,7 +1939,7 @@ test "Unicode selectors prefer text and colour faces without changing negotiated
         try owner.resize(3, 12);
         try owner.feed("\x1b[?25l\x1b[?2027h☺\u{fe0e}X\r\n☺\u{fe0f}Y\r\n☺Z");
         try owner.flush();
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         defer release(owner, held);
         const snap = held.snapshot;
         try std.testing.expectEqual(@as(usize, 2), snap.glyphs[0].len);
@@ -1926,7 +1969,7 @@ test "Unicode Core searches later joined faces without collapsing explicit width
     // shaping. Natural single-image shaping must not reuse that cached run.
     try owner.feed("\x1b[?25l\x1b[?2027h\x1b]66;w=4;👩‍💻\x07X\r\n👩‍💻Y\r\n\x1b]66;w=4;👩‍💻\x07Z\r\n👩‍💻W");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const snap = held.snapshot;
     const view = owner.observation().semanticView(0);
@@ -1953,7 +1996,7 @@ test "Unicode Core natural scaled images and explicit width strings retain disti
     try owner.resize(5, 12);
     try owner.feed("\x1b[?25l\x1b[?2027h\x1b]66;s=2:w=2;👩‍💻\x07\x1b[3;1H\x1b]66;s=2;👩‍💻\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const snap = held.snapshot;
     const view = owner.observation().semanticView(0);
@@ -1995,7 +2038,7 @@ test "Kitty underline colour follows effective foreground unless explicitly assi
     for ([_]bool{ false, true }) |reverse_screen| {
         if (reverse_screen) try owner.feed("\x1b[?5h");
         try owner.flush();
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         defer release(owner, held);
         const snap = held.snapshot;
         const plain = if (reverse_screen) bg else fg;
@@ -2039,7 +2082,7 @@ test "Kitty indexed underline colours refresh in history without mutating a held
     try owner.feed("\x1b[?25l\x1b]4;1;#123456;2;#345678\x07\x1b[31;4mA\x1b[58:5:2mB\x1b[59mC\x1b[0m\r\nD\r\nE");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const Color = output.commands.Color;
     const old = [_]Color{ .{ .r = 0x12, .g = 0x34, .b = 0x56, .a = 255 }, .{ .r = 0x34, .g = 0x56, .b = 0x78, .a = 255 }, .{ .r = 0x12, .g = 0x34, .b = 0x56, .a = 255 } };
@@ -2052,7 +2095,7 @@ test "Kitty indexed underline colours refresh in history without mutating a held
     try std.testing.expectEqualSlices(output.commands.Command, previous, held.?.snapshot.decorations[0]);
     try owner.release(held.?);
     held = null;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     const updated = [_]Color{ .{ .r = 0xab, .g = 0xcd, .b = 0xef, .a = 255 }, .{ .r = 0xfe, .g = 0xdc, .b = 0xba, .a = 255 }, .{ .r = 0xab, .g = 0xcd, .b = 0xef, .a = 255 } };
     try std.testing.expectEqual(updated.len, next.snapshot.decorations[0].len);
@@ -2072,7 +2115,7 @@ test "Kitty underline style projections have distinct bounded ink and preserve e
     try owner.resize(7, 8);
     try owner.feed("\x1b[?25l\x1b[58:2::70:80:90;4:0mA\r\n\x1b[4:1mA\r\n\x1b[4:2mA\r\n\x1b[4:3mA\r\n\x1b[4:4mA\r\n\x1b[4:5mA\r\n\x1b[24mA");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const snap = held.snapshot;
     try std.testing.expectEqual(@as(usize, 0), snap.decorations[0].len);
@@ -2125,7 +2168,7 @@ test "Kitty double underline remains visible at small font and fractional height
         try owner.resize(3, 8);
         try owner.feed("\x1b[?25l\x1b[4:2mX\x1b[2;1H\x1b]66;s=1:n=1:d=7:v=1;X\x07");
         try owner.flush();
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         defer release(owner, held);
         const snap = held.snapshot;
         for ([_]u16{ snap.cell_height, (snap.cell_height + 6) / 7 }, 0..) |height, row| {
@@ -2155,7 +2198,7 @@ test "Kitty dim underline and strike share text opacity without losing explicit 
     try owner.resize(5, 12);
     try owner.feed("\x1b[?25l\x1b[38;2;10;20;30;48;2;40;50;60;2;9;4;58;2;70;80;90mA\x1b[7mB\x1b[59mC\x1b[22mD\x1b[2m\x1b[2;1H\x1b[58;2;70;80;90;4:4mX\x1b[3;1H\x1b]66;s=2;Y\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const Color = output.commands.Color;
     const fg: Color = .{ .r = 10, .g = 20, .b = 30, .a = 140 };
@@ -2187,7 +2230,7 @@ test "wide scaled underline chunks retain native pattern phase inside a narrow a
     try owner.resize(3, 16);
     try owner.feed("\x1b[?25l\x1b[4:5m\x1b]66;s=2:w=7;X\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const snap = held.snapshot;
     try std.testing.expect(snap.cell_width * 7 > snap.atlas_width);
@@ -2218,7 +2261,7 @@ test "transparent colour metadata retains explicit alpha and host fallback witho
     try owner.resize(2, 8);
     try owner.feed("\x1b[?25l\x1b]11;#112233\x07\x1b[48;2;68;85;102mX\x1b[0mY");
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const before = held.?.snapshot.background;
     const row = try a.dupe(output.commands.Command, held.?.snapshot.backgrounds[0]);
@@ -2230,7 +2273,7 @@ test "transparent colour metadata retains explicit alpha and host fallback witho
     try std.testing.expectEqualSlices(output.commands.Command, row, held.?.snapshot.backgrounds[0]);
     try owner.release(held.?);
     held = null;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expectEqual(@as(?f32, null), next.snapshot.transparent_background[0].?.opacity);
     try std.testing.expectEqual(@as(?f32, 0.25), next.snapshot.transparent_background[1].?.opacity);
@@ -2249,7 +2292,7 @@ test "WezTerm RGBA cell output retains independent background ink and underline 
     try owner.resize(3, 8);
     try owner.feed("\x1b[?25l\x1b[38:6::255:0:0:128;48:6::0:255:0:64;58:6::0:0:255:192;4m█\x1b[2m█\x1b[7m█\x1b[0m");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const s = held.snapshot;
     const Color = output.commands.Color;
@@ -2289,7 +2332,7 @@ test "WezTerm RGBA scaled strips preserve independent text alpha and intrinsic i
     try owner.feed("\x1b[2m\x1b[3;1H\x1b]66;s=2;█\x07\x1b[3;5H\x1b]66;s=2;😀\x07");
     try owner.feed("\x1b[22m\x1b[38:6:255:0:0:0m\x1b[5;1H\x1b]66;s=2:n=1:d=2;█\x07\x1b[5;5H\x1b]66;s=2:n=1:d=2;😀\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const snap = held.snapshot;
     const view = owner.observation().semanticView(0);
@@ -2348,7 +2391,7 @@ test "DECCARA lead-only rendition repairs every scaled ink strip without mutatin
     try owner.resize(4, 8);
     try owner.feed("\x1b[?25l\x1b[32m\x1b]66;s=2;█\x07\x1b[2*x");
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const first = held.?.snapshot;
     const initial_view = owner.observation().semanticView(0);
@@ -2366,7 +2409,7 @@ test "DECCARA lead-only rendition repairs every scaled ink strip without mutatin
     try owner.release(held.?);
     held = null;
     {
-        const next = try owner.hold();
+        const next = try checkedHold(owner);
         defer release(owner, next);
         const s = next.snapshot;
         const view = owner.observation().semanticView(0);
@@ -2385,7 +2428,7 @@ test "DECCARA lead-only rendition repairs every scaled ink strip without mutatin
     }
     try owner.feed("\x1b[1;1;1;1;8$r");
     try owner.flush();
-    const hidden = try owner.hold();
+    const hidden = try checkedHold(owner);
     defer release(owner, hidden);
     for (0..2) |row| {
         try std.testing.expectEqual(@as(usize, 0), hidden.snapshot.glyphs[row].len);
@@ -2403,7 +2446,7 @@ test "DECCARA continuation background remains independent across history lead ev
     try owner.feed("\x1b[?25l\x1b[38:6:10:20:30:128;4m\x1b]66;s=2;█\x07\x1b[S\x1b[2*x");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const before = held.?.snapshot;
     const old_view = owner.observation().semanticView(1);
@@ -2423,7 +2466,7 @@ test "DECCARA continuation background remains independent across history lead ev
     held = null;
     var styled = lower;
     {
-        const next = try owner.hold();
+        const next = try checkedHold(owner);
         defer release(owner, next);
         const s = next.snapshot;
         const view = owner.observation().semanticView(1);
@@ -2450,7 +2493,7 @@ test "DECCARA continuation background remains independent across history lead ev
     try owner.feed("\x1b[S");
     owner.selectHistoryOffset(1);
     try owner.flush();
-    const evicted = try owner.hold();
+    const evicted = try checkedHold(owner);
     defer release(owner, evicted);
     try std.testing.expectEqualDeep(styled, owner.observation().semanticView(1).cellInfoAt(0, 1));
     try std.testing.expectEqual(@as(usize, 0), evicted.snapshot.glyphs[0].len);
@@ -2467,7 +2510,7 @@ test "Mintty baseline presentation shrinks generated and font ink without changi
     try owner.resize(5, 8);
     try owner.feed("\x1b[?25l█A\r\n\x1b[73m█A\r\n\x1b[75;73;74m█A\r\n\x1b[75;74m█A\r\n\x1b[75;74;73m█A");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const s = held.snapshot;
     const metrics = f.metrics();
@@ -2511,7 +2554,7 @@ test "Mintty script ink composes with sized text and survives the retained histo
     try owner.resize(4, 8);
     try owner.feed("\x1b[?25l\x1b[73;74;4;38:6:10:20:30:128m\x1b]66;s=2;█\x07\x1b[3;1H\x1b]66;s=2:n=1:d=2;█\x07");
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const s = held.?.snapshot;
     const view = owner.observation().semanticView(0);
@@ -2546,7 +2589,7 @@ test "Mintty script ink composes with sized text and survives the retained histo
     for (copied, 0..) |command, row| try std.testing.expectEqualDeep(command, s.glyphs[row][0]);
     try owner.release(held.?);
     held = null;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expectEqual(@as(u32, 2), next.snapshot.history_offset);
     for (expected_counts, 0..) |count, row| {
@@ -2564,7 +2607,7 @@ test "Mintty shadow uses retained ink resources and clipped ordered layers" {
     try owner.resize(3, 8);
     try owner.feed("\x1b[?25l\x1b]11;#143c64\x07\x1b[38:6:200:40:20:128;58:2:80:100:120;4mA\r\n\x1b[1:2mA\r\n\x1b[22mA");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const snap = held.snapshot;
     try std.testing.expectEqual(@as(usize, 1), snap.glyphs[0].len);
@@ -2599,7 +2642,7 @@ test "Mintty shadow composes with script sizing and blink but leaves intrinsic i
     try owner.resize(4, 8);
     try owner.feed("\x1b[?25l\x1b]11;#000000\x07\x1b[1:2;2;5;73;74;38:6:200:40:20:128m\x1b]66;s=2;█\x07\x1b[1;4H😀\x1b[3;4H\x1b[22m😀");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const s = held.snapshot;
     for (0..2) |row| {
@@ -2627,7 +2670,7 @@ test "ECMA rectangle and ellipse enclosures retain distinct ink without forcing 
     try owner.resize(4, 8);
     try owner.feed("\x1b[?25l\x1b[38:6:100:120:140:128m1\r\n\x1b[51m1\r\n\x1b[52m1\r\n\x1b[54m1");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const s = held.snapshot;
     for (0..4) |row| {
@@ -2675,7 +2718,7 @@ test "ECMA enclosures preserve text and emoji variation choice in both fallback 
         try owner.resize(3, 12);
         try owner.feed("\x1b[?25l\x1b[?2027h☺\u{fe0e}☺\u{fe0f}☺\r\n\x1b[51m☺\u{fe0e}☺\u{fe0f}☺\r\n\x1b[52m☺\u{fe0e}☺\u{fe0f}☺");
         try owner.flush();
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         defer release(owner, held);
         const s = held.snapshot;
         for (0..3) |row| {
@@ -2699,7 +2742,7 @@ test "ECMA tiny and sized enclosure geometry stays bounded through history" {
         try owner.resize(4, 8);
         try owner.feed("\x1b[?25l\x1b[51;73;74;5m\x1b]66;s=2;█\x07\x1b[3;1H\x1b[52m\x1b]66;s=2:n=1:d=2;█\x07");
         try owner.flush();
-        var held: ?output.Lease = try owner.hold();
+        var held: ?output.Lease = try checkedHold(owner);
         defer if (held) |lease| release(owner, lease);
         const s = held.?.snapshot;
         var saved: [4][]output.commands.Command = undefined;
@@ -2732,7 +2775,7 @@ test "ECMA tiny and sized enclosure geometry stays bounded through history" {
         for (saved, 0..) |row, i| try std.testing.expectEqualSlices(output.commands.Command, row, s.decorations[i]);
         try owner.release(held.?);
         held = null;
-        const next = try owner.hold();
+        const next = try checkedHold(owner);
         defer release(owner, next);
         for (saved, 0..) |row, i| try std.testing.expectEqualSlices(output.commands.Command, row, next.snapshot.decorations[i]);
     }
@@ -2748,7 +2791,7 @@ test "ECMA blank enclosure is blink ink without manufacturing a glyph" {
     const start = owner.serviceAnimations(0);
     try std.testing.expectEqual(@as(?u32, 500), start.next_ms);
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const s = held.?.snapshot;
     try std.testing.expect(s.text_blink_rows[0] and s.text_blink_visible);
@@ -2761,7 +2804,7 @@ test "ECMA blank enclosure is blink ink without manufacturing a glyph" {
     try std.testing.expect(s.text_blink_visible);
     try owner.release(held.?);
     held = null;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expect(!next.snapshot.text_blink_visible);
 }
@@ -2774,7 +2817,7 @@ test "contextual operator joining cannot consume independently shadowed ink" {
     try owner.resize(2, 8);
     try owner.feed("\x1b[?25l=\x1b[1:2m=");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     try std.testing.expectEqual(@as(usize, 3), held.snapshot.glyphs[0].len);
     try std.testing.expect(!held.snapshot.glyphs[0][1].alpha_mask.cursor_component);
@@ -2787,7 +2830,7 @@ test "Kitty chunked image replacement preserves a held resource through rejectio
     defer destroy(owner);
     try owner.feed("\x1b_Ga=T,i=56,p=7,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\");
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const before = held.?.snapshot;
     const resource = before.graphics.images[0].resource;
@@ -2806,7 +2849,7 @@ test "Kitty chunked image replacement preserves a held resource through rejectio
     try owner.release(held.?);
     held = null;
     {
-        const unplaced = try owner.hold();
+        const unplaced = try checkedHold(owner);
         defer release(owner, unplaced);
         try std.testing.expectEqual(@as(usize, 0), unplaced.snapshot.graphics.images.len);
         try std.testing.expectEqual(@as(usize, 0), unplaced.snapshot.graphics.positive.len);
@@ -2814,7 +2857,7 @@ test "Kitty chunked image replacement preserves a held resource through rejectio
     }
     try owner.feed("\x1b_Ga=p,i=56,p=7,C=1,q=2\x1b\\");
     try owner.flush();
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expectEqual(@as(usize, 1), next.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), next.snapshot.graphics.positive.len);
@@ -2836,7 +2879,7 @@ test "Kitty equal z order follows stable image identity after re-put and replace
     );
     try owner.flush();
     {
-        const held = try owner.hold();
+        const held = try checkedHold(owner);
         defer release(owner, held);
         const scene = held.snapshot.graphics;
         try std.testing.expectEqual(@as(usize, 2), scene.positive.len);
@@ -2847,7 +2890,7 @@ test "Kitty equal z order follows stable image identity after re-put and replace
     }
     try owner.feed("\x1b_Ga=T,i=90,p=1,s=1,v=1,C=1,q=2;AAD//w==\x1b\\");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     defer release(owner, held);
     const scene = held.snapshot.graphics;
     try std.testing.expectEqual(@as(usize, 2), scene.positive.len);
@@ -2864,7 +2907,7 @@ test "Kitty same client ID in another bank preserves held output and clears only
     defer destroy(owner);
     try owner.feed("\x1b_Ga=T,i=56,p=7,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\");
     try owner.flush();
-    var held: ?output.Lease = try owner.hold();
+    var held: ?output.Lease = try checkedHold(owner);
     defer if (held) |lease| release(owner, lease);
     const before = held.?.snapshot;
     const resource = before.graphics.images[0].resource;
@@ -2879,7 +2922,7 @@ test "Kitty same client ID in another bank preserves held output and clears only
     try owner.release(held.?);
     held = null;
     {
-        const alternate = try owner.hold();
+        const alternate = try checkedHold(owner);
         defer release(owner, alternate);
         try std.testing.expect(alternate.snapshot.alternate);
         try std.testing.expectEqual(@as(usize, 1), alternate.snapshot.graphics.images.len);
@@ -2895,14 +2938,14 @@ test "Kitty same client ID in another bank preserves held output and clears only
     try owner.feed("\x1b[?47l\x1b[?1049h");
     try owner.flush();
     {
-        const cleared = try owner.hold();
+        const cleared = try checkedHold(owner);
         defer release(owner, cleared);
         try std.testing.expectEqual(@as(usize, 0), cleared.snapshot.graphics.images.len);
         try std.testing.expectEqual(@as(usize, 1), owner.observation().images(0).imageCount());
     }
     try owner.feed("\x1b[?1049l");
     try owner.flush();
-    const returned = try owner.hold();
+    const returned = try checkedHold(owner);
     defer release(owner, returned);
     try std.testing.expect(!returned.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 1), returned.snapshot.graphics.images.len);
@@ -2924,7 +2967,7 @@ test "Kitty centered fit reaches direct output and preserves a held cut across r
     try owner.resize(8, 8);
     try owner.feed("\x1b[H\x1b_Ga=T,i=7,p=1,s=1,v=1,c=4,r=1,C=1,q=2;/wAA/w==\x1b\\");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var holding = true;
     defer if (holding) release(owner, held);
     const metrics = owner.acceptedMetrics().?;
@@ -2943,7 +2986,7 @@ test "Kitty centered fit reaches direct output and preserves a held cut across r
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, held.snapshot.graphics.images[0].pixels);
     release(owner, held);
     holding = false;
-    const fitted = try owner.hold();
+    const fitted = try checkedHold(owner);
     defer release(owner, fitted);
     const tall_side = @min(metrics.cell_width, metrics.cell_height * 4);
     try std.testing.expectEqual(@as(usize, 1), fitted.snapshot.graphics.positive.len);
@@ -2965,7 +3008,7 @@ test "iTerm2 inline PNG uses native graphics output and survives held-cut retire
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVQI12P4z8Dwn4Hh/38AD/kD/XjubY4AAAAASUVORK5CYII=";
     try owner.feed("\x1b[H\x1b]1337;File=inline=1:" ++ png ++ "\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var pinned = true;
     defer if (pinned) release(owner, held);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.images.len);
@@ -2984,7 +3027,7 @@ test "iTerm2 inline PNG uses native graphics output and survives held-cut retire
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255, 0, 0, 255, 255 }, held.snapshot.graphics.images[0].pixels);
     release(owner, held);
     pinned = false;
-    const cleared = try owner.hold();
+    const cleared = try checkedHold(owner);
     defer release(owner, cleared);
     try std.testing.expectEqual(@as(usize, 0), cleared.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 0), cleared.snapshot.graphics.positive.len);
@@ -2999,7 +3042,7 @@ test "iTerm2 sized inline output preserves source pixels and top-left fit across
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVQI12P4z8Dwn4Hh/38AD/kD/XjubY4AAAAASUVORK5CYII=";
     try owner.feed("\x1b[H\x1b]1337;File=inline=1;width=6px;height=15px:" ++ png ++ "\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var pinned = true;
     defer if (pinned) release(owner, held);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.images.len);
@@ -3014,7 +3057,7 @@ test "iTerm2 sized inline output preserves source pixels and top-left fit across
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255, 0, 0, 255, 255 }, held.snapshot.graphics.images[0].pixels);
     release(owner, held);
     pinned = false;
-    const next = try owner.hold();
+    const next = try checkedHold(owner);
     defer release(owner, next);
     try std.testing.expectEqual(@as(usize, 2), next.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 2), next.snapshot.graphics.positive.len);
@@ -3039,7 +3082,7 @@ test "iTerm2 multipart publishes one immutable image cut only after FileEnd" {
     const start = "\x1b]1337;MultipartFile=inline=1;width=6px;height=15px\x07";
     try owner.feed("\x1b[H" ++ start ++ "\x1b]1337;FilePart=" ++ sample[0..47] ++ "\x07");
     try owner.flush();
-    const held = try owner.hold();
+    const held = try checkedHold(owner);
     var pinned = true;
     defer if (pinned) release(owner, held);
     try std.testing.expectEqual(@as(usize, 0), held.snapshot.graphics.images.len);
@@ -3052,7 +3095,7 @@ test "iTerm2 multipart publishes one immutable image cut only after FileEnd" {
     try std.testing.expectEqual(@as(usize, 1), owner.observation().images(0).imageCount());
     release(owner, held);
     pinned = false;
-    const complete = try owner.hold();
+    const complete = try checkedHold(owner);
     defer release(owner, complete);
     try std.testing.expectEqual(@as(usize, 1), complete.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), complete.snapshot.graphics.positive.len);

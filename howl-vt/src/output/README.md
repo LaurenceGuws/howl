@@ -38,6 +38,21 @@ following the cursor fill; it is not reconstructed by the consumer. Unsupported
 visual scenes fail flush after canonical input commits. No Input/Renderer adapter
 is used by the direct owner.
 
+Owner-issued snapshots guarantee row-local background, decoration and glyph
+footprints: solid rectangles and sampled clips lie within the physical row
+strip (full surface width, one cell height). Sample destinations may overhang
+the strip; translate both destination and clip by the row origin without
+changing sampling. Generated glyphs and bounded color images use validated
+cell allocations; shaped overhang, scaled strips and DEC line transforms
+use the existing clip construction. The cursor suffix is contained by its
+surface-coordinate cell. Graphics planes are separate surface-coordinate
+content and are not covered by the row guarantee. Consumers can repair a
+complete row without rediscovering its spatial containment. Partial repair
+still requires the applicable content/resource/context identity, exact
+damage transition, background restoration and intersecting content replay.
+The public-output proof suite checks this invariant on acquired leases;
+no runtime certificate, additional scan, or renderer policy is introduced.
+
 One producer owns canonical and working state. Feed can proceed before trying the
 external transfer mutex. Flush and accepted-output pin/release/getters use that
 mutex; immutable leased rows/pixels can be drawn outside it. Wrong-owner, stale

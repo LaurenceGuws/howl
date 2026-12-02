@@ -162,6 +162,8 @@ pub fn Emitter(comptime instrumented: bool) type {
             return buildSelectedRow(ctx, vt, logical_row, null, output);
         }
         /// Emits one live or history row into bounded private staging storage.
+        /// Every solid rectangle and sampled clip is contained by the
+        /// physical row strip; sampling destinations retain overhang.
         pub fn buildSelectedRow(ctx: Context, vt: *const VT, logical_row: u16, history: ?u32, output: []frame.Command) BuildError!Counts {
             if (ctx.clusters != null and ctx.shaped != null) return buildWithScratch(ctx, vt, logical_row, history, output);
             return buildPrivateScratch(ctx, vt, logical_row, history, output);

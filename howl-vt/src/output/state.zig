@@ -129,6 +129,12 @@ const Slot = struct {
     damage: ?RowDamage = null,
 };
 /// Borrowed immutable output pinned until the matching release.
+/// In an owner-issued cut, each row's background/decoration/glyph solid
+/// rectangle or sampled clip is contained by [0,surface.width) x
+/// [0,cell_height) in row-local coordinates. Sampling destinations may
+/// overhang. Translate each row by row*cell_height without remapping ink.
+/// Graphics planes use separate surface coordinates. The visible cursor
+/// suffix is contained in cursor_cell (also surface coordinates).
 pub const Snapshot = struct {
     row_generations: [rows]u64 = @splat(0),
     /// Only usable when the consumer retained the immediately previous content revision.
