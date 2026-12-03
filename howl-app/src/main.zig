@@ -1144,6 +1144,12 @@ pub const App = struct {
         try fill(self.renderer, bar.thumb, if (self.isHovered(bar.thumb) or dragging) appearance.hover(colors.border) else colors.border);
     }
 
+    /// Incumbent SDL host retains its existing explicit clipboard policy.
+    /// Primary selection is enabled only on the successor host.
+    pub fn publishPrimarySelection(_: *App, _: *Pane) !void {}
+    /// Incumbent SDL middle-button behavior remains unchanged.
+    pub fn pastePrimarySelection(_: *App, _: *Pane) !void {}
+
     /// Shared app gesture or accepted-lattice operation.
     pub const selectPoint = Gestures.selectPoint;
     /// Shared app gesture or accepted-lattice operation.

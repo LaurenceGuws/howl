@@ -282,6 +282,7 @@ pub const App = struct {
     chooser_preview_base: ?config.Config = null,
     chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *ui.Painter } = null,
     clipboard: ?selection_clipboard.Clipboard = null,
+    primary: ?selection_clipboard.Primary = null,
     clipboard_trigger: ?W.DataTrigger = null,
     broker: ?*clipboard_broker.Broker = null,
     clipboard_known: bool = false,
@@ -898,10 +899,39 @@ pub const App = struct {
 
     fn cancelClipboardRead(self: *App) void {
         if (self.clipboard) |*clipboard| clipboard.cancel() catch |failure| self.report(failure);
+        if (self.primary) |*primary| primary.cancel() catch |failure| self.report(failure);
+    }
+
+    /// Publish the exact completed user selection on primary only.
+    /// Unsupported primary managers do not prevent ordinary selection.
+    pub fn publishPrimarySelection(self: *App, p: *Pane) !void {
+        const primary = if (self.primary) |*value| value else return;
+        if (!self.focused or self.overlay() or ClipboardUI.prompt(self) != null or self.pane() != p) return;
+        const trigger = self.clipboard_trigger orelse return error.NoClipboardTrigger;
+        const owner = try p.requireOwner();
+        const bytes = owner.copySelectionAt(allocator, selection_clipboard.copy_limit, p.selection_serial) catch |failure| switch (failure) {
+            error.NoSelection => return,
+            else => return failure,
+        };
+        defer allocator.free(bytes);
+        if (bytes.len == 0) return;
+        // No ordinary broker supersession: the channels are independent.
+        try primary.publish(trigger, bytes);
+    }
+
+    /// Read only the primary channel into the actual clicked terminal pane.
+    pub fn pastePrimarySelection(self: *App, p: *Pane) !void {
+        const primary = if (self.primary) |*value| value else return error.PrimarySelectionUnavailable;
+        if (self.pane() != p or self.overlay() or ClipboardUI.prompt(self) != null) return;
+        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+        if (destination.field) return;
+        self.cancelClipboardRead();
+        try primary.begin(destination, self.now);
     }
 
     fn beginClipboardPaste(self: *App) !void {
         const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        self.cancelClipboardRead();
         // Retire composed ink before capturing the committed destination.
         if (self.overlay()) self.localFieldChange();
         const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
@@ -914,23 +944,35 @@ pub const App = struct {
         try clipboard.publish(self.clipboard_trigger, bytes);
     }
 
-    fn clipboardTurn(self: *App) !void {
-        const clipboard = if (self.clipboard) |*value| value else return;
-        self.observeClipboard();
-        ClipboardUI.turn(self);
-        if (self.clipboard_approval) |approved| {
-            if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
+    fn clipboardTurn(self: *App) void {
+        if (self.clipboard != null) {
+            self.observeClipboard();
+            ClipboardUI.turn(self);
+            if (self.clipboard_approval) |approved| {
+                if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
+            }
         }
-        try clipboard.sendTurn(self.now);
-        const destination = self.clipboardDestination();
-        const completed = (try clipboard.readTurn(destination, self.now)) orelse return;
-        defer completed.deinit();
-        if (destination.?.field) {
-            // This is a completed payload, not a manufactured physical key
-            // or new selection authority. Reuse the exact field edit lane.
-            try self.fieldKey(null, null, .{}, completed.bytes());
-        } else try self.pane().submit(.{ .input = .{ .paste = completed.bytes() } });
-        self.window.invalidate();
+        // Distinct leases and pipe interests, singular complete-paste
+        // admission. Failure or absence of one channel cannot service
+        // the other channel's payload or prevent its outgoing progress.
+        inline for (.{ &self.clipboard, &self.primary }) |slot| {
+            if (slot.*) |*channel| {
+                channel.sendTurn(self.now) catch |failure| self.report(failure);
+                const destination = self.clipboardDestination();
+                const completed = channel.readTurn(destination, self.now) catch |failure| blk: {
+                    self.report(failure);
+                    break :blk null;
+                };
+                if (completed) |value| {
+                    defer value.deinit();
+                    if (destination.?.field) {
+                        // Complete payload, not a manufactured physical key.
+                        self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.report(failure);
+                    } else self.pane().submit(.{ .input = .{ .paste = value.bytes() } }) catch |failure| self.report(failure);
+                    self.window.invalidate();
+                }
+            }
+        }
     }
 
     fn route(self: *App, fact: *const key.Fact) !bool {
@@ -1095,6 +1137,7 @@ pub const App = struct {
 
     fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier) !bool {
         if (self.rename_editor) |*editor| {
+            if (button == .middle) return true;
             const rect = try self.renameField();
             if (button == .left and rect.contains(x, y)) {
                 try self.fieldHit(rect, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
@@ -1732,6 +1775,8 @@ pub const App = struct {
         self.setClipboardFocus(null);
         if (self.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
         self.clipboard = null;
+        if (self.primary) |*primary| primary.close() catch |failure| std.log.err("retire primary selection: {s}", .{@errorName(failure)});
+        self.primary = null;
         if (self.chooser != null) ChooserUI.releaseChooser(self);
         self.discardSettings();
         for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
@@ -1743,7 +1788,7 @@ pub const App = struct {
 
 const Wake = enum { transport, worker, timer, interrupted };
 // One exact connection interest plus the worker eventfd and live pipe jobs.
-fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard) !Wake {
+fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard, primary: ?*selection_clipboard.Primary) !Wake {
     if (try display.conn.dispatchPending() != 0) return .transport;
     switch (try display.flushSome()) {
         .idle, .transferred, .blocked, .interrupted => {},
@@ -1754,11 +1799,12 @@ fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*
     };
     var admitted = true;
     defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
-    var fds: [2 + selection_clipboard.interest_count]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    var fds: [2 + 2 * selection_clipboard.interest_count]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = interest.poll;
     fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
     var due = deadline;
-    if (clipboard) |value| try value.interests(fds[2..], &due);
+    if (clipboard) |value| try value.interests(fds[2..][0..selection_clipboard.interest_count], &due);
+    if (primary) |value| try value.interests(fds[2 + selection_clipboard.interest_count ..][0..selection_clipboard.interest_count], &due);
     var result = try api.wait.until(&fds, due);
     if (result == .timeout) result = try api.wait.readyNow(&fds);
     switch (result) {
@@ -1804,11 +1850,11 @@ pub fn main(initial: std.process.Init) !void {
     // zig-audit: acknowledge catch_unreachable
     // reason: Display retirement releases the only connection in the domain.
     defer domain.deinit() catch unreachable;
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true });
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true });
     defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
     const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
     while (!display.ready()) {
-        if (try waitFor(display, fd, startup_deadline, null) == .timer) return error.DisplayTimeout;
+        if (try waitFor(display, fd, startup_deadline, null, null) == .timer) return error.DisplayTimeout;
     }
     const surface = try W.Surface.create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
     defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
@@ -1823,6 +1869,10 @@ pub fn main(initial: std.process.Init) !void {
         else => return failure,
     };
     if (app.clipboard != null) app.broker = &broker;
+    app.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
+        error.PrimarySelectionUnavailable, error.SeatRequired => null,
+        else => return failure,
+    };
     app.now = try api.wait.nowNs();
     try app.createTab(try app.startup(), null);
     while (app.workspace.running and !surface.closed) {
@@ -1832,14 +1882,14 @@ pub fn main(initial: std.process.Init) !void {
         if (app.visibility_retry_pending) app.syncVisible();
         try app.consequences();
         app.now = try api.wait.nowNs();
-        app.clipboardTurn() catch |failure| app.report(failure);
+        app.clipboardTurn();
         try app.selectionTick();
         if (surface.canDraw() and surface.dirty) {
             try app.prepare();
             if (try surface.draw(&app, App.paint) == .presented) app.presented();
         }
         try app.imeTurn();
-        const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null);
+        const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null);
         app.now = try api.wait.nowNs();
         if (reason == .worker or reason == .timer) surface.invalidate();
         if (!display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {

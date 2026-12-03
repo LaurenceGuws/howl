@@ -43,10 +43,11 @@ pub const Select = struct {
 /// Noncanonical selection failures never stop process/VT service.
 pub const SelectionError = error{ InvalidSelection, SelectionContextChanged, SelectionEvicted };
 /// Bounded canonical extraction and FIFO admission failures.
-pub const CopyError = vt.Terminal.TextError || SelectionError || error{ NoSelection, NoHyperlink, HyperlinkLimit, CopyLimit, TerminalStopped, InputQueueFull, InputBackpressured };
+pub const CopyError = vt.Terminal.TextError || SelectionError || error{ NoSelection, StaleSelection, NoHyperlink, HyperlinkLimit, CopyLimit, TerminalStopped, InputQueueFull, InputBackpressured };
 const Link = struct { context: selection.Context, point: vt.Terminal.TextPoint };
 const Copy = struct {
     link: ?Link = null,
+    selection_serial: ?u64 = null,
     allocator: std.mem.Allocator,
     max_bytes: usize,
     result: ?[]const u8 = null,
@@ -196,9 +197,15 @@ pub const Terminal = opaque {
     pub fn copySelection(self: *Terminal, allocator: std.mem.Allocator, max_bytes: usize) CopyError![]const u8 {
         return self.state().copySelection(allocator, max_bytes);
     }
+    /// Extract only the canonical selection admitted by this exact gesture.
+    /// The FIFO checks the serial after all earlier selection intents apply.
+    pub fn copySelectionAt(self: *Terminal, allocator: std.mem.Allocator, max_bytes: usize, serial: u64) CopyError![]const u8 {
+        return self.state().copy(allocator, max_bytes, null, serial);
+    }
+
     /// Copies one clicked canonical OSC 8 URI through the same bounded FIFO completion.
     pub fn copyHyperlink(self: *Terminal, allocator: std.mem.Allocator, context: selection.Context, point: vt.Terminal.TextPoint) CopyError![]const u8 {
-        return self.state().copy(allocator, desktop.uri_limit, .{ .context = context, .point = point });
+        return self.state().copy(allocator, desktop.uri_limit, .{ .context = context, .point = point }, null);
     }
     /// Takes one coalesced copied attention fact without blocking canonical service.
     pub fn takeAttention(self: *Terminal) bool {
@@ -603,11 +610,11 @@ const State = struct {
     }
 
     fn copySelection(self: *State, allocator: std.mem.Allocator, max_bytes: usize) CopyError![]const u8 {
-        return self.copy(allocator, max_bytes, null);
+        return self.copy(allocator, max_bytes, null, null);
     }
-    fn copy(self: *State, allocator: std.mem.Allocator, max_bytes: usize, link: ?Link) CopyError![]const u8 {
+    fn copy(self: *State, allocator: std.mem.Allocator, max_bytes: usize, link: ?Link, serial: ?u64) CopyError![]const u8 {
         if (max_bytes == 0 or max_bytes > input_byte_limit) return error.CopyLimit;
-        var request: Copy = .{ .allocator = allocator, .max_bytes = max_bytes, .link = link };
+        var request: Copy = .{ .allocator = allocator, .max_bytes = max_bytes, .link = link, .selection_serial = serial };
         try self.admit(.{ .copy = &request });
         self.mutex.lockUncancelable(self.io);
         while (!request.complete) self.request_completed.waitUncancelable(self.io, &self.mutex);
@@ -627,6 +634,12 @@ const State = struct {
         if (request.link) |link| {
             self.completeCopy(request, self.linkText(link, request.allocator, request.max_bytes));
             return;
+        }
+        if (request.selection_serial) |serial| {
+            if (serial != self.selection_serial) {
+                self.completeCopy(request, error.StaleSelection);
+                return;
+            }
         }
         const range = self.selected orelse {
             self.completeCopy(request, self.selection_failure orelse error.NoSelection);
@@ -2133,6 +2146,10 @@ test "hidden canonical selection copies Unicode in FIFO order without presentati
     try std.testing.expect(first.failure == null);
     try std.testing.expectEqualStrings("beta", first.result.?);
     try std.testing.expectEqualStrings("wide: \xe7\x95\x8c e\xcc\x81", line);
+    try std.testing.expectError(error.StaleSelection, owner.copySelectionAt(std.testing.allocator, 128, 1));
+    const exact = try owner.copySelectionAt(std.testing.allocator, 128, 2);
+    defer std.testing.allocator.free(exact);
+    try std.testing.expectEqualStrings(line, exact);
     try std.testing.expectError(error.TextLimit, owner.copySelection(std.testing.allocator, 3));
     try owner.submit(.{ .resize = .{ .rows = 4, .columns = 19 } });
     try std.testing.expectError(error.SelectionContextChanged, owner.copySelection(std.testing.allocator, 128));
@@ -2350,7 +2367,7 @@ test "canonical hyperlink copy owns UTF8 and resolves retained rows while refusi
     try std.testing.expectError(error.NoHyperlink, owner.copyHyperlink(std.testing.allocator, context, .{ .row = 1, .col = 0 }));
     try std.testing.expectError(error.InvalidSelection, owner.copyHyperlink(std.testing.allocator, context, .{ .row = 0, .col = 20 }));
     try std.testing.expectError(error.InvalidSelection, owner.copyHyperlink(std.testing.allocator, context, .{ .row = -1, .col = 0 }));
-    try std.testing.expectError(error.HyperlinkLimit, owner.state().copy(std.testing.allocator, 3, .{ .context = context, .point = .{ .row = 0, .col = 0 } }));
+    try std.testing.expectError(error.HyperlinkLimit, owner.state().copy(std.testing.allocator, 3, .{ .context = context, .point = .{ .row = 0, .col = 0 } }, null));
     var changed = context;
     changed.columns = 19;
     try std.testing.expectError(error.SelectionContextChanged, owner.copyHyperlink(std.testing.allocator, changed, .{ .row = 0, .col = 0 }));

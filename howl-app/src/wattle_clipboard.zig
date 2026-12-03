@@ -1,4 +1,4 @@
-//! Selected ordinary clipboard transport. Platform owns protocol objects and
+//! Selected ordinary and primary selection transport. Platform owns protocol objects and
 //! pipe mechanics; Howl owns text admission, target identity and scheduling.
 const std = @import("std");
 const api = @import("wattle_window");
@@ -18,7 +18,6 @@ const writers = 4;
 pub const interest_count = 1 + writers;
 const total_ns = 5 * std.time.ns_per_s;
 const idle_ns = 1 * std.time.ns_per_s;
-const Owner = clip.Owner(api);
 /// The exact focused selection occurrence, including its focus identity.
 pub const Offer = clip.OfferId;
 const retained_limit = 4 * copy_limit;
@@ -80,167 +79,180 @@ fn ready(fd: linux.pollfd) !bool {
     return try api.wait.readyNow(&fds) == .ready and fds[0].revents != 0;
 }
 
+/// Ordinary text and explicitly approved Kitty MIME selection.
+pub const Clipboard = Selection(false);
+/// Independent highlight-to-copy and middle-paste selection.
+pub const Primary = Selection(true);
+
 /// One optional selection lease and at most one in-flight paste.
 /// All methods run on the graphical thread; no hidden worker.
-pub const Clipboard = struct {
-    owner: *Owner,
-    read: ?Read = null,
+fn Selection(comptime primary: bool) type {
+    const Owner = if (primary) clip.PrimaryOwner(api) else clip.Owner(api);
+    return struct {
+        const Self = @This();
+        owner: *Owner,
+        read: ?Read = null,
 
-    /// Attach to the exact already discovered input-enabled display.
-    pub fn open(display: *api.Window.Display) !Clipboard {
-        return .{ .owner = try Owner.open(allocator, display, .{
-            .readers = 1,
-            .committed_bytes = paste_limit,
-            .publication = .{ .writers = writers, .sources = 4, .retained_bytes = retained_limit, .total_ns = total_ns, .idle_ns = idle_ns },
-        }) };
-    }
+        /// Attach to the exact already discovered input-enabled display.
+        pub fn open(display: *api.Window.Display) !Self {
+            return .{ .owner = try Owner.open(allocator, display, .{
+                .readers = 1,
+                .committed_bytes = paste_limit,
+                .publication = .{ .writers = writers, .sources = 4, .retained_bytes = retained_limit, .total_ns = total_ns, .idle_ns = idle_ns },
+            }) };
+        }
 
-    /// Publish only with the current delivered physical gesture. Platform
-    /// captures the immutable payload before returning to the caller.
-    pub fn publish(self: *Clipboard, trigger: ?api.Window.DataTrigger, bytes: []const u8) !void {
-        if (bytes.len > copy_limit) return error.CopyLimit;
-        try validate(bytes);
-        try self.owner.publish(trigger orelse return error.NoClipboardTrigger, &.{bytes}, &representations);
-    }
+        /// Publish only with the current delivered physical gesture. Platform
+        /// captures the immutable payload before returning to the caller.
+        pub fn publish(self: *Self, trigger: ?api.Window.DataTrigger, bytes: []const u8) !void {
+            if (comptime primary) {
+                if (bytes.len == 0) return error.EmptyPrimarySelection;
+            }
+            if (bytes.len > copy_limit) return error.CopyLimit;
+            try validate(bytes);
+            try self.owner.publish(trigger orelse return error.NoClipboardTrigger, &.{bytes}, &representations);
+        }
 
-    /// Observe selection authority without reading any payload.
-    pub fn selection(self: *Clipboard) !?Offer {
-        return self.owner.selection();
-    }
+        /// Observe selection authority without reading any payload.
+        pub fn selection(self: *Self) !?Offer {
+            return self.owner.selection();
+        }
 
-    /// Copy only bounded MIME metadata, never request clipboard contents.
-    pub fn inventory(self: *Clipboard) broker.InventoryResult {
-        const offer = (self.owner.selection() catch return .unavailable) orelse return .{ .available = .{} };
-        var names: clip.Inventory = .{};
-        self.owner.inventory(offer, &names) catch return .busy;
-        var result: broker.Inventory = .{};
-        for (0..names.count) |index| result.append(names.name(index) orelse return .busy) catch return .busy;
-        return .{ .available = result };
-    }
+        /// Copy only bounded MIME metadata, never request clipboard contents.
+        pub fn inventory(self: *Self) broker.InventoryResult {
+            const offer = (self.owner.selection() catch return .unavailable) orelse return .{ .available = .{} };
+            var names: clip.Inventory = .{};
+            self.owner.inventory(offer, &names) catch return .busy;
+            var result: broker.Inventory = .{};
+            for (0..names.count) |index| result.append(names.name(index) orelse return .busy) catch return .busy;
+            return .{ .available = result };
+        }
 
-    /// Publish one already-approved, fully staged opaque MIME bundle.
-    /// Aliases retain a single captured blob; the terminal write is not
-    /// coerced to text and no source payload is exposed before admission.
-    pub fn publishKitty(self: *Clipboard, trigger: api.Window.DataTrigger, data: *const Terminal.KittyWriteData) Terminal.KittyWriteStatus {
-        const view = data.view();
-        if (view.location != .clipboard) return .ENOSYS;
-        if (view.bytes.len > retained_limit) return .EFBIG;
-        if (view.count() == 0) {
-            self.owner.clear(trigger) catch |failure| return writeFailure(failure);
+        /// Publish one already-approved, fully staged opaque MIME bundle.
+        /// Aliases retain a single captured blob; the terminal write is not
+        /// coerced to text and no source payload is exposed before admission.
+        pub fn publishKitty(self: *Self, trigger: api.Window.DataTrigger, data: *const Terminal.KittyWriteData) Terminal.KittyWriteStatus {
+            if (comptime primary) return .ENOSYS;
+            const view = data.view();
+            if (view.location != .clipboard) return .ENOSYS;
+            if (view.bytes.len > retained_limit) return .EFBIG;
+            if (view.count() == 0) {
+                self.owner.clear(trigger) catch |failure| return writeFailure(failure);
+                return .DONE;
+            }
+            var bundle: Bundle = undefined;
+            bundle.prepare(view) catch |failure| return writeFailure(failure);
+            self.owner.publish(trigger, bundle.blobs[0..bundle.count], bundle.representations[0..view.count()]) catch |failure| return writeFailure(failure);
             return .DONE;
         }
-        var bundle: Bundle = undefined;
-        bundle.prepare(view) catch |failure| return writeFailure(failure);
-        self.owner.publish(trigger, bundle.blobs[0..bundle.count], bundle.representations[0..view.count()]) catch |failure| return writeFailure(failure);
-        return .DONE;
-    }
 
-    /// Admit a focused selection read with one bounded payload allocation.
-    pub fn begin(self: *Clipboard, destination: Destination, now: u64) !void {
-        try self.cancel();
-        const offer = (try self.owner.selection()) orelse return error.ClipboardEmpty;
-        var names: clip.Inventory = .{};
-        try self.owner.inventory(offer, &names);
-        const mime = try chooseMime(&names);
-        const storage = try allocator.alloc(u8, paste_limit);
-        errdefer allocator.free(storage);
-        const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
-        self.read = .{ .id = id, .offer = offer, .destination = destination, .storage = storage };
-    }
+        /// Admit a focused selection read with one bounded payload allocation.
+        pub fn begin(self: *Self, destination: Destination, now: u64) !void {
+            try self.cancel();
+            const offer = (try self.owner.selection()) orelse return error.ClipboardEmpty;
+            var names: clip.Inventory = .{};
+            try self.owner.inventory(offer, &names);
+            const mime = try chooseMime(&names);
+            const storage = try allocator.alloc(u8, paste_limit);
+            errdefer allocator.free(storage);
+            const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
+            self.read = .{ .id = id, .offer = offer, .destination = destination, .storage = storage };
+        }
 
-    /// Revoke the exact pending read before changing local input ownership.
-    pub fn cancel(self: *Clipboard) !void {
-        if (self.read) |read| {
-            try self.owner.cancel(read.id);
-            allocator.free(read.storage);
-            self.read = null;
-        }
-    }
-
-    /// One bounded read step. A new selection/focus/destination never
-    /// retargets a pipe, and incomplete bytes never escape.
-    pub fn readTurn(self: *Clipboard, destination: ?Destination, now: u64) !?Completed {
-        const read = if (self.read) |*value| value else return null;
-        if (!std.meta.eql(destination, @as(?Destination, read.destination))) {
-            try self.cancel();
-            return null;
-        }
-        const current = self.owner.selection() catch |failure| {
-            try self.cancel();
-            return failure;
-        };
-        if (!std.meta.eql(current, @as(?clip.OfferId, read.offer))) {
-            try self.cancel();
-            return error.ClipboardSuperseded;
-        }
-        const interest = try self.owner.interest(read.id);
-        const progress = self.owner.step(read.id, now, try ready(interest.poll), read.storage[read.len..]) catch |failure| {
-            // A failed bounded syscall retires its pipe; if admission failed
-            // before service, cancel the still-live exact read instead.
-            if (self.owner.interest(read.id)) |_| {
-                try self.cancel();
-            } else |state| {
-                if (state != error.StaleRead) return state;
+        /// Revoke the exact pending read before changing local input ownership.
+        pub fn cancel(self: *Self) !void {
+            if (self.read) |read| {
+                try self.owner.cancel(read.id);
                 allocator.free(read.storage);
                 self.read = null;
             }
-            return failure;
-        };
-        switch (progress) {
-            .bytes => |count| read.len += count,
-            .complete => {
-                const completed: Completed = .{ .storage = read.storage, .len = read.len };
-                self.read = null;
-                errdefer completed.deinit();
-                try validate(completed.bytes());
-                return completed;
-            },
-            else => {},
         }
-        return null;
-    }
 
-    /// Service each admitted outgoing transfer once per application turn.
-    pub fn sendTurn(self: *Clipboard, now: u64) !void {
-        for (0..self.owner.sendSlots()) |slot| {
-            const interest = (try self.owner.sendInterest(slot)) orelse continue;
-            // zig-audit: acknowledge discard
-            // reason: The Platform owner records exact job retirement, not peer receipt.
-            _ = self.owner.stepSend(interest.id, now, try ready(interest.poll)) catch |failure| {
-                std.log.warn("Howl clipboard send: {s}", .{@errorName(failure)});
-                continue;
+        /// One bounded read step. A new selection/focus/destination never
+        /// retargets a pipe, and incomplete bytes never escape.
+        pub fn readTurn(self: *Self, destination: ?Destination, now: u64) !?Completed {
+            const read = if (self.read) |*value| value else return null;
+            if (!std.meta.eql(destination, @as(?Destination, read.destination))) {
+                try self.cancel();
+                return null;
+            }
+            const current = self.owner.selection() catch |failure| {
+                try self.cancel();
+                return failure;
             };
-        }
-    }
-
-    /// Add only live pipe interests and their absolute deadlines to the
-    /// existing application reactor; no periodic idle poll.
-    pub fn interests(self: *Clipboard, fds: *[interest_count]linux.pollfd, deadline: *u64) !void {
-        if (self.read) |read| {
+            if (!std.meta.eql(current, @as(?clip.OfferId, read.offer))) {
+                try self.cancel();
+                return error.ClipboardSuperseded;
+            }
             const interest = try self.owner.interest(read.id);
-            fds[0] = interest.poll;
-            deadline.* = @min(deadline.*, interest.deadline_ns);
+            const progress = self.owner.step(read.id, now, try ready(interest.poll), read.storage[read.len..]) catch |failure| {
+                // A failed bounded syscall retires its pipe; if admission failed
+                // before service, cancel the still-live exact read instead.
+                if (self.owner.interest(read.id)) |_| {
+                    try self.cancel();
+                } else |state| {
+                    if (state != error.StaleRead) return state;
+                    allocator.free(read.storage);
+                    self.read = null;
+                }
+                return failure;
+            };
+            switch (progress) {
+                .bytes => |count| read.len += count,
+                .complete => {
+                    const completed: Completed = .{ .storage = read.storage, .len = read.len };
+                    self.read = null;
+                    errdefer completed.deinit();
+                    try validate(completed.bytes());
+                    return completed;
+                },
+                else => {},
+            }
+            return null;
         }
-        for (0..self.owner.sendSlots()) |slot| {
-            const interest = (try self.owner.sendInterest(slot)) orelse continue;
-            fds[slot + 1] = interest.poll;
-            deadline.* = @min(deadline.*, interest.deadline_ns);
-        }
-    }
 
-    /// Retire all local jobs before releasing the exact Window lease.
-    pub fn close(self: *Clipboard) !void {
-        try self.cancel();
-        for (0..self.owner.sendSlots()) |slot| {
-            const interest = (try self.owner.sendInterest(slot)) orelse continue;
-            try self.owner.cancelSend(interest.id);
+        /// Service each admitted outgoing transfer once per application turn.
+        pub fn sendTurn(self: *Self, now: u64) !void {
+            for (0..self.owner.sendSlots()) |slot| {
+                const interest = (try self.owner.sendInterest(slot)) orelse continue;
+                // zig-audit: acknowledge discard
+                // reason: The Platform owner records exact job retirement, not peer receipt.
+                _ = self.owner.stepSend(interest.id, now, try ready(interest.poll)) catch |failure| {
+                    std.log.warn("Howl clipboard send: {s}", .{@errorName(failure)});
+                    continue;
+                };
+            }
         }
-        switch (try self.owner.close()) {
-            .retired => {},
-            .connection_failed => return error.ConnectionFailed,
+
+        /// Add only live pipe interests and their absolute deadlines to the
+        /// existing application reactor; no periodic idle poll.
+        pub fn interests(self: *Self, fds: *[interest_count]linux.pollfd, deadline: *u64) !void {
+            if (self.read) |read| {
+                const interest = try self.owner.interest(read.id);
+                fds[0] = interest.poll;
+                deadline.* = @min(deadline.*, interest.deadline_ns);
+            }
+            for (0..self.owner.sendSlots()) |slot| {
+                const interest = (try self.owner.sendInterest(slot)) orelse continue;
+                fds[slot + 1] = interest.poll;
+                deadline.* = @min(deadline.*, interest.deadline_ns);
+            }
         }
-    }
-};
+
+        /// Retire all local jobs before releasing the exact Window lease.
+        pub fn close(self: *Self) !void {
+            try self.cancel();
+            for (0..self.owner.sendSlots()) |slot| {
+                const interest = (try self.owner.sendInterest(slot)) orelse continue;
+                try self.owner.cancelSend(interest.id);
+            }
+            switch (try self.owner.close()) {
+                .retired => {},
+                .connection_failed => return error.ConnectionFailed,
+            }
+        }
+    };
+}
 
 // Bounded temporary metadata only. The Platform owner copies each unique
 // blob once before returning; the broker retains the original until then.

@@ -39,7 +39,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
         /// Scrollbar drag over the accepted frame geometry.
         pub const ScrollDrag = struct { pane: *Pane, bar: scrollbar.Bar, grab: f32, last: ?u32 = null };
         /// Selection endpoint and edge-scroll state for one pane.
-        pub const SelectionDrag = struct { pane: *Pane, x: f32, y: f32, edge: i8 = 0 };
+        pub const SelectionDrag = struct { pane: *Pane, x: f32, y: f32, edge: i8 = 0, anchor: ?SelectionHit = null, whole_unit: bool = false };
 
         /// Shared app gesture or accepted-lattice operation.
         pub fn scrollPoint(self: *Host, y: f32) !void {
@@ -205,10 +205,14 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                     try self.pointerPress(p, point, button, mods);
                 } else if (button == .left) {
                     const kind: terminal.SelectKind = if (clicks >= 3) .row else if (clicks == 2) .word else .start;
+                    const prior = p.selection_serial;
                     try self.selectPoint(p, x, y, kind, false);
-                    self.selecting = .{ .pane = p, .x = x, .y = y };
+                    if (p.selection_serial == prior) return;
+                    self.selecting = .{ .pane = p, .x = x, .y = y, .anchor = p.selection_hit, .whole_unit = kind != .start };
                     self.selectionEdge();
                     self.selection_tick = self.nowNs();
+                } else if (button == .middle and p.finder == null and self.pointerLocation(p, x, y, false) != null) {
+                    try self.pastePrimarySelection(p);
                 }
                 return;
             };
@@ -226,9 +230,15 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                 return;
             }
             if (button == .left and self.selecting != null) {
-                const p = self.selecting.?.pane;
+                const completed = self.selecting.?;
+                const p = completed.pane;
                 self.selecting = null;
+                if (self.pointerLocation(p, x, y, true) == null) return;
                 try self.selectPoint(p, x, y, .extend, true);
+                // A simple click (or a drag returned to its anchor) does
+                // not replace primary ownership with a single cell.
+                if (completed.anchor != null and (completed.whole_unit or !std.meta.eql(completed.anchor, p.selection_hit)))
+                    try self.publishPrimarySelection(p);
                 return;
             }
             if (self.capture != null) try self.pointerRelease(button, x, y, mods);

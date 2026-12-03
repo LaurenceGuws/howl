@@ -391,9 +391,19 @@ captured blob. The provider retains at most 4 MiB across four sources,
 and acknowledges local queue admission, not peer receipt. Focused
 metadata-only queries copy MIME names without fetching payloads.
 Terminal-originated payload reads, primary-channel Kitty writes and
-legacy OSC 52 writes in Wattle remain refused. Primary selection, drops,
-hyperlink activation and additional windows remain unavailable or
-unadmitted. Pointer
+legacy OSC 52 writes in Wattle remain refused. The opt-in Wattle host
+also attaches an independent optional primary-selection lease on the
+same selected seat and connection. A completed nonempty terminal
+highlight publishes captured text on primary only, using the release's
+exact input authority and worker selection serial. Single clicks,
+cancelled drags and drags returned to their anchor do not replace it.
+Middle-button paste uses the same bounded EOF/UTF-8 and destination
+admission policy as ordinary paste, but never falls back to the
+ordinary clipboard. Terminal mouse reporting retains its existing
+priority, with Shift selecting local gestures; editable fields do not
+admit middle-button primary paste. The incumbent SDL host retains its
+previous explicit clipboard policy. Drops, hyperlink activation and
+additional windows remain unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic
