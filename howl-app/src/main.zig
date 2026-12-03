@@ -4,7 +4,6 @@ const c = @import("desktop");
 const vt = @import("howl_vt");
 const commands = @import("howl_vt_output_commands");
 const limits = @import("howl_vt_output_limits");
-const app_presentation = @import("presentation.zig");
 const font_owner = @import("fonts.zig");
 const terminal = @import("terminal.zig");
 const sdl_wake = @import("sdl_wake.zig");
@@ -547,122 +546,21 @@ pub const App = struct {
     pub fn uiPalette(self: *const App) error{ InvalidTheme, InvalidColor }!appearance.Palette {
         return appearance.resolve(self.configuration.value.app_theme, self.configuration.value.app_colors);
     }
-    fn applyConfiguration(self: *App, candidate: *config.Config) !void {
-        const target = try config.Config.path(allocator, self.init.environ_map);
-        defer allocator.free(target);
-        try self.applyConfigurationAt(candidate, .cwd(), target);
+    const applyConfiguration = Work.applyConfiguration;
+    const applyConfigurationAt = Work.applyConfigurationAt;
+    const updateConfiguration = Work.updateConfiguration;
+
+    /// Concrete incumbent painter staged before the shared worker transaction.
+    pub const ConfigurationPainter = @import("sdl_fonts.zig").TextFonts;
+    /// Open the replacement SDL faces without retiring the current painter.
+    pub fn stageConfigurationPainter(self: *App, fonts: *const font_owner.Fonts) !ConfigurationPainter {
+        return ConfigurationPainter.open(allocator, fonts, 15 * self.scale);
     }
-    fn applyConfigurationAt(self: *App, candidate: *config.Config, dir: std.Io.Dir, target: []const u8) !void {
-        try self.updateConfiguration(candidate, dir, target, true);
-    }
-    fn updateConfiguration(self: *App, candidate: *config.Config, dir: std.Io.Dir, target: []const u8, persist: bool) !void {
-        defer self.fonts.collect();
-        const bindings = try keybindings.Bindings.fromOverrides(candidate.value.keybindings);
-        const previous_colors = try self.configuration.value.terminal_colors.resolve(self.configuration.value.terminal_theme);
-        const next_colors = try candidate.value.terminal_colors.resolve(candidate.value.terminal_theme);
-        const colors_changed = !std.meta.eql(previous_colors, next_colors);
-        const cursor_changed = self.configuration.value.cursor_shape != candidate.value.cursor_shape;
-        const stroke_changed = self.configuration.value.cursor_stroke_pixels != candidate.value.cursor_stroke_pixels;
-        var paths_changed = false;
-        for (self.configuration.value.font.paths(), candidate.value.font.paths()) |old, new| {
-            paths_changed = paths_changed or !std.mem.eql(u8, old, new);
-        }
-        var next_fonts: ?font_owner.Fonts = null;
-        defer if (next_fonts) |*owned| owned.deinit();
-        var next_ui: ?@import("sdl_fonts.zig").TextFonts = null;
-        defer if (next_ui) |*owned| owned.deinit();
-        if (paths_changed) {
-            next_fonts = try font_owner.Fonts.discover(allocator, self.init.environ_map, candidate.value.font.paths());
-            next_fonts.?.atlas_height_limit = self.fonts.atlas_height_limit;
-            next_ui = try @import("sdl_fonts.zig").TextFonts.open(allocator, &next_fonts.?, 15 * self.scale);
-        }
-        const fonts = if (next_fonts) |*value| value else self.fonts;
-        var changes: [tab_limit * layout.pane_limit]FontChange = undefined;
-        var count: usize = 0;
-        errdefer self.rollbackFonts(changes[0..count]);
-        for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |p| {
-            const old = try savedRecipe(self.configuration, p.recipe.value);
-            const new = try savedRecipe(candidate, p.recipe.value);
-            const reset = old.font_pixels != new.font_pixels;
-            const overridden = p.font_overridden and !reset;
-            const size: u16 = if (overridden) p.font_size else @intCast(if (new.font_pixels != 0) new.font_pixels else candidate.value.terminal_font_pixels);
-            var change: FontChange = .{ .pane = p, .size = size, .overridden = overridden };
-            const status = p.snapshot();
-            if (p.owner) |owner| {
-                if ((paths_changed or size != p.font_size or stroke_changed or p.font_repair_pending) and status.failure == null and !status.closed) {
-                    const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(size)) * self.scale));
-                    // Stage presentation with the canonical grid unchanged. A failed save must
-                    // not reset history through a temporary column change.
-                    change.geometry = try owner.reconfigure(try self.presentationConfig(fonts, pixels, candidate.value.cursor_stroke_pixels), null);
-                }
-            }
-            changes[count] = change;
-            count += 1;
-        };
-        // The private atomic file is replaced only after every font transaction succeeds.
-        if (persist) try candidate.saveAt(self.init.io, dir, target);
-        for (changes[0..count]) |change| {
-            const p = change.pane;
-            p.font_size = change.size;
-            p.font_overridden = change.overridden;
-            if (change.geometry) |geometry| {
-                p.cell_size = geometry.cell_size;
-                p.rows = geometry.rows;
-                p.columns = geometry.columns;
-                p.font_failure = null;
-                p.font_repair_pending = false;
-                if (p.graphics_failure != null) {
-                    p.canvas.deinit();
-                    p.canvas = canvas.Canvas.init(allocator);
-                    p.graphics_failure = null;
-                }
-            }
-        }
-        // Swapping returns the old configuration to the caller's existing cleanup path.
-        std.mem.swap(config.Config, self.configuration, candidate);
-        self.bindings = bindings;
-        if (colors_changed) {
-            for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
-                if (target_pane.owner) |owner| owner.setColorDefaults(next_colors);
-            };
-        }
-        if (cursor_changed) {
-            for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
-                if (target_pane.owner) |owner| owner.setDefaultCursorStyle(self.configuration.value.cursor_shape.style());
-            };
-        }
-        if (next_ui) |owned| {
-            self.ui_fonts.deinit();
-            self.ui_fonts.* = owned;
-            self.header_cache.picture = null;
-            next_ui = null;
-        }
-        if (next_fonts) |owned| {
-            self.fonts.deinit();
-            self.fonts.* = owned;
-            next_fonts = null;
-        }
-    }
-    fn rollbackFonts(self: *App, changes: []const FontChange) void {
-        for (changes) |change| {
-            if (change.geometry == null) continue;
-            const p = change.pane;
-            const owner = p.owner orelse continue;
-            const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale));
-            const presentation = self.presentationConfig(self.fonts, pixels, self.configuration.value.cursor_stroke_pixels) catch |failure| {
-                preserveStagedFont(change, failure);
-                continue;
-            };
-            const geometry = owner.reconfigure(presentation, null) catch |failure| {
-                preserveStagedFont(change, failure);
-                continue;
-            };
-            p.cell_size = geometry.cell_size;
-            p.rows = geometry.rows;
-            p.columns = geometry.columns;
-            p.font_failure = null;
-            p.font_repair_pending = false;
-        }
+    /// Adopt only after the shared transaction has committed.
+    pub fn adoptConfigurationPainter(self: *App, owned: ConfigurationPainter) void {
+        self.ui_fonts.deinit();
+        self.ui_fonts.* = owned;
+        self.header_cache.picture = null;
     }
     /// Enter or leave Settings while preserving the staged edit contract.
     pub fn toggleSettings(self: *App) !void {
@@ -2142,28 +2040,8 @@ fn setClipboard(bytes: []const u8) !void {
     if (!c.SDL_SetClipboardText(text)) return error.SDLClipboard;
 }
 
-const FontChange = struct {
-    pane: *Pane,
-    size: u16,
-    overridden: bool,
-    geometry: ?app_presentation.Geometry = null,
-};
-
-fn preserveStagedFont(change: FontChange, failure: terminal.ConfigureError) void {
-    const geometry = change.geometry.?;
-    const pane = change.pane;
-    // A failed rollback does not undo the worker's successful staged commit.
-    // Keep the observed lattice authoritative for drawing and future resizing;
-    // the next settings transaction retries the saved recipe explicitly.
-    pane.cell_size = geometry.cell_size;
-    pane.rows = geometry.rows;
-    pane.columns = geometry.columns;
-    pane.font_failure = failure;
-    pane.font_repair_pending = true;
-}
 const profileEnvironment = workspace.profileEnvironment;
 
-const savedRecipe = workspace.savedRecipe;
 // zig-audit: acknowledge anyopaque
 // reason: SDL callback userdata is the stable application owner; never retained by a terminal worker.
 fn windowHitTest(window: ?*c.SDL_Window, point: [*c]const c.SDL_Point, data: ?*anyopaque) callconv(.c) c.SDL_HitTestResult {
@@ -3024,7 +2902,7 @@ test "failed settings save restores fonts without changing canonical history or 
     const saved_cell = panes[0].cell_size.?;
     const staged = try panes[0].owner.?.reconfigure(try app.presentationConfig(&fonts, 27, current.value.cursor_stroke_pixels), null);
     try std.testing.expect(!std.meta.eql(saved_cell, staged.cell_size));
-    preserveStagedFont(.{ .pane = &panes[0], .size = 23, .overridden = false, .geometry = staged }, error.InputBackpressured);
+    App.Work.preserveStagedFont(.{ .pane = &panes[0], .size = 23, .overridden = false, .geometry = staged }, error.InputBackpressured);
     try std.testing.expect(panes[0].font_repair_pending);
     try std.testing.expectEqual(@as(?terminal.ConfigureError, error.InputBackpressured), panes[0].font_failure);
     try std.testing.expectEqualDeep(staged.cell_size, panes[0].cell_size.?);

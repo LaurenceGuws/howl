@@ -413,6 +413,146 @@ pub fn ForHost(comptime Host: type, comptime T: type) type {
             value.font_repair_pending = false;
         }
 
+        /// One staged worker font transition.
+        pub const FontChange = struct {
+            pane: *Pane,
+            size: u16,
+            overridden: bool,
+            geometry: ?app_presentation.Geometry = null,
+        };
+
+        /// Preserve the observed worker lattice when rollback is refused.
+        pub fn preserveStagedFont(change: FontChange, failure: terminal.ConfigureError) void {
+            const geometry = change.geometry.?;
+            const value = change.pane;
+            // A failed rollback does not undo the worker's successful staged commit.
+            // Keep the observed lattice authoritative for drawing and future resizing;
+            // the next settings transaction retries the saved recipe explicitly.
+            value.cell_size = geometry.cell_size;
+            value.rows = geometry.rows;
+            value.columns = geometry.columns;
+            value.font_failure = failure;
+            value.font_repair_pending = true;
+        }
+        /// Apply and persist a validated configuration.
+        pub fn applyConfiguration(self: *Host, candidate: *config.Config) !void {
+            const target = try config.Config.path(allocator, self.init.environ_map);
+            defer allocator.free(target);
+            try applyConfigurationAt(self, candidate, .cwd(), target);
+        }
+        /// Apply and persist at an explicit path.
+        pub fn applyConfigurationAt(self: *Host, candidate: *config.Config, dir: std.Io.Dir, target: []const u8) !void {
+            try updateConfiguration(self, candidate, dir, target, true);
+        }
+        /// Stage every worker and painter before publishing configuration.
+        pub fn updateConfiguration(self: *Host, candidate: *config.Config, dir: std.Io.Dir, target: []const u8, persist: bool) !void {
+            defer self.fonts.collect();
+            const bindings = try keybindings.Bindings.fromOverrides(candidate.value.keybindings);
+            const previous_colors = try self.configuration.value.terminal_colors.resolve(self.configuration.value.terminal_theme);
+            const next_colors = try candidate.value.terminal_colors.resolve(candidate.value.terminal_theme);
+            const colors_changed = !std.meta.eql(previous_colors, next_colors);
+            const cursor_changed = self.configuration.value.cursor_shape != candidate.value.cursor_shape;
+            const stroke_changed = self.configuration.value.cursor_stroke_pixels != candidate.value.cursor_stroke_pixels;
+            var paths_changed = false;
+            for (self.configuration.value.font.paths(), candidate.value.font.paths()) |old, new| {
+                paths_changed = paths_changed or !std.mem.eql(u8, old, new);
+            }
+            var next_fonts: ?font_owner.Fonts = null;
+            defer if (next_fonts) |*owned| owned.deinit();
+            var next_ui: ?Host.ConfigurationPainter = null;
+            defer if (next_ui) |*owned| owned.*.deinit();
+            if (paths_changed) {
+                next_fonts = try font_owner.Fonts.discover(allocator, self.init.environ_map, candidate.value.font.paths());
+                next_fonts.?.atlas_height_limit = self.fonts.atlas_height_limit;
+                next_ui = try self.stageConfigurationPainter(&next_fonts.?);
+            }
+            const fonts = if (next_fonts) |*value| value else self.fonts;
+            var changes: [tab_limit * layout.pane_limit]FontChange = undefined;
+            var count: usize = 0;
+            errdefer rollbackFonts(self, changes[0..count]);
+            for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |p| {
+                const old = try savedRecipe(self.configuration, p.recipe.value);
+                const new = try savedRecipe(candidate, p.recipe.value);
+                const reset = old.font_pixels != new.font_pixels;
+                const overridden = p.font_overridden and !reset;
+                const size: u16 = if (overridden) p.font_size else @intCast(if (new.font_pixels != 0) new.font_pixels else candidate.value.terminal_font_pixels);
+                var change: FontChange = .{ .pane = p, .size = size, .overridden = overridden };
+                const status = p.snapshot();
+                if (p.owner) |owner| {
+                    if ((paths_changed or size != p.font_size or stroke_changed or p.font_repair_pending) and status.failure == null and !status.closed) {
+                        const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(size)) * self.scale));
+                        // Stage presentation with the canonical grid unchanged. A failed save must
+                        // not reset history through a temporary column change.
+                        change.geometry = try owner.reconfigure(try self.presentationConfig(fonts, pixels, candidate.value.cursor_stroke_pixels), null);
+                    }
+                }
+                changes[count] = change;
+                count += 1;
+            };
+            // The private atomic file is replaced only after every font transaction succeeds.
+            if (persist) try candidate.saveAt(self.init.io, dir, target);
+            for (changes[0..count]) |change| {
+                const p = change.pane;
+                p.font_size = change.size;
+                p.font_overridden = change.overridden;
+                if (change.geometry) |geometry| {
+                    p.cell_size = geometry.cell_size;
+                    p.rows = geometry.rows;
+                    p.columns = geometry.columns;
+                    p.font_failure = null;
+                    p.font_repair_pending = false;
+                    if (p.graphics_failure != null) {
+                        p.canvas.deinit();
+                        p.canvas = self.makeCanvas();
+                        p.graphics_failure = null;
+                    }
+                }
+            }
+            // Swapping returns the old configuration to the caller's existing cleanup path.
+            std.mem.swap(config.Config, self.configuration, candidate);
+            self.bindings = bindings;
+            if (colors_changed) {
+                for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
+                    if (target_pane.owner) |owner| owner.setColorDefaults(next_colors);
+                };
+            }
+            if (cursor_changed) {
+                for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
+                    if (target_pane.owner) |owner| owner.setDefaultCursorStyle(self.configuration.value.cursor_shape.style());
+                };
+            }
+            if (next_ui) |owned| {
+                self.adoptConfigurationPainter(owned);
+                next_ui = null;
+            }
+            if (next_fonts) |owned| {
+                self.fonts.deinit();
+                self.fonts.* = owned;
+                next_fonts = null;
+            }
+        }
+        fn rollbackFonts(self: *Host, changes: []const FontChange) void {
+            for (changes) |change| {
+                if (change.geometry == null) continue;
+                const p = change.pane;
+                const owner = p.owner orelse continue;
+                const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale));
+                const presentation = self.presentationConfig(self.fonts, pixels, self.configuration.value.cursor_stroke_pixels) catch |failure| {
+                    preserveStagedFont(change, failure);
+                    continue;
+                };
+                const geometry = owner.reconfigure(presentation, null) catch |failure| {
+                    preserveStagedFont(change, failure);
+                    continue;
+                };
+                p.cell_size = geometry.cell_size;
+                p.rows = geometry.rows;
+                p.columns = geometry.columns;
+                p.font_failure = null;
+                p.font_repair_pending = false;
+            }
+        }
+
         /// Resolve the actual notice and program-status lifetime.
         pub fn toastState(self: *Host, now: u64) ?status_toast.View {
             self.expireNotice(now);

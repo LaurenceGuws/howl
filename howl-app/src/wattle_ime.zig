@@ -35,6 +35,66 @@ fn bytesOf(value: *const window.ime.Text) ![]const u8 {
     return bytes;
 }
 
+/// Copy only a scalar-aligned context containing the entire selection.
+/// Offsets on the wire are relative to the copied window, not the field.
+/// An oversized selection intentionally disables surrounding text; commit
+/// and preedit remain possible, but provider deletion is not authorized.
+pub const Surrounding = struct {
+    source_len: usize,
+    start: usize = 0,
+    len: usize = 0,
+    cursor: usize,
+    anchor: usize,
+    available: bool = false,
+    bytes: [window.ime.max_text_bytes + 1]u8 = @splat(0),
+
+    /// Build a bounded immutable snapshot from the actual committed editor.
+    pub fn capture(text: []const u8, edit: widgets.Text) !Surrounding {
+        try edit.editor.validate(text);
+        if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidImeText;
+        const cursor = edit.editor.cursor;
+        const anchor = edit.editor.anchor orelse cursor;
+        var result: Surrounding = .{ .source_len = text.len, .cursor = cursor, .anchor = anchor };
+        const lo = @min(cursor, anchor);
+        const hi = @max(cursor, anchor);
+        const limit = window.ime.max_text_bytes;
+        if (hi - lo > limit) return result;
+        const slack = limit - (hi - lo);
+        var start = @max(hi -| limit, @min(lo -| (slack / 2), text.len -| limit));
+        while (!boundary(text, start)) start += 1;
+        var end = @min(text.len, start + limit);
+        while (!boundary(text, end)) end -= 1;
+        std.debug.assert(start <= lo and hi <= end);
+        result.start = start;
+        result.len = end - start;
+        result.available = true;
+        @memcpy(result.bytes[0..result.len], text[start..end]);
+        return result;
+    }
+
+    /// Borrow only this immutable copied snapshot during synchronous send.
+    pub fn wire(self: *const Surrounding) ?window.ime.Surrounding {
+        if (!self.available) return null;
+        return .{ .text = self.bytes[0..self.len :0], .cursor = @intCast(self.cursor - self.start), .anchor = @intCast(self.anchor - self.start) };
+    }
+
+    /// A cropped snapshot cannot authorize deletion beyond what the provider
+    /// saw. Refuse stale cropped context rather than guess offsets after local
+    /// or earlier provider edits. Complete contexts retain the existing
+    /// current-editor semantics, including mismatched done serials.
+    pub fn guardDeletion(self: *const Surrounding, text: []const u8, edit: widgets.Text, batch: *const window.ime.Batch) !void {
+        if (batch.before == 0 and batch.after == 0) return;
+        if (!self.available) return error.NoImeSurroundingText;
+        if (self.start == 0 and self.len == self.source_len and text.len <= window.ime.max_text_bytes) return;
+        try edit.editor.validate(text);
+        if (text.len != self.source_len or edit.editor.cursor != self.cursor or (edit.editor.anchor orelse edit.editor.cursor) != self.anchor or
+            !std.mem.eql(u8, self.bytes[0..self.len], text[self.start..][0..self.len])) return error.StaleImeSurroundingText;
+        const lo = @min(self.cursor, self.anchor);
+        const hi = @max(self.cursor, self.anchor);
+        if (batch.before > lo - self.start or batch.after > self.start + self.len - hi) return error.ImeSurroundingRange;
+    }
+};
+
 fn boundary(bytes: []const u8, index: usize) bool {
     return index <= bytes.len and (index == bytes.len or bytes[index] & 0xc0 != 0x80);
 }
@@ -190,4 +250,67 @@ test "deletion-only preserves selected bytes and direction, hostile batch refuse
     try std.testing.expect((try prepare(current, &tx)).?.preedit.cursor == null);
     try std.testing.expect((try applyEditor(current, &tx, &edit, &buffer, &len)) != null);
     try std.testing.expectEqual(saved, buffer);
+}
+
+test "bounded surrounding windows retain entire directional selections and scalar edges" {
+    const limit = window.ime.max_text_bytes;
+    var text: [4095]u8 = @splat('a');
+    // Make the potential crop boundary land inside a multibyte scalar.
+    @memcpy(text[94..97], "界");
+    const edit: widgets.Text = .{ .editor = try shared.Editor.init(&text, text.len, 100) };
+    const context = try Surrounding.capture(&text, edit);
+    const wire = context.wire().?;
+    try std.testing.expectEqual(@as(usize, 97), context.start);
+    try std.testing.expectEqual(@as(usize, 3998), context.len);
+    try std.testing.expectEqual(@as(i32, 3998), wire.cursor);
+    try std.testing.expectEqual(@as(i32, 3), wire.anchor);
+    try std.testing.expectEqualStrings(text[97..], wire.text);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(wire.text));
+    try std.testing.expectError(error.ImeSurroundingRange, context.guardDeletion(&text, edit, &.{ .before = 4 }));
+    try context.guardDeletion(&text, edit, &.{ .before = 3 });
+    try std.testing.expectError(error.ImeSurroundingRange, context.guardDeletion(&text, edit, &.{ .after = 1 }));
+    var moved = edit;
+    moved.editor.cursor = text.len - 1;
+    try std.testing.expectError(error.StaleImeSurroundingText, context.guardDeletion(&text, moved, &.{ .before = 1 }));
+    text[100] = 'b';
+    try std.testing.expectError(error.StaleImeSurroundingText, context.guardDeletion(&text, edit, &.{ .before = 1 }));
+
+    const reverse: widgets.Text = .{ .editor = try shared.Editor.init(&text, 100, text.len) };
+    const reverse_context = try Surrounding.capture(&text, reverse);
+    const reversed = reverse_context.wire().?;
+    try std.testing.expectEqual(@as(i32, 3), reversed.cursor);
+    try std.testing.expectEqual(@as(i32, 3998), reversed.anchor);
+
+    // An entire selection larger than the protocol bound cannot be clipped.
+    const all: widgets.Text = .{ .editor = try shared.Editor.init(&text, text.len, 0) };
+    const omitted = try Surrounding.capture(&text, all);
+    try std.testing.expect(omitted.wire() == null);
+    try std.testing.expectError(error.NoImeSurroundingText, omitted.guardDeletion(&text, all, &.{ .before = 1 }));
+    try omitted.guardDeletion(&text, all, &.{});
+    const small = text[0..limit];
+    const exact: widgets.Text = .{ .editor = try shared.Editor.init(small, small.len, 0) };
+    const complete = try Surrounding.capture(small, exact);
+    try std.testing.expectEqualStrings(small, complete.wire().?.text);
+    try std.testing.expectEqual(@as(i32, limit), complete.wire().?.cursor);
+    try std.testing.expectError(error.InvalidImeText, Surrounding.capture("a\x00", .{}));
+}
+
+test "cropped contexts keep both ends of a selection and do not expand an admitted delete" {
+    var text: [4095]u8 = @splat('z');
+    @memcpy(text[3998..4001], "界");
+    const edit: widgets.Text = .{ .editor = try shared.Editor.init(&text, 0, 3998) };
+    const context = try Surrounding.capture(&text, edit);
+    try std.testing.expectEqual(@as(usize, 0), context.start);
+    try std.testing.expectEqual(@as(usize, 3998), context.len);
+    try std.testing.expectEqual(@as(i32, 3998), context.wire().?.anchor);
+    try std.testing.expectError(error.ImeSurroundingRange, context.guardDeletion(&text, edit, &.{ .after = 3 }));
+    const all: widgets.Text = .{ .editor = try shared.Editor.init(&text, text.len, 0) };
+    const omitted = try Surrounding.capture(&text, all);
+    const current = fixtureField(7);
+    var tx: window.ime.Transaction = .{ .field = current, .serial = 10, .matched = false, .batch = .{ .commit = fixtureText("ok") } };
+    var len: usize = text.len;
+    var editable = all;
+    try omitted.guardDeletion(&text, editable, &tx.batch);
+    try std.testing.expect((try applyEditor(current, &tx, &editable, &text, &len)) != null);
+    try std.testing.expectEqualStrings("ok", text[0..len]);
 }

@@ -355,6 +355,14 @@ recipe/action dispatch. Their search
 fields use the same retained Wattle editor and provider occurrence; category
 selection, pointer hits, scrolling and menu retirement stay app-owned.
 Provider popup placement and terminal IME remain separate qualification scope.
+The shared configuration transaction stages the selected host painter and
+worker geometry before atomic persistence, with preview and rollback
+through the same owner. Wattle's transaction has actual worker/painter
+proofs; its Settings document and input are not yet connected.
+Editable-field surrounding text is a scalar-aligned window of at most
+4000 UTF-8 bytes retaining the full selection. An oversized selection
+omits surrounding text; stale cropped or out-of-window deletion refuses
+without mutating the field. Commit and preedit remain independent.
 Settings, clipboard copy/paste/consent, drops, hyperlink activation and
 additional windows remain unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,

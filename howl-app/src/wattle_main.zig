@@ -175,36 +175,27 @@ const HeaderCache = struct {
 // copied snapshot during synchronous publication, never a mutable draft.
 const FieldContext = struct {
     epoch: u64,
-    bytes: [@import("tab_title.zig").limit + 1]u8 = @splat(0),
-    len: usize,
-    cursor: i32,
-    anchor: i32,
+    surrounding: ime.Surrounding,
     rectangle: api.ime.Rectangle,
     cause: @FieldType(api.ime.Context, "cause"),
 
     fn wire(self: *const FieldContext) api.ime.Context {
         return .{
-            .surrounding = .{ .text = self.bytes[0..self.len :0], .cursor = self.cursor, .anchor = self.anchor },
+            .surrounding = self.surrounding.wire(),
             .rectangle = self.rectangle,
             .cause = self.cause,
         };
     }
 
     fn capture(epoch: u64, bytes: []const u8, edit: widgets.Text, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) !FieldContext {
-        if (bytes.len > @import("tab_title.zig").limit) return error.FieldContextLimit;
-        try edit.editor.validate(bytes);
         const x = std.math.clamp(@round(rect.x / scale), 0, @max(0, width - 1));
         const y = std.math.clamp(@round(rect.y / scale), 0, @max(0, height - 1));
-        var result: FieldContext = .{
+        return .{
             .epoch = epoch,
-            .len = bytes.len,
-            .cursor = @intCast(edit.editor.cursor),
-            .anchor = @intCast(edit.editor.anchor orelse edit.editor.cursor),
+            .surrounding = try ime.Surrounding.capture(bytes, edit),
             .rectangle = .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(1, @min(width - x, @round(rect.width / scale)))), .height = @intFromFloat(@max(1, @min(height - y, @round(rect.height / scale)))) },
             .cause = cause,
         };
-        @memcpy(result.bytes[0..bytes.len], bytes);
-        return result;
     }
 };
 
@@ -381,6 +372,25 @@ pub const App = struct {
     pub fn nowNs(self: *App) u64 {
         return self.now;
     }
+    /// Stage the retained painter using the same candidate font recipe.
+    pub const ConfigurationPainter = *ui.Painter;
+    /// Acquire the new painter before any worker or persisted state changes.
+    pub fn stageConfigurationPainter(self: *App, fonts: *const fonts_module.Fonts) !ConfigurationPainter {
+        return painter(self.renderer, fonts, self.scale);
+    }
+    /// Retire old visual caches only after the shared transaction commits.
+    pub fn adoptConfigurationPainter(self: *App, replacement: ConfigurationPainter) void {
+        self.retireWorkspace();
+        self.retireFieldPresentation();
+        self.ui_painter.deinit();
+        self.ui_painter = replacement;
+        self.header.deinit();
+    }
+    /// Apply a validated configuration using the singular worker transaction.
+    pub const updateConfiguration = Work.updateConfiguration;
+    /// Commit at an explicit path.
+    pub const applyConfigurationAt = Work.applyConfigurationAt;
+
     /// Resolve the actual saved palette.
     pub fn uiPalette(self: *const App) !Palette.Palette {
         return Palette.resolve(self.configuration.value.app_theme, self.configuration.value.app_colors);
@@ -735,6 +745,15 @@ pub const App = struct {
         if (active and self.focused) self.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.context_cause);
     }
 
+    fn admitProviderEdit(self: *App, held: api.ime.Field, tx: *const api.ime.Transaction, edit: *widgets.Text, bytes: []u8, len: *usize) !?ime.Prepared {
+        if (!std.meta.eql(held, tx.field)) return null;
+        if (tx.batch.before != 0 or tx.batch.after != 0) {
+            const published = if (self.published_context) |*value| value else return error.NoImeSurroundingText;
+            try published.surrounding.guardDeletion(bytes[0..len.*], edit.*, &tx.batch);
+        }
+        return ime.applyEditor(held, tx, edit, bytes, len);
+    }
+
     fn providerEvent(self: *App, event: *const api.ime.Event) !void {
         switch (event.*) {
             .enter => self.window.invalidate(),
@@ -752,13 +771,13 @@ pub const App = struct {
                 var changed = false;
                 if (self.rename_editor) |*editor| {
                     var candidate = editor.*;
-                    const admitted = (try ime.applyEditor(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
                     try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
                     changed = candidate.len != editor.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], editor.bytes[0..editor.len]) or !std.meta.eql(candidate.edit.editor, editor.edit.editor) or candidate.edit.affinity != editor.edit.affinity;
                     editor.* = candidate;
                 } else if (self.palette) |*value| {
                     var candidate = value.*;
-                    const admitted = (try ime.applyEditor(held.field, tx, &candidate.edit, &candidate.query, &candidate.len)) orelse return;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, &candidate.query, &candidate.len)) orelse return;
                     try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
                     const query_changed = candidate.len != value.len or !std.mem.eql(u8, candidate.query[0..candidate.len], value.query[0..value.len]);
                     changed = query_changed or !std.meta.eql(candidate.edit.editor, value.edit.editor) or candidate.edit.affinity != value.edit.affinity;
@@ -768,7 +787,7 @@ pub const App = struct {
                     const p = self.pane();
                     const prior = p.finder.?;
                     var candidate = prior;
-                    const admitted = (try ime.applyEditor(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
                     try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
                     const query_changed = candidate.len != prior.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], prior.bytes[0..prior.len]);
                     changed = query_changed or !std.meta.eql(candidate.edit.editor, prior.edit.editor) or candidate.edit.affinity != prior.edit.affinity;
@@ -823,7 +842,14 @@ pub const App = struct {
         };
         if (context.epoch != self.field_epoch) return;
         if (self.ime_field) |held| {
-            if (self.published_context) |published| if (std.meta.eql(published, context)) return;
+            if (self.published_context) |*published| {
+                if (std.meta.eql(published.*, context)) return;
+                if (published.surrounding.available != context.surrounding.available) {
+                    self.retireFieldPresentation();
+                    self.window.invalidate();
+                    return;
+                }
+            }
             if (!try self.display.updateIme(held.field, context.wire())) return;
         } else {
             const field = self.display.enableIme(focus.?, context.wire()) catch |failure| switch (failure) {
@@ -1263,4 +1289,130 @@ test "painted context keeps committed scalar offsets and clamps physical anchor 
     try std.testing.expectEqual(@as(i32, 1), wire.surrounding.?.cursor);
     try std.testing.expectEqual(@as(i32, 0), wire.surrounding.?.anchor);
     try std.testing.expectEqual(api.ime.Rectangle{ .x = 213, .y = 10, .width = 1, .height = 18 }, wire.rectangle.?);
+}
+
+test "shared configuration transaction stages the actual Wattle painter and workers before persistence" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const primary = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_fonts").normal_ligature_font, a);
+    defer a.free(primary);
+    const replacement = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_fonts").primary_font, a);
+    defer a.free(replacement);
+    const font: config.Font = .{ .regular = primary, .fallback = replacement, .secondary_fallback = replacement };
+    var current = try config.Config.fromValue(a, io, .{ .schema = 1, .terminal_font_pixels = 15, .font = font });
+    defer current.deinit();
+    var fonts = try fonts_module.Fonts.discover(a, &env, font.paths());
+    defer fonts.deinit();
+    const renderer = try render.Renderer.init(a, .{ .limits = .{ .max_textures = 1024, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 128 * 1024 * 1024 } });
+    defer renderer.deinit();
+    var panes: [2]Pane = undefined;
+    var count: usize = 0;
+    defer for (panes[0..count]) |*p| {
+        p.canvas.deinit();
+        p.owner.?.destroy();
+        p.recipe.deinit();
+    };
+    for (&panes, 0..) |*p, i| {
+        var recipe = try config.Recipe.copy(a, try current.profile(0));
+        errdefer recipe.deinit();
+        const size: u16 = if (i == 0) 15 else 17;
+        const owner = try terminal.Terminal.create(a, io, std.testing.environ, .{
+            .shell = "/bin/sh",
+            .command = "read start; i=0; while [ \"$i\" -lt 40 ]; do printf '%s\\n' \"$i\"; i=$((i+1)); done; printf '\\033]0;READY\\007'; while read line; do size=$(stty size); printf '\\033]0;%s:%s\\007' \"$line\" \"$size\"; done",
+            .rows = 4,
+            .columns = 20,
+            .history_rows = 64,
+        }, try fonts.config(io, size), null, true);
+        p.* = .{ .owner = owner, .recipe = recipe, .canvas = canvas.Canvas.init(a, renderer, 16 * 1024 * 1024), .font_size = size, .font_overridden = i != 0, .rows = 4, .columns = 20 };
+        count += 1;
+    }
+    var tab_value: Types.Tab = .{ .recipe = try config.Recipe.copy(a, try current.profile(0)) };
+    defer tab_value.recipe.deinit();
+    const second = try tab_value.tree.split(.horizontal);
+    tab_value.panes[0] = &panes[0];
+    tab_value.panes[second] = &panes[1];
+    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .display = undefined, .window = undefined, .renderer = renderer, .wake_fd = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = try painter(renderer, &fonts, 1), .workspace = .{ .tab_count = 1 } };
+    defer app.ui_painter.deinit();
+    app.init.io = io;
+    app.init.environ_map = &env;
+    app.workspace.tabs[0] = &tab_value;
+    for (&panes) |*p| try p.submit(.{ .input = .{ .bytes = "START\n" } });
+    var ready = false;
+    for (0..5000) |_| {
+        for (&panes) |*p| try p.canvas.update(p.owner.?);
+        if (panes[0].canvas.frame() != null and panes[1].canvas.frame() != null and panes[0].canvas.frame().?.history_count >= 30 and panes[1].canvas.frame().?.history_count >= 30) {
+            ready = true;
+            break;
+        }
+        for (&panes) |*p| p.owner.?.requestFrame();
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(ready);
+    const held = panes[0].canvas.frame().?;
+    const old_painter = app.ui_painter;
+    var schema = current.value;
+    schema.terminal_font_pixels = 23;
+    schema.font.regular = replacement;
+    schema.cursor_stroke_pixels = 4;
+    var candidate = try config.Config.fromValue(a, io, schema);
+    defer candidate.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.createDir(io, "occupied", .default_dir);
+    try std.testing.expectError(error.IsDir, app.applyConfigurationAt(&candidate, temporary.dir, "occupied"));
+    try std.testing.expectEqual(@as(i32, 15), current.value.terminal_font_pixels);
+    try std.testing.expectEqualStrings(primary, current.value.font.regular);
+    try std.testing.expect(app.ui_painter == old_painter);
+    try std.testing.expectEqual(@as(u16, 15), panes[0].font_size);
+    try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
+    try std.testing.expectEqual(held.presentation_generation, panes[0].canvas.frame().?.presentation_generation);
+    try std.testing.expectEqual(held.history_count, panes[0].canvas.frame().?.history_count);
+    for (&panes) |*p| {
+        try std.testing.expect(!p.font_repair_pending);
+        try std.testing.expectEqual(@as(u16, 4), p.rows);
+        try std.testing.expectEqual(@as(u16, 20), p.columns);
+    }
+
+    // Preview swaps the live candidate but must not persist it; restoring
+    // through the same transaction returns the previous configuration.
+    try app.updateConfiguration(&candidate, temporary.dir, "preview.json", false);
+    try std.testing.expectEqualStrings(replacement, fonts.paths[0]);
+    try std.testing.expect(app.ui_painter != old_painter);
+    try std.testing.expectEqual(@as(u16, 23), panes[0].font_size);
+    try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
+    try std.testing.expect(panes[1].font_overridden);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "preview.json", .{}));
+    try app.updateConfiguration(&candidate, temporary.dir, "preview.json", false);
+    try std.testing.expectEqualStrings(primary, fonts.paths[0]);
+    try std.testing.expectEqual(@as(u16, 15), panes[0].font_size);
+    try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "preview.json", .{}));
+
+    try app.applyConfigurationAt(&candidate, temporary.dir, "app.json");
+    var reopened = try config.Config.loadAt(a, io, temporary.dir, "app.json");
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(i32, 23), reopened.value.terminal_font_pixels);
+    try std.testing.expectEqual(@as(u8, 4), reopened.value.cursor_stroke_pixels);
+    try std.testing.expectEqualStrings(replacement, reopened.value.font.regular);
+    try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
+    for (&panes) |*p| try p.submit(.{ .input = .{ .bytes = "CHECK\n" } });
+    ready = false;
+    for (0..5000) |_| {
+        for (&panes) |*p| try p.canvas.update(p.owner.?);
+        const first = panes[0].snapshot();
+        const other = panes[1].snapshot();
+        if (std.mem.eql(u8, first.title[0..first.title_len], "CHECK:4 20") and std.mem.eql(u8, other.title[0..other.title_len], "CHECK:4 20") and panes[0].canvas.frame().?.terminal_revision >= first.revision) {
+            ready = true;
+            break;
+        }
+        for (&panes) |*p| p.owner.?.requestFrame();
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(ready);
+    try std.testing.expect(panes[0].canvas.frame().?.history_count >= held.history_count);
+    try std.testing.expect(panes[0].canvas.frame().?.presentation_generation > held.presentation_generation);
 }

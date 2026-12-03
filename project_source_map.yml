@@ -76,8 +76,10 @@ experimental:
     vertical framed axes with copied reception coordinates/modifiers.
     workspace_pointer.zig owns common app gesture routing, including
     pane/selection/scrollbar/caption actions and accepted-lattice resize.
-    workspace.zig owns pane/tab lifecycle, profiles, font transactions,
-    visibility and common actions. Both actual hosts call these owners.
+    workspace.zig owns pane/tab lifecycle, profiles, configuration/font
+    transactions, visibility and common actions. Both graphical hosts
+    select concrete staged UI painters; worker reconfiguration, atomic
+    persistence and rollback share the same policy.
     header_paint.zig and app_palette.zig share chrome ordering and palette.
     picker.zig owns shared menu model, geometry, interaction, dispatch and
     paint policy; SDL and Wattle select concrete sinks. SDL retains Settings
