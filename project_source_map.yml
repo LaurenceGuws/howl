@@ -67,8 +67,10 @@ experimental:
     provider transactions through the existing editor or terminal.
     Neither adapter constructs synthetic SDL events or a second router.
     The Wattle adapter is independently qualified, not yet the installed
-    desktop host. Actual focus/capability and inherited/latched modifier
-    attribution remain host-integration boundaries.
+    desktop host. Separate modifier components, inherited release and
+    map/keyboard-leave retirement are qualified in private composition.
+    Arbitrary depressed-source attribution and actual product focus
+    dispatch remain host-integration boundaries.
     SDL currently consumes immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

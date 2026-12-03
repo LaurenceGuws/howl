@@ -176,6 +176,10 @@ pub const Adapter = struct {
     counts: [8]u16 = @splat(0),
     state: common.ModifierState = .{},
     pending: ?Fact = null,
+    sources: window.input.ModifierSources = .{},
+    // Observed depression without a known side or inherited key.
+    // The protocol cannot attribute arbitrary external/custom actions.
+    unknown_depressed: window.input.CoreModifiers = .{},
 
     /// True until the ordered mask or an explicit no-change fence arrives.
     pub fn needsFence(self: *const Adapter) bool {
@@ -195,25 +199,41 @@ pub const Adapter = struct {
         };
     }
 
-    fn updateMasks(self: *Adapter, value: window.input.Modifiers) void {
+    fn admitSources(value: window.input.Modifiers) !window.input.ModifierSources {
+        const sources = value.sources orelse return error.ExtendedKeyboardRequired;
+        if (sources.inherited_down > capacity) return error.PhysicalKeyLimit;
+        return sources;
+    }
+
+    fn updateMasks(self: *Adapter, value: window.input.Modifiers) !void {
+        self.sources = try admitSources(value);
         self.state.effective = modifiers(value);
         self.reconcileSides();
     }
 
+    // Non-depressed components are exact independent contributions.
+    // Inherited key count is exact, but its causal mask bits are not:
+    // conservatively preserve depression while any inherited hold exists.
+    // Only genuinely unaccounted depression remains sticky until cleared.
+    fn unattributed(depressed: bool, latched: bool, locked: bool, inherited: bool, known: bool, previous: bool) struct { external: bool, preserve: bool } {
+        const external = depressed and (previous or (!inherited and !known));
+        return .{ .external = external, .preserve = latched or locked or (depressed and (inherited or external)) };
+    }
+
     fn reconcileSides(self: *Adapter) void {
         self.state.sides = self.sides();
-        // R39 aggregates cannot attribute inherited/latched contributions
-        // to physical sides. Preserve an observed unowned bit until its
-        // authoritative clear; do not invent an inherited physical press.
         const s = self.state.sides;
         const m = self.state.effective;
-        const old = self.state.unattributed;
-        self.state.unattributed = .{
-            .shift = m.shift and (old.shift or (s.left_shift == 0 and s.right_shift == 0)),
-            .control = m.control and (old.control or (s.left_control == 0 and s.right_control == 0)),
-            .alt = m.alt and (old.alt or (s.left_alt == 0 and s.right_alt == 0)),
-            .super = m.super and (old.super or (s.left_super == 0 and s.right_super == 0)),
-        };
+        const d = self.sources.depressed;
+        const l = self.sources.latched;
+        const k = self.sources.locked;
+        const inherited = self.sources.inherited_down != 0;
+        const shift = unattributed(d.shift, l.shift, k.shift, inherited, s.left_shift != 0 or s.right_shift != 0, self.unknown_depressed.shift);
+        const control = unattributed(d.control, l.control, k.control, inherited, s.left_control != 0 or s.right_control != 0, self.unknown_depressed.control);
+        const alt = unattributed(d.alt, l.alt, k.alt, inherited, s.left_alt != 0 or s.right_alt != 0, self.unknown_depressed.alt);
+        const logo = unattributed(d.logo, l.logo, k.logo, inherited, s.left_super != 0 or s.right_super != 0, self.unknown_depressed.logo);
+        self.unknown_depressed = .{ .shift = shift.external, .control = control.external, .alt = alt.external, .logo = logo.external };
+        self.state.unattributed = .{ .shift = shift.preserve and m.shift, .control = control.preserve and m.control, .alt = alt.preserve and m.alt, .super = logo.preserve and m.super };
     }
 
     /// Latest aggregate and known delivered sides for logical retirement.
@@ -221,17 +241,41 @@ pub const Adapter = struct {
         return self.state;
     }
 
-    /// Retire the old focus only after its common keyboard routes have
-    /// been retired. A pending key must be resolved or explicitly refused.
-    pub fn reset(self: *Adapter) !void {
+    /// Retire an ordered keyboard leave/capability/map boundary.
+    /// Resolve any older pending modifier against its old masks first.
+    /// Window suppresses ordinary releases/repeats of inherited keys, so
+    /// no old route or text-suppression state survives the new occurrence.
+    pub fn retireOccurrence(self: *Adapter, router: *Keyboard) !void {
         if (self.pending != null) return error.PendingModifier;
+        router.observeModifiers(self.state);
+        try router.releaseTerminal();
+        router.* = .{};
         self.* = .{};
+    }
+
+    /// Adopt a new map's snapshot only after retiring old routes. The
+    /// old logically down keys are now inherited, never synthesized.
+    pub fn replaceMap(self: *Adapter, router: *Keyboard, value: window.input.Modifiers) !void {
+        const sources = try admitSources(value);
+        try self.retireOccurrence(router);
+        self.sources = sources;
+        self.state.effective = modifiers(value);
+        self.reconcileSides();
+        router.observeModifiers(self.state);
+    }
+
+    /// An inherited release changes provenance, not the physical route
+    /// owner. It is not a compositor mask update and cannot resolve an
+    /// older staged modifier. The caller drains the older fact first.
+    pub fn inheritedRelease(self: *Adapter, value: window.input.Modifiers) !void {
+        if (self.pending != null) return error.PendingModifier;
+        try self.updateMasks(value);
     }
 
     /// Resolve an ordered actual mask update. A pending key receives the
     /// new post-transition facts, otherwise this is a mask-only update.
-    pub fn observe(self: *Adapter, value: window.input.Modifiers) ?Fact {
-        self.updateMasks(value);
+    pub fn observe(self: *Adapter, value: window.input.Modifiers) !?Fact {
+        try self.updateMasks(value);
         return self.finishFence();
     }
 
@@ -259,7 +303,7 @@ pub const Adapter = struct {
         const previous_side = self.held_sides[k.code];
         if (action == .press and previous_side != null) return error.DuplicateModifierPress;
         // The reported key snapshot precedes its modifier transition.
-        self.updateMasks(k.modifiers);
+        try self.updateMasks(k.modifiers);
         if (action == .press) {
             if (named) |n| if (sideOf(n)) |side| {
                 self.held_sides[k.code] = side;
@@ -313,8 +357,19 @@ pub fn route(router: *Keyboard, fact: *const Fact, owner: ?*terminal.Terminal, c
     return .{ .route = routed, .text = unassociated };
 }
 
+fn fixtureMasks(value: window.input.Modifiers) window.input.Modifiers {
+    var result = value;
+    if (result.sources == null) result.sources = .{ .depressed = .{
+        .shift = value.shift,
+        .control = value.control,
+        .alt = value.alt,
+        .logo = value.logo,
+    } };
+    return result;
+}
+
 fn keyFact(code: u32, symbol: u32, pressed: bool, m: window.input.Modifiers, identity: window.input.LayoutIdentity, bytes: []const u8) window.input.Key {
-    var result: window.input.Key = .{ .code = code, .symbol = symbol, .serial = 1, .time = 1, .pressed = pressed, .repeatable = true, .modifiers = m, .layout = identity };
+    var result: window.input.Key = .{ .code = code, .symbol = symbol, .serial = 1, .time = 1, .pressed = pressed, .repeatable = true, .modifiers = fixtureMasks(m), .layout = identity };
     @memcpy(result.text[0..bytes.len], bytes);
     result.text_len = @intCast(bytes.len);
     return result;
@@ -373,8 +428,9 @@ test "physical modifier updates resolve in wire order without fabricating toggle
     try std.testing.expect((try a.key(&keyFact(42, xkb.XKB_KEY_Shift_L, true, .{}, no_layout, ""))) == null);
     try std.testing.expect(a.needsFence());
     try std.testing.expectError(error.PendingModifier, a.key(&keyFact(30, 'a', true, .{}, no_layout, "")));
-    try std.testing.expectError(error.PendingModifier, a.reset());
-    const left = a.observe(.{ .shift = true }).?;
+    var router: Keyboard = .{};
+    try std.testing.expectError(error.PendingModifier, a.retireOccurrence(&router));
+    const left = (try a.observe(fixtureMasks(.{ .shift = true }))).?;
     try std.testing.expect(left.transition.mods.effective.shift and left.transition.mods.sides.left_shift != 0);
     try std.testing.expect(left.transition.mods.sides.right_shift == 0);
     try std.testing.expect((try a.key(&keyFact(54, xkb.XKB_KEY_Shift_R, true, .{ .shift = true }, no_layout, ""))) == null);
@@ -384,15 +440,15 @@ test "physical modifier updates resolve in wire order without fabricating toggle
     const release = a.finishFence().?;
     try std.testing.expect(release.transition.mods.sides.left_shift == 0 and release.transition.mods.sides.right_shift != 0 and release.transition.mods.effective.shift);
     try std.testing.expect((try a.key(&keyFact(54, xkb.XKB_KEY_Shift_R, false, .{ .shift = true }, no_layout, ""))) == null);
-    const last = a.observe(.{}).?;
+    const last = (try a.observe(fixtureMasks(.{}))).?;
     try std.testing.expect(!last.transition.mods.effective.shift and last.transition.mods.sides.right_shift == 0);
     try std.testing.expect((try a.key(&keyFact(58, xkb.XKB_KEY_Caps_Lock, true, .{}, no_layout, ""))) == null);
-    const lock = a.observe(.{ .caps_lock = true }).?;
+    const lock = (try a.observe(fixtureMasks(.{ .caps_lock = true }))).?;
     try std.testing.expect(lock.transition.mods.effective.caps_lock);
     try std.testing.expect((try a.key(&keyFact(58, xkb.XKB_KEY_Caps_Lock, false, .{ .caps_lock = true }, no_layout, ""))) == null);
     try std.testing.expect(a.finishFence().?.transition.mods.effective.caps_lock);
-    try a.reset();
-    try std.testing.expect(a.observe(.{ .control = true }) == null);
+    try a.retireOccurrence(&router);
+    try std.testing.expect((try a.observe(fixtureMasks(.{ .control = true }))) == null);
     try std.testing.expect(a.modifierState().unattributed.control);
     try std.testing.expect((try a.key(&keyFact(97, xkb.XKB_KEY_Control_R, true, .{ .control = true }, no_layout, ""))) == null);
     const inherited = a.finishFence().?;
@@ -421,4 +477,68 @@ test "local compose results have no invented physical identity and stale modifie
 
 test {
     std.testing.refAllDecls(@import("wattle_ime.zig"));
+}
+
+test "exact latch and lock components cease preserving a retired side once independently cleared" {
+    var a: Adapter = .{};
+    var router: Keyboard = .{};
+    try std.testing.expect((try a.key(&keyFact(42, xkb.XKB_KEY_Shift_L, true, .{}, no_layout, ""))) == null);
+    const physical = (try a.observe(.{ .shift = true, .sources = .{ .depressed = .{ .shift = true } } })).?;
+    try std.testing.expect(!physical.transition.mods.unattributed.shift);
+    // A separately latched bit overlaps a known delivered physical side.
+    try std.testing.expect((try a.observe(.{ .shift = true, .sources = .{ .depressed = .{ .shift = true }, .latched = .{ .shift = true } } })) == null);
+    try std.testing.expect(a.modifierState().unattributed.shift);
+    // It can clear without changing the effective bit.
+    try std.testing.expect((try a.observe(.{ .shift = true, .sources = .{ .depressed = .{ .shift = true } } })) == null);
+    try std.testing.expect(!a.modifierState().unattributed.shift);
+    try std.testing.expect((try a.observe(.{ .shift = true, .sources = .{ .depressed = .{ .shift = true }, .locked = .{ .shift = true } } })) == null);
+    try std.testing.expect(a.modifierState().unattributed.shift);
+    try std.testing.expect((try a.observe(.{ .shift = true, .sources = .{ .depressed = .{ .shift = true } } })) == null);
+    try std.testing.expect(!a.modifierState().unattributed.shift);
+    try a.retireOccurrence(&router);
+    try std.testing.expectEqual(common.ModifierState{}, a.modifierState());
+}
+
+test "inherited release clears conservative attribution even if effective mask stays active" {
+    var a: Adapter = .{};
+    const inherited: window.input.Modifiers = .{ .control = true, .sources = .{ .depressed = .{ .control = true }, .inherited_down = 1 } };
+    try std.testing.expect((try a.observe(inherited)) == null);
+    try std.testing.expect(a.modifierState().unattributed.control);
+    try std.testing.expect((try a.key(&keyFact(97, xkb.XKB_KEY_Control_R, true, inherited, no_layout, ""))) == null);
+    const press = a.finishFence().?;
+    try std.testing.expect(press.transition.mods.sides.right_control == 1 and press.transition.mods.unattributed.control);
+    var after = inherited;
+    after.sources.?.inherited_down = 0;
+    try a.inheritedRelease(after);
+    try std.testing.expect(!a.modifierState().unattributed.control);
+    try std.testing.expect(a.modifierState().effective.control);
+    // An external depression with no inherited or known side is still
+    // genuinely unaccounted. Do not pretend an observed component alone
+    // identifies its source.
+    var b: Adapter = .{};
+    try std.testing.expect((try b.observe(after)) == null);
+    try std.testing.expect((try b.key(&keyFact(97, xkb.XKB_KEY_Control_R, true, after, no_layout, ""))) == null);
+    try std.testing.expect(b.finishFence().?.transition.mods.unattributed.control);
+    try std.testing.expect((try b.observe(.{ .control = true, .sources = .{ .latched = .{ .control = true } } })) == null);
+    try std.testing.expect((try b.observe(after)) == null);
+    try std.testing.expect(!b.modifierState().unattributed.control);
+}
+
+test "ordered lifecycle boundary removes every old common route without manufacturing inherited presses" {
+    var a: Adapter = .{};
+    var router: Keyboard = .{};
+    const key = (try a.key(&keyFact(30, 'a', true, .{}, .{ .current = 'a', .primary = 'a', .shifted = 'A' }, "a"))).?;
+    try std.testing.expect((try route(&router, &key, null, null, true)).route == .overlay);
+    const mapped: window.input.Modifiers = .{ .shift = true, .sources = .{ .depressed = .{ .shift = true }, .inherited_down = 2 } };
+    try a.replaceMap(&router, mapped);
+    try std.testing.expectEqual(common.Kind.none, router.held[30].kind);
+    try std.testing.expect(router.pending_text == null and !router.suppress_text);
+    try std.testing.expect(a.modifierState().effective.shift and a.modifierState().unattributed.shift);
+    try std.testing.expectEqual(common.Sides{}, a.modifierState().sides);
+    try std.testing.expectError(error.ExtendedKeyboardRequired, a.observe(.{}));
+    try std.testing.expectError(error.ExtendedKeyboardRequired, a.replaceMap(&router, .{}));
+    try std.testing.expect(a.modifierState().effective.shift);
+    try a.retireOccurrence(&router);
+    try std.testing.expectEqual(common.ModifierState{}, a.modifierState());
+    try std.testing.expectEqual(common.ModifierState{}, router.last_mods);
 }

@@ -294,10 +294,19 @@ shortcut convention, separately from actual layout identity and text.
 No general arbitrary custom-keymap normalization equivalence is claimed.
 Pending physical modifier transitions require an ordered mask update
 or a real no-change fence, never just a currently empty receive queue.
-Known side counts and effective masks are distinct; observed
-unattributed effective bits are retained conservatively until cleared.
-Exact inherited and overlapping latched contribution attribution is
-not supplied by the current Window facts.
+Known side counts, effective masks and independent depressed, latched
+and locked components remain distinct. Inherited holds are counted
+from the actual Window occurrence and never become fabricated presses.
+An inherited release may change attribution without changing the
+effective mask. Independent latch/lock contributions cease preserving
+a retired physical side when their component clears. Unknown external
+depression and depression with any inherited key remain conservative:
+the protocol cannot identify every physical cause or arbitrary remap.
+Ordered keyboard leave/capability loss and focused keymap replacement
+retire old shared routes and pending text before the new occurrence;
+the caller resolves any pending modifier against its old facts first.
+A replacement map snapshot uses the last received mask values as
+interpreted by Window's new keymap.
 
 Provider transaction admission checks the exact current field occurrence.
 Serial mismatch alone does not discard a current-field edit; Window

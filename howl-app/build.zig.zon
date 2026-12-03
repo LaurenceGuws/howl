@@ -6,7 +6,7 @@
     .dependencies = .{
         .howl_pty = .{ .path = "../howl-pty" },
         .howl_vt = .{ .path = "../howl-vt" },
-        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#566c93917f5cffd4581d1d7b4366299b25f851bb", .hash = "wattle-0.1.0-LJ0dhG2vrAEOMWnybJNhCiYJ9nFcsaqXqhAshD3AbEdK" },
+        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#e92c9026b1b442d3cbc40e7f845631c8bd8d982e", .hash = "wattle-0.1.0-LJ0dhA3YrAGfc3IELtCHBBj-o6BQEP4IIm8fn8uRPH6T" },
         .sdl3 = .{
             .url = "git+https://github.com/libsdl-org/SDL.git#f00dc919ca35b9756316e86c4777392de442f9b2",
             .hash = "N-V-__8AAAMH-QKXb9Ww2J0Gw8Cj2IR7xeUhBXp2kryRRL5n",

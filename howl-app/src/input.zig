@@ -525,3 +525,17 @@ test "shared keyboard owner preserves original target, layout identity and consu
     try Check.wait(b, threaded.io(), &std.fmt.bytesToHex(expected_b, .lower));
     try std.testing.expectEqual(Kind.none, k.held[46].kind);
 }
+
+test "synthetic modifier retirement preserves independent component and remaining physical side counts" {
+    var state: ModifierState = .{
+        .effective = .{ .shift = true, .control = true, .caps_lock = true },
+        .sides = .{ .left_shift = 2, .right_control = 1 },
+        .unattributed = .{ .control = true },
+    };
+    state.retire(.left_shift);
+    try std.testing.expect(state.effective.shift and state.sides.left_shift == 1);
+    state.retire(.left_shift);
+    try std.testing.expect(!state.effective.shift);
+    state.retire(.right_control);
+    try std.testing.expect(state.effective.control and state.effective.caps_lock and state.sides.right_control == 0);
+}
