@@ -177,9 +177,9 @@ pub const Chooser = struct {
         self.list = .{};
         self.refresh();
     }
-    /// Removes a complete scalar through the shared editor.
-    pub fn backspace(self: *Chooser) void {
-        self.edit.erase(&self.query, &self.query_len, false);
+    /// Removes a complete grapheme through the shared editor.
+    pub fn backspace(self: *Chooser) !void {
+        try self.edit.erase(&self.query, &self.query_len, false);
         self.list = .{};
         self.refresh();
     }
@@ -306,7 +306,7 @@ test "terminal-family catalogue owns exact styles and ranks substring before fuz
     chooser.query_len = 0;
     chooser.edit = .{};
     try chooser.append("中");
-    chooser.backspace();
+    try chooser.backspace();
     try std.testing.expectEqual(@as(usize, 0), chooser.query_len);
     try std.testing.expectError(error.InvalidFontQuery, chooser.append("\xff"));
     var full: [128]u8 = @splat('x');

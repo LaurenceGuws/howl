@@ -16,6 +16,9 @@ external_mechanisms:
   wattle-text:
     role: independently owned font metrics, fallback, shaping, source-cluster identity, glyph lookup, bounded rasterization, and generated glyph production
     selection: exact Wattle distribution pin shared by root and app; no Text dependency in plain VT or PTY
+  wattle-ui-editor:
+    role: checked caller-owned UTF-8 mutation and extended-grapheme movement/deletion
+    selection: app-only pure editor composition over the exact VT-selected Unicode module; no Wattle rendering or field presentation ownership
 
 composition:
   - howl-app is Local-only: one app-owned PTY and canonical VT per pane, with borrowed VT/Text output and no Server/Session, endpoint, wire transport or attachment/detach subsystem

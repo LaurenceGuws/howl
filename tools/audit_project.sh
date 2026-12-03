@@ -148,9 +148,6 @@ while pending:
         elif name == "wattle_unicode":
             if path != root / "unicode_17.zig":
                 raise SystemExit(f"{path}: shared Unicode imports belong to the terminal property adapter")
-        elif name == "wattle_unicode":
-            if path != root / "unicode_17.zig":
-                raise SystemExit(f"{path}: shared Unicode imports belong to the terminal property adapter")
         elif name not in ("std", "builtin", "vt_clipboard_grammar"):
             raise SystemExit(f"{path}: live VT imports noncanonical module {name}")
 
@@ -232,8 +229,8 @@ def package_version(directory):
     return match.group(1)
 
 require(package_version(".") == snapshot["version"], "build.zig.zon: workspace snapshot version mismatch")
-# Wattle owns Text. The root and independently packaged app must consume
-# the same immutable Text distribution identity; plain VT/PTy remain free of it.
+# Wattle owns Text and the checked editor. Root and independently packaged
+# app consume one immutable distribution identity; plain VT/PTY remain free of it.
 pins = []
 for manifest in ("build.zig.zon", "howl-app/build.zig.zon"):
     value = re.search(r'\.wattle\s*=\s*\.\{\s*\.url\s*=\s*"([^"]+)"\s*,\s*\.hash\s*=\s*"([^"]+)"\s*,?\s*\}', Path(manifest).read_text())

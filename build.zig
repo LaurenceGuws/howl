@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
     for (b.available_deps) |entry| {
         const name = entry[0];
         const child = if (std.mem.eql(u8, name, "wattle"))
-            b.dependency(name, .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}) })
+            b.dependency(name, .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-line-layout" = false })
         else
             b.dependency(name, .{ .target = target, .optimize = optimize });
         forward(b, name, child, check, tests, true);
@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
         .packages = @as([]const []const u8, &.{"text"}),
+        .@"text-line-layout" = false,
         .@"text-bundled" = true,
     });
     check.dependOn(childStep(bundled_text, "check"));
@@ -75,7 +76,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
 
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}) });
+    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-line-layout" = false });
     // The root qualifies optional VT/Text output without making plain VT depend
     // on fonts or an application. Every module is made by the VT-owned factory.
     addDirectOutputProofs(b, vt, text, target, optimize, check, tests);

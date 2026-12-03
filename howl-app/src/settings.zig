@@ -557,10 +557,11 @@ pub const Editor = struct {
             else => try row.text(current, &scratch),
         };
         if (value.len >= self.buffer.len) return error.SettingsTextLimit;
+        const admitted = try @import("wattle_ui_editor").Editor.init(value, value.len, if (value.len != 0) 0 else null);
         @memcpy(self.buffer[0..value.len], value);
         self.len = value.len;
         self.editing = row.target;
-        self.edit = .{ .cursor = value.len, .anchor = if (value.len != 0) 0 else null, .kind = switch (row.target) {
+        self.edit = .{ .editor = admitted, .kind = switch (row.target) {
             .default_font => .number,
             .app_color, .terminal_color => .color,
             .profile => |field| if (field.field == .font_pixels) .number else .text,
@@ -604,9 +605,10 @@ pub const Editor = struct {
         const target = self.editing orelse return error.ReadOnlySetting;
         const value = (try choiceAt(target, current, index)).value;
         if (value.len >= self.buffer.len) return error.SettingsTextLimit;
+        const admitted = try @import("wattle_ui_editor").Editor.init(value, value.len, null);
         @memcpy(self.buffer[0..value.len], value);
         self.len = value.len;
-        self.edit = .{ .cursor = value.len };
+        self.edit = .{ .editor = admitted };
         self.choice_list.selected = index;
     }
     /// Inserts only in a text field or active search. Choices cannot be typed into.
@@ -620,12 +622,12 @@ pub const Editor = struct {
             self.delete_pending = null;
         }
     }
-    /// Removes the previous complete scalar through the shared editor.
-    pub fn backspace(self: *Editor) void {
+    /// Removes the previous complete grapheme through the shared editor.
+    pub fn backspace(self: *Editor) !void {
         if (self.editing != null) {
-            self.edit.erase(&self.buffer, &self.len, false);
+            try self.edit.erase(&self.buffer, &self.len, false);
         } else if (self.search) {
-            self.query_edit.erase(&self.query, &self.query_len, false);
+            try self.query_edit.erase(&self.query, &self.query_len, false);
             self.list = .{};
         }
     }
@@ -696,7 +698,7 @@ test "settings text and global search stay bounded and preserve complete Unicode
     try std.testing.expectEqual(@as(usize, 1), editor.indices(all[0..count], &indices));
     try editor.begin(all[indices[0]], &current);
     try editor.append("/é");
-    editor.backspace();
+    try editor.backspace();
     try std.testing.expectEqualStrings("/", editor.buffer[0..editor.len]);
     const before = editor.len;
     try std.testing.expectError(error.InvalidSettingsText, editor.append("\xff"));

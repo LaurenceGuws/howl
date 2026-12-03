@@ -74,6 +74,9 @@ experimental:
     settings.zig continues to own validated changes, while main.zig composes
     the host, draft lifecycle and dispatch without a second UI controller.
     Settings document and pixel acceptance tests live in settings_ui_test.zig.
+    Field mutation and logical grapheme navigation use Wattle UI's pure
+    editor over the exact VT-selected Unicode module; widgets retains
+    field syntax and scroll policy. SDL field painting remains incumbent.
     Local child-only environment overlays preserve parent state and canonical
     terminal identity. Frame stalls and projection failures cannot stop canonical
     service. SDL preedit/caret/commit is proved; external native IME remains.

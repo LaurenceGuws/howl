@@ -1170,7 +1170,7 @@ pub const App = struct {
         // An oversized or malformed application title must not prevent a manual name.
         if (current.len <= editor.bytes.len and tab_title.valid(current))
             try editor.edit.insert(&editor.bytes, &editor.len, current);
-        editor.edit.selectAll(editor.len);
+        try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
         try self.loseKeyboard();
         self.keyboard.retireOverlay();
         self.palette = null;
@@ -1225,20 +1225,19 @@ pub const App = struct {
         const rect = try self.renameField();
         const editor = &self.rename_editor.?;
         if (clicks >= 2) {
-            editor.edit.selectAll(editor.len);
+            try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
         } else {
             const point = x - rect.x - 7 + editor.edit.scroll;
             var offset: usize = 0;
             var left: f32 = 0;
             while (offset < editor.len) {
-                var next = offset + 1;
-                while (next < editor.len and editor.bytes[next] & 0xc0 == 0x80) next += 1;
+                const next = try @import("wattle_ui_grapheme_editor").adjacent(editor.bytes[0..editor.len], offset, .next);
                 const right = try self.textWidth(editor.bytes[0..next]);
                 if (point < (left + right) / 2) break;
                 offset = next;
                 left = right;
             }
-            editor.edit.jump(offset, extend);
+            try editor.edit.editor.jump(editor.bytes[0..editor.len], offset, extend);
         }
         self.cancelComposition();
         self.consume_left_release = true;
@@ -1249,14 +1248,14 @@ pub const App = struct {
         const key = event_value.key;
         const mods = input.semanticModifiers(event_value.mod);
         if (mods.control and key == c.SDLK_A) {
-            edit.selectAll(len.*);
+            try edit.editor.selectAll(buffer[0..len.*]);
             self.keyboard.suppress_text = true;
         } else if (mods.control and (key == c.SDLK_C or key == c.SDLK_X)) {
             self.keyboard.suppress_text = true;
-            if (edit.selected()) |range| {
+            if (try edit.editor.selected(buffer[0..len.*])) |range| {
                 try self.copyClipboard(buffer[range.start..range.end]);
                 if (key == c.SDLK_X) {
-                    edit.erase(buffer, len, false);
+                    try edit.erase(buffer, len, false);
                     return true;
                 }
             }
@@ -1267,11 +1266,11 @@ pub const App = struct {
             try edit.insert(buffer, len, std.mem.span(text));
             return true;
         } else switch (key) {
-            c.SDLK_LEFT, c.SDLK_RIGHT => edit.navigate(buffer[0..len.*], if (key == c.SDLK_LEFT) -1 else 1, mods.shift),
-            c.SDLK_HOME, c.SDLK_END => edit.jump(if (key == c.SDLK_HOME) 0 else len.*, mods.shift),
+            c.SDLK_LEFT, c.SDLK_RIGHT => try edit.navigate(buffer[0..len.*], if (key == c.SDLK_LEFT) -1 else 1, mods.shift),
+            c.SDLK_HOME, c.SDLK_END => try edit.editor.jump(buffer[0..len.*], if (key == c.SDLK_HOME) 0 else len.*, mods.shift),
             c.SDLK_BACKSPACE, c.SDLK_DELETE => {
-                if (mods.control and key == c.SDLK_BACKSPACE) edit.selectAll(len.*);
-                edit.erase(buffer, len, key == c.SDLK_DELETE);
+                if (mods.control and key == c.SDLK_BACKSPACE) try edit.editor.selectAll(buffer[0..len.*]);
+                try edit.erase(buffer, len, key == c.SDLK_DELETE);
                 return true;
             },
             else => {},
@@ -1293,14 +1292,15 @@ pub const App = struct {
             try outline(self.renderer, rect, if (active) colors.accent else colors.border);
         }
         const inner: layout.Rect = .{ .x = rect.x + 7, .y = rect.y + 3, .width = @max(1, rect.width - 14), .height = @max(1, rect.height - 6) };
-        const caret = try self.textWidth(text[0..edit.cursor]);
+        try edit.editor.validate(text);
+        const caret = try self.textWidth(text[0..edit.editor.cursor]);
         const scroll = edit.reveal(caret, try self.textWidth(text), inner.width - 2);
         try setClip(self.renderer, inner);
         defer clearClip(self.renderer);
         const origin = inner.x - scroll;
         const ink_y = rect.y + 6;
         try self.drawTextTint(self.ui_fonts.faces[0], if (text.len == 0) placeholder else text, origin, ink_y, if (text.len == 0) colors.muted else colors.text, self.scale);
-        if (active) if (edit.selected()) |range| {
+        if (active) if (try edit.editor.selected(text)) |range| {
             const left = origin + try self.textWidth(text[0..range.start]);
             const right = origin + try self.textWidth(text[0..range.end]);
             const highlight = widgets.intersection(inner, .{ .x = left, .y = inner.y, .width = right - left, .height = inner.height });
@@ -1410,7 +1410,7 @@ pub const App = struct {
             c.SDLK_HOME, c.SDLK_END => if (mods & c.SDL_KMOD_CTRL != 0) {
                 self.palette.?.list.selected = if (key == c.SDLK_HOME) 0 else count -| 1;
             } else {
-                self.palette.?.edit.jump(if (key == c.SDLK_HOME) 0 else self.palette.?.len, mods & c.SDL_KMOD_SHIFT != 0);
+                try self.palette.?.edit.editor.jump(self.palette.?.query[0..self.palette.?.len], if (key == c.SDLK_HOME) 0 else self.palette.?.len, mods & c.SDL_KMOD_SHIFT != 0);
             },
             c.SDLK_TAB => self.palette.?.cycle(mods & c.SDL_KMOD_SHIFT != 0),
 
@@ -2378,11 +2378,11 @@ pub const App = struct {
         var logical_font: f32 = 15;
         if (self.rename_editor) |editor| {
             clip = try self.renameField();
-            x = clip.x + 7 + try self.textWidth(editor.bytes[0..editor.edit.cursor]) - editor.edit.scroll;
+            x = clip.x + 7 + try self.textWidth(editor.bytes[0..editor.edit.editor.cursor]) - editor.edit.scroll;
             y = clip.y + 6;
         } else if (self.chooser) |chooser| {
             clip = self.chooserField();
-            x = clip.x + 7 + try self.textWidth(chooser.query[0..chooser.edit.cursor]) - chooser.edit.scroll;
+            x = clip.x + 7 + try self.textWidth(chooser.query[0..chooser.edit.editor.cursor]) - chooser.edit.scroll;
             y = clip.y + 6;
         } else if (self.settings_editor) |e| {
             if ((e.editing == null and !e.search) or e.recording or (e.editing != null and (settings.Row{ .page = e.page, .label = "", .target = e.editing.? }).choice()) or e.button != null) {
@@ -2392,11 +2392,11 @@ pub const App = struct {
             clip = InputUI.settingsField(self);
             const text = if (e.editing != null) e.buffer[0..e.len] else e.query[0..e.query_len];
             const edit = if (e.editing != null) e.edit else e.query_edit;
-            x = clip.x + 7 + try self.textWidth(text[0..edit.cursor]) - edit.scroll;
+            x = clip.x + 7 + try self.textWidth(text[0..edit.editor.cursor]) - edit.scroll;
             y = clip.y + 6;
         } else if (self.palette) |p| {
             clip = self.paletteField();
-            x = clip.x + 7 + try self.textWidth(p.query[0..p.edit.cursor]) - p.edit.scroll;
+            x = clip.x + 7 + try self.textWidth(p.query[0..p.edit.editor.cursor]) - p.edit.scroll;
             y = clip.y + 1;
         } else if (self.pane().finder) |editor| {
             const p = self.pane();
@@ -2411,7 +2411,7 @@ pub const App = struct {
                 break;
             };
             if (!found) return;
-            x = clip.x + 13 + try self.textWidth(editor.bytes[0..editor.edit.cursor]) - editor.edit.scroll;
+            x = clip.x + 13 + try self.textWidth(editor.bytes[0..editor.edit.editor.cursor]) - editor.edit.scroll;
             y = clip.y + @min(6, @max(0, clip.height - 1));
         } else {
             const p = self.pane();
@@ -4245,7 +4245,7 @@ test "large discovered menus filter and page independently of saved settings" {
     try std.testing.expectEqual(@as(usize, 1), try app.palette.?.indices(&configuration, &indices));
     try std.testing.expectEqualStrings("host-099", (try app.menuProfile(indices[0])).name);
     try std.testing.expectEqual(@as(u8, 1), configuration.profileCount());
-    app.palette.?.erase(true);
+    try app.palette.?.erase(true);
     app.palette.?.list.selected = 2;
     const hovered = app.paletteRow(4);
     try app.paletteHover(hovered.x + 10, hovered.y + 10);
@@ -4304,7 +4304,7 @@ test "Gruvbox selected text stays inside even a short scrolled text field" {
     try std.testing.expect(c.SDL_RenderClear(renderer));
     const text = "a long field that scrolls well beyond its content box";
     var edit: widgets.Text = .{};
-    edit.selectAll(text.len);
+    try edit.editor.selectAll(text);
     try app.drawField(.{ .x = 10, .y = 10, .width = 80, .height = 28 }, &edit, text, "", true);
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     try std.testing.expect(edit.scroll > 0);
@@ -4465,7 +4465,16 @@ test "tab rename owns text, follows its tab, resets and never leaks a commit to 
     try std.testing.expect(app.cursor_deadline == null);
     try std.testing.expect(pane_a.blink.deadline == null);
     var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 110, .windowID = c.SDL_GetWindowID(window), .text = "Hannes 界" };
+    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 108, .windowID = c.SDL_GetWindowID(window), .text = "Hannes 👩🏽‍💻" };
+    try app.event(event_value);
+    var backspace: c.SDL_KeyboardEvent = std.mem.zeroes(c.SDL_KeyboardEvent);
+    backspace.type = c.SDL_EVENT_KEY_DOWN;
+    backspace.timestamp = 109;
+    backspace.key = c.SDLK_BACKSPACE;
+    backspace.scancode = c.SDL_SCANCODE_BACKSPACE;
+    try app.renameKey(backspace);
+    try std.testing.expectEqualStrings("Hannes ", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
+    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 110, .windowID = c.SDL_GetWindowID(window), .text = "界" };
     try app.event(event_value);
     try std.testing.expectEqualStrings("Hannes 界", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
     try std.testing.expectEqual(@as(usize, 0), tab_a.title.len);

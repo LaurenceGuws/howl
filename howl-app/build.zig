@@ -1,5 +1,6 @@
 const std = @import("std");
 const vt_build = @import("howl_vt");
+const wattle_build = @import("wattle");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -24,7 +25,19 @@ pub fn build(b: *std.Build) void {
     if (bundled_ttf) |ttf| translation.addIncludePath(ttf.path("include"));
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-bundled" = static_gui });
+    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{ "text", "ui" }), .@"ui-editor-only" = true, .@"text-line-layout" = false, .@"text-bundled" = static_gui });
+    const test_step = b.step("test", "Run application ownership and behavior proofs");
+    const canonical = vt.module("howl_vt");
+    const unicode = canonical.import_table.get("wattle_unicode").?;
+    const scalar_editor = text.module("wattle_ui_editor");
+    std.debug.assert(!text.builder.modules.contains("wattle_unicode"));
+    std.debug.assert(!text.builder.modules.contains("wattle_ui"));
+    std.debug.assert(!text.builder.modules.contains("wattle_text_line"));
+    const editing = wattle_build.ui_build.addGraphemeEditing(b, text.path("wattle-ui"), target, optimize, scalar_editor, unicode, test_step);
+    std.debug.assert(editing.grapheme.import_table.get("wattle_unicode").? == unicode);
+    std.debug.assert(editing.composition.import_table.get("wattle_unicode").? == unicode);
+    std.debug.assert(editing.grapheme.import_table.get("wattle_ui_editor").? == scalar_editor);
+    std.debug.assert(editing.composition.import_table.get("wattle_ui_editor").? == scalar_editor);
     const direct_output = vt_build.addOutputModules(b, vt.path("."), target, optimize, vt.module("howl_vt"), text.module("wattle_text"), vt.module("howl_vt_output_commands"), vt.module("howl_vt_output_limits"));
     const root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -36,6 +49,9 @@ pub fn build(b: *std.Build) void {
     root.addImport("howl_pty", pty.module("howl_pty"));
     root.addImport("howl_vt", vt.module("howl_vt"));
     root.addImport("wattle_text", text.module("wattle_text"));
+    root.addImport("wattle_ui_editor", scalar_editor);
+    root.addImport("wattle_ui_grapheme_editor", editing.grapheme);
+    root.addImport("wattle_ui_composition", editing.composition);
     root.addImport("howl_vt_output", direct_output.owner);
     root.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     root.addImport("howl_vt_output_commands", vt.module("howl_vt_output_commands"));
@@ -83,8 +99,8 @@ pub fn build(b: *std.Build) void {
     zig_audit.setCwd(b.path("."));
     audit.dependOn(&zig_audit.step);
     check.dependOn(audit);
-    const test_step = b.step("test", "Run application ownership and behavior proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&text.builder.top_level_steps.get("test").?.step);
     const output_run = b.addRunArtifact(output_tests);
     test_step.dependOn(&output_run.step);
     b.step("test:terminal-output", "Prove one PTY/VT with independently borrowed Text output").dependOn(&output_run.step);

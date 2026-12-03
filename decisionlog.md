@@ -1696,3 +1696,18 @@ policy; use the same width lookup to retrieve exact shared property IDs.
 Remove the previous independent segmentation machine only after actual
 terminal and skinny dependency proofs. Keep old corpus provenance
 historical; current conformance follows the shared Unicode 17 owner.
+
+## Shared application field editing (3 December 2026)
+
+> well done  comrade we can continue
+
+Howl's common field mutation and logical grapheme movement/deletion now
+consume Wattle's checked editor over the same Unicode module object as
+canonical VT. Preserve field-specific syntax, intermediate erase values,
+selection collapse, application clipboard/keyboard/focus/commit ownership
+and the existing terminal output path. After an admitted splice, the UI
+caret may snap to the logical end of a newly joined grapheme without
+changing the committed bytes or expanding the deletion. Ordinary deletion
+refuses an interior grapheme endpoint. Explicit platform byte transactions
+remain scalar replacements; SDL field visual/IME presentation still needs
+its own retained-geometry migration. No new dependency in plain VT.

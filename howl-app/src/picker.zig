@@ -70,15 +70,15 @@ pub const Picker = struct {
         };
         self.reset();
     }
-    /// Removes the previous scalar or an explicitly selected complete query.
-    pub fn erase(self: *Picker, all: bool) void {
-        if (all) self.edit.selectAll(self.len);
-        self.edit.erase(&self.query, &self.len, false);
+    /// Removes the previous grapheme or an explicitly selected complete query.
+    pub fn erase(self: *Picker, all: bool) !void {
+        if (all) try self.edit.editor.selectAll(self.query[0..self.len]);
+        try self.edit.erase(&self.query, &self.len, false);
         self.reset();
     }
-    /// Removes the following scalar.
-    pub fn delete(self: *Picker) void {
-        self.edit.erase(&self.query, &self.len, true);
+    /// Removes the following grapheme.
+    pub fn delete(self: *Picker) !void {
+        try self.edit.erase(&self.query, &self.len, true);
         self.reset();
     }
     /// Changes category while retaining typed search; command palettes have no categories.
@@ -192,9 +192,9 @@ test "viewport stays still until needed; wheel, empty results and resize keep se
     try std.testing.expectError(error.PickerQueryLimit, p.append("b"));
     try std.testing.expectError(error.InvalidPickerText, p.append("\xff"));
     try std.testing.expectEqual(@as(usize, 128), p.len);
-    p.erase(true);
+    try p.erase(true);
     try p.append("é");
-    p.erase(false);
+    try p.erase(false);
     try std.testing.expectEqual(@as(usize, 0), p.len);
 }
 
@@ -220,31 +220,31 @@ test "a full catalogue stays bounded and keeps exact launch indexes through filt
 test "palette caret inserts and deletes inside UTF8 text without splitting codepoints or overflowing" {
     var p: Picker = .{};
     try p.append("a界z");
-    p.edit.move(p.query[0..p.len], -1);
-    p.edit.move(p.query[0..p.len], -1);
-    try std.testing.expectEqual(@as(usize, 1), p.edit.cursor);
+    try p.edit.navigate(p.query[0..p.len], -1, false);
+    try p.edit.navigate(p.query[0..p.len], -1, false);
+    try std.testing.expectEqual(@as(usize, 1), p.edit.editor.cursor);
     try p.append("é");
     try std.testing.expectEqualStrings("aé界z", p.query[0..p.len]);
-    p.erase(false);
+    try p.erase(false);
     try std.testing.expectEqualStrings("a界z", p.query[0..p.len]);
-    p.delete();
+    try p.delete();
     try std.testing.expectEqualStrings("az", p.query[0..p.len]);
     try p.append("界");
     try std.testing.expectEqualStrings("a界z", p.query[0..p.len]);
-    p.edit.cursor = 0;
-    p.edit.move(p.query[0..p.len], -1);
-    p.erase(false);
-    try std.testing.expectEqual(@as(usize, 0), p.edit.cursor);
-    p.edit.cursor = p.len;
-    p.edit.move(p.query[0..p.len], 1);
-    p.delete();
+    p.edit.editor.cursor = 0;
+    try p.edit.navigate(p.query[0..p.len], -1, false);
+    try p.erase(false);
+    try std.testing.expectEqual(@as(usize, 0), p.edit.editor.cursor);
+    p.edit.editor.cursor = p.len;
+    try p.edit.navigate(p.query[0..p.len], 1, false);
+    try p.delete();
     try std.testing.expectEqualStrings("a界z", p.query[0..p.len]);
     const too_long: [128]u8 = @splat('x');
     try std.testing.expectError(error.PickerQueryLimit, p.append(&too_long));
-    try std.testing.expectEqual(@as(usize, 5), p.edit.cursor);
+    try std.testing.expectEqual(@as(usize, 5), p.edit.editor.cursor);
     try std.testing.expectEqualStrings("a界z", p.query[0..p.len]);
     try std.testing.expectEqual(@as(f32, 80), p.edit.reveal(100, 100, 20));
     try std.testing.expectEqual(@as(f32, 0), p.edit.reveal(0, 100, 20));
-    p.erase(true);
-    try std.testing.expectEqual(@as(usize, 0), p.edit.cursor);
+    try p.erase(true);
+    try std.testing.expectEqual(@as(usize, 0), p.edit.editor.cursor);
 }

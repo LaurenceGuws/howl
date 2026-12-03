@@ -1,97 +1,78 @@
 //! Bounded host controls: UTF-8 editing, stable list viewports and shared row geometry.
 const std = @import("std");
 const layout = @import("layout.zig");
+const shared = @import("wattle_ui_editor");
+const grapheme = @import("wattle_ui_grapheme_editor");
 
 /// Field syntax checked before mutation; complete values remain configuration policy.
 pub const Kind = enum { text, number, color };
-/// Byte cursor over caller-owned UTF-8 storage. No allocation or borrowed retained text.
+/// Field policy over the shared checked editor. The host retains only
+/// syntax, scroll and logical shortcut choices, not a splice implementation.
 pub const Text = struct {
-    cursor: usize = 0,
+    editor: shared.Editor = .{},
     scroll: f32 = 0,
-    anchor: ?usize = null,
     kind: Kind = .text,
 
-    /// Inserts a complete commit atomically, replacing an explicit whole-field selection.
+    fn insertedText(value: shared.Candidate) bool {
+        for (value.inserted) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+        return true;
+    }
+
+    fn insertedNumber(value: shared.Candidate) bool {
+        for (value.inserted) |byte| if (!std.ascii.isDigit(byte)) return false;
+        return true;
+    }
+
+    fn insertedColor(value: shared.Candidate) bool {
+        if (value.len() > 7) return false;
+        var at: usize = 0;
+        for ([_][]const u8{ value.prefix, value.inserted, value.suffix }) |part| for (part) |byte| {
+            if (if (at == 0) byte != '#' else !std.ascii.isHex(byte)) return false;
+            at += 1;
+        };
+        return true;
+    }
+
+    /// Insert a complete commit or replace selection atomically. Keep
+    /// existing text/number/color admission; deletion may leave incomplete
+    /// values. An insertion can join a following grapheme, so its UI
+    /// caret is normalized to the joined grapheme's logical end.
     pub fn insert(self: *Text, buffer: []u8, len: *usize, bytes: []const u8) error{ InvalidText, TextLimit }!void {
-        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidText;
-        for (bytes) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidText;
-        const range = self.selected() orelse Range{ .start = self.cursor, .end = self.cursor };
-        const start = range.start;
-        const end = range.end;
-        const next = len.* - (end - start) + bytes.len;
-        if (next > buffer.len) return error.TextLimit;
-        switch (self.kind) {
-            .text => {},
-            .number => for (bytes) |byte| {
-                if (!std.ascii.isDigit(byte)) return error.InvalidText;
-            },
-            .color => {
-                if (next > 7) return error.InvalidText;
-                var at: usize = 0;
-                for ([_][]const u8{ buffer[0..start], bytes, buffer[end..len.*] }) |part| for (part) |byte| {
-                    if (if (at == 0) byte != '#' else !std.ascii.isHex(byte)) return error.InvalidText;
-                    at += 1;
-                };
-            },
-        }
-        if (bytes.len > end - start) std.mem.copyBackwards(u8, buffer[start + bytes.len .. next], buffer[end..len.*]) else std.mem.copyForwards(u8, buffer[start + bytes.len .. next], buffer[end..len.*]);
-        @memcpy(buffer[start..][0..bytes.len], bytes);
-        len.* = next;
-        self.cursor = start + bytes.len;
-        self.anchor = null;
-    }
-    /// Byte range in logical order; an empty range has no selected text.
-    pub const Range = struct { start: usize, end: usize };
-    /// Borrows no bytes and retains an anchor across repeated Shift gestures.
-    pub fn selected(self: Text) ?Range {
-        const anchor = self.anchor orelse return null;
-        return if (anchor == self.cursor) null else .{ .start = @min(anchor, self.cursor), .end = @max(anchor, self.cursor) };
-    }
-    /// Selects the complete caller-owned field.
-    pub fn selectAll(self: *Text, len: usize) void {
-        self.anchor = 0;
-        self.cursor = len;
-    }
-    /// Moves to a known scalar boundary, optionally extending an existing selection.
-    pub fn jump(self: *Text, point: usize, extend: bool) void {
-        if (extend) {
-            if (self.anchor == null) self.anchor = self.cursor;
-        } else self.anchor = null;
-        self.cursor = point;
-    }
-    /// Plain arrow movement collapses a selection before moving further.
-    pub fn move(self: *Text, bytes: []const u8, direction: i8) void {
-        self.navigate(bytes, direction, false);
-    }
-    /// Extends or reverses selection by complete UTF-8 scalars.
-    pub fn navigate(self: *Text, bytes: []const u8, direction: i8, extend: bool) void {
-        if (!extend) if (self.selected()) |range| {
-            self.jump(if (direction < 0) range.start else range.end, false);
-            return;
+        const constraint: shared.Constraint = switch (self.kind) {
+            .text => insertedText,
+            .number => insertedNumber,
+            .color => insertedColor,
         };
-        const old = self.cursor;
-        if (direction < 0 and self.cursor > 0) {
-            self.cursor -= 1;
-            while (self.cursor > 0 and bytes[self.cursor] & 0xc0 == 0x80) self.cursor -= 1;
-        } else if (direction > 0 and self.cursor < bytes.len) {
-            self.cursor += 1;
-            while (self.cursor < bytes.len and bytes[self.cursor] & 0xc0 == 0x80) self.cursor += 1;
-        }
-        if (extend) {
-            if (self.anchor == null) self.anchor = old;
-        } else self.anchor = null;
-    }
-    /// Removes a selected range or one complete scalar beside the caret.
-    pub fn erase(self: *Text, buffer: []u8, len: *usize, forward: bool) void {
-        const range = self.selected() orelse blk: {
-            const old = self.cursor;
-            self.move(buffer[0..len.*], if (forward) 1 else -1);
-            break :blk Range{ .start = @min(old, self.cursor), .end = @max(old, self.cursor) };
+        self.editor.insert(buffer, len, bytes, constraint) catch |failure| return switch (failure) {
+            error.TextLimit => error.TextLimit,
+            else => error.InvalidText,
         };
-        std.mem.copyForwards(u8, buffer[range.start .. len.* - (range.end - range.start)], buffer[range.end..len.*]);
-        len.* -= range.end - range.start;
-        self.cursor = range.start;
-        self.anchor = null;
+        // The successful checked splice guarantees valid UTF-8 and a
+        // scalar cursor. These boundary queries cannot refuse its result.
+        self.normalizeCommittedCaret(buffer[0..len.*]);
+    }
+
+    /// Ordinary movement is logical extended-grapheme navigation.
+    pub fn navigate(self: *Text, bytes: []const u8, direction: i8, extend: bool) grapheme.Error!void {
+        try grapheme.move(&self.editor, bytes, if (direction < 0) .previous else .next, extend);
+    }
+
+    /// Ordinary deletion admits only whole graphemes. Explicit IME byte
+    /// transactions, where supported by the host, use the scalar owner.
+    pub fn erase(self: *Text, buffer: []u8, len: *usize, forward: bool) grapheme.Error!void {
+        try grapheme.erase(&self.editor, buffer, len, if (forward) .next else .previous, null);
+        // Deletion may join the retained neighbors without expanding
+        // the requested deletion.
+        self.normalizeCommittedCaret(buffer[0..len.*]);
+    }
+
+    fn normalizeCommittedCaret(self: *Text, bytes: []const u8) void {
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Only called after the checked editor's successful splice, guaranteeing valid UTF-8 and scalar position.
+        if (grapheme.isBoundary(bytes, self.editor.cursor) catch unreachable) return;
+        // zig-audit: acknowledge catch_unreachable
+        // reason: The same admitted text and scalar position were just checked; a following grapheme edge exists.
+        self.editor.cursor = grapheme.adjacent(bytes, self.editor.cursor, .next) catch unreachable;
     }
     /// Keeps the measured caret visible after edits and window resizes.
     pub fn reveal(self: *Text, caret: f32, width: f32, available: f32) f32 {
@@ -333,26 +314,26 @@ test "selection geometry never paints outside a field even with a scrolled long 
     try std.testing.expectEqual(inner, intersection(inner, .{ .x = -100, .y = -50, .width = 4000, .height = 4000 }).?);
     try std.testing.expect(intersection(inner, .{ .x = -100, .y = 3, .width = 20, .height = 24 }) == null);
 }
-test "shared text editing is atomic, scalar safe, bounded and constrained by field syntax" {
+test "shared text editing is atomic, bounded and constrained by field syntax" {
     var buffer: [16]u8 = undefined;
     var len: usize = 0;
     var text: Text = .{};
     try text.insert(&buffer, &len, "a界z");
-    text.move(buffer[0..len], -1);
-    text.move(buffer[0..len], -1);
+    try text.navigate(buffer[0..len], -1, false);
+    try text.navigate(buffer[0..len], -1, false);
     try text.insert(&buffer, &len, "é");
     try std.testing.expectEqualStrings("aé界z", buffer[0..len]);
-    text.erase(&buffer, &len, true);
+    try text.erase(&buffer, &len, true);
     try std.testing.expectEqualStrings("aéz", buffer[0..len]);
     try std.testing.expectError(error.InvalidText, text.insert(&buffer, &len, "\xff"));
     try std.testing.expectError(error.TextLimit, text.insert(&buffer, &len, "0123456789012345"));
     try std.testing.expectEqualStrings("aéz", buffer[0..len]);
-    text.selectAll(len);
+    try text.editor.selectAll(buffer[0..len]);
     text.kind = .color;
     try text.insert(&buffer, &len, "#123456");
     try std.testing.expectError(error.InvalidText, text.insert(&buffer, &len, "x"));
     try std.testing.expectEqualStrings("#123456", buffer[0..len]);
-    text.selectAll(len);
+    try text.editor.selectAll(buffer[0..len]);
     text.kind = .number;
     try std.testing.expectError(error.InvalidText, text.insert(&buffer, &len, "23x"));
     try text.insert(&buffer, &len, "23");
@@ -380,33 +361,83 @@ test "Shift selections reverse across UTF8 anchors and replace partial ranges at
     var len: usize = 0;
     var text: Text = .{};
     try text.insert(&bytes, &len, "aé界z");
-    text.navigate(bytes[0..len], -1, true);
-    text.navigate(bytes[0..len], -1, true);
-    try std.testing.expectEqualStrings("界z", bytes[text.selected().?.start..text.selected().?.end]);
-    text.navigate(bytes[0..len], 1, true);
-    try std.testing.expectEqualStrings("z", bytes[text.selected().?.start..text.selected().?.end]);
-    text.jump(0, true);
+    try text.navigate(bytes[0..len], -1, true);
+    try text.navigate(bytes[0..len], -1, true);
+    try std.testing.expectEqualStrings("界z", bytes[(try text.editor.selected(bytes[0..len])).?.start..(try text.editor.selected(bytes[0..len])).?.end]);
+    try text.navigate(bytes[0..len], 1, true);
+    try std.testing.expectEqualStrings("z", bytes[(try text.editor.selected(bytes[0..len])).?.start..(try text.editor.selected(bytes[0..len])).?.end]);
+    try text.editor.jump(bytes[0..len], 0, true);
     try text.insert(&bytes, &len, "X");
     try std.testing.expectEqualStrings("X", bytes[0..len]);
     try text.insert(&bytes, &len, "é界tail");
-    text.jump(1, false);
-    text.navigate(bytes[0..len], 1, true);
-    text.navigate(bytes[0..len], 1, true);
+    try text.editor.jump(bytes[0..len], 1, false);
+    try text.navigate(bytes[0..len], 1, true);
+    try text.navigate(bytes[0..len], 1, true);
     try text.insert(&bytes, &len, "!");
     try std.testing.expectEqualStrings("X!tail", bytes[0..len]);
-    text.jump(1, false);
-    text.navigate(bytes[0..len], 1, true);
+    try text.editor.jump(bytes[0..len], 1, false);
+    try text.navigate(bytes[0..len], 1, true);
     try text.insert(&bytes, &len, "longer");
     try std.testing.expectEqualStrings("Xlongertail", bytes[0..len]);
-    text.jump(0, true);
+    try text.editor.jump(bytes[0..len], 0, true);
     const before = text;
     try std.testing.expectError(error.InvalidText, text.insert(&bytes, &len, "\xff"));
     const huge: [32]u8 = @splat('a');
     try std.testing.expectError(error.TextLimit, text.insert(&bytes, &len, &huge));
     try std.testing.expectEqualDeep(before, text);
-    text.move(bytes[0..len], 1);
-    try std.testing.expect(text.selected() == null);
-    text.selectAll(len);
-    text.erase(&bytes, &len, false);
+    try text.navigate(bytes[0..len], 1, false);
+    try std.testing.expect((try text.editor.selected(bytes[0..len])) == null);
+    try text.editor.selectAll(bytes[0..len]);
+    try text.erase(&bytes, &len, false);
     try std.testing.expectEqual(@as(usize, 0), len);
+}
+
+test "joined insertion and deletion normalize only the UI caret" {
+    var bytes: [128]u8 = @splat(0x55);
+    var len: usize = 0;
+    var field: Text = .{};
+    try field.insert(&bytes, &len, "\xcc\x81z");
+    try field.editor.jump(bytes[0..len], 0, false);
+    try field.insert(&bytes, &len, "e");
+    try std.testing.expectEqualStrings("e\xcc\x81z", bytes[0..len]);
+    try std.testing.expectEqual(@as(usize, 3), field.editor.cursor);
+    try field.erase(&bytes, &len, false);
+    try std.testing.expectEqualStrings("z", bytes[0..len]);
+    try field.editor.selectAll(bytes[0..len]);
+    try field.insert(&bytes, &len, "🇿x🇦");
+    try field.editor.jump(bytes[0..len], 4, false);
+    try field.erase(&bytes, &len, true);
+    try std.testing.expectEqualStrings("🇿🇦", bytes[0..len]);
+    try std.testing.expectEqual(@as(usize, 8), field.editor.cursor);
+    try field.erase(&bytes, &len, false);
+    try std.testing.expectEqual(@as(usize, 0), len);
+}
+
+test "whole-grapheme selection and hostile editor refusal leave storage atomic" {
+    var bytes: [128]u8 = @splat(0x55);
+    var len: usize = 0;
+    var field: Text = .{};
+    try field.insert(&bytes, &len, "ae\xcc\x81👩🏽‍💻🇿🇦");
+    try field.navigate(bytes[0..len], -1, true);
+    try field.navigate(bytes[0..len], -1, true);
+    const range = (try field.editor.selected(bytes[0..len])).?;
+    try std.testing.expectEqualStrings("👩🏽‍💻🇿🇦", bytes[range.start..range.end]);
+    try field.navigate(bytes[0..len], 1, true);
+    const shortened = (try field.editor.selected(bytes[0..len])).?;
+    try std.testing.expectEqualStrings("🇿🇦", bytes[shortened.start..shortened.end]);
+    try field.erase(&bytes, &len, false);
+    try std.testing.expectEqualStrings("ae\xcc\x81👩🏽‍💻", bytes[0..len]);
+    try field.editor.jump(bytes[0..len], 2, false);
+    const before = bytes;
+    const saved = field;
+    const length = len;
+    try std.testing.expectError(error.InteriorGrapheme, field.erase(&bytes, &len, false));
+    try std.testing.expectError(error.InvalidText, field.insert(&bytes, &len, bytes[0..1]));
+    try std.testing.expectEqual(before, bytes);
+    try std.testing.expectEqual(saved, field);
+    try std.testing.expectEqual(length, len);
+    field.editor.cursor = len + 1;
+    try std.testing.expectError(error.InvalidSelection, field.navigate(bytes[0..len], -1, false));
+    try std.testing.expectError(error.InvalidText, field.insert(&bytes, &len, "x"));
+    try std.testing.expectEqual(before, bytes);
 }

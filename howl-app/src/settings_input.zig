@@ -490,7 +490,7 @@ pub fn ForHost(comptime Host: type) type {
             }
             const text = try std.fmt.bufPrint(&e.buffer, "#{x:0>2}{x:0>2}{x:0>2}", .{ rgb.r, rgb.g, rgb.b });
             e.len = text.len;
-            e.edit = .{ .kind = .color, .cursor = text.len };
+            e.edit = .{ .kind = .color, .editor = try @import("wattle_ui_editor").Editor.init(text, text.len, null) };
             e.button = null;
         }
 
@@ -622,7 +622,7 @@ pub fn ForHost(comptime Host: type) type {
             }
             const field = Input.settingsField(self);
             if (e.search and field.contains(x, y)) {
-                e.query_edit = .{ .cursor = e.query_len };
+                e.query_edit = .{ .editor = try @import("wattle_ui_editor").Editor.init(e.query[0..e.query_len], e.query_len, null) };
                 self.cancelComposition();
                 return;
             }
@@ -795,7 +795,7 @@ pub fn ForHost(comptime Host: type) type {
                 const shortcut = try keybindings.format(key, event_value.mod, &buffer);
                 @memcpy(e.buffer[0..shortcut.len], shortcut);
                 e.len = shortcut.len;
-                e.edit = .{ .cursor = shortcut.len };
+                e.edit = .{ .editor = try @import("wattle_ui_editor").Editor.init(shortcut, shortcut.len, null) };
                 e.recording = false;
                 self.setNotice("Shortcut captured — Enter stages; Save applies");
                 return;
