@@ -18,6 +18,8 @@ const settings_paint = @import("settings_paint.zig");
 const picker = @import("picker.zig");
 const ime = @import("wattle_ime.zig");
 const selection_clipboard = @import("wattle_clipboard.zig");
+const clipboard_broker = @import("clipboard_broker.zig");
+const clipboard_ui = @import("clipboard_ui.zig");
 const find = @import("find.zig");
 const terminal = @import("terminal.zig");
 const VT = @import("howl_vt").Terminal;
@@ -51,6 +53,7 @@ const Menus = picker.ForHost(App);
 const InputUI = settings_input.ForHost(App);
 const PaintUI = settings_paint.ForHost(App);
 const ChooserUI = font_chooser.ForHost(App);
+const ClipboardUI = clipboard_ui.ForHost(App);
 const ms = std.time.ns_per_ms;
 
 fn rgb(c: Color) render.Rgb {
@@ -280,6 +283,18 @@ pub const App = struct {
     chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *ui.Painter } = null,
     clipboard: ?selection_clipboard.Clipboard = null,
     clipboard_trigger: ?W.DataTrigger = null,
+    broker: ?*clipboard_broker.Broker = null,
+    clipboard_known: bool = false,
+    clipboard_selection: ?selection_clipboard.Offer = null,
+    clipboard_input_prompt: ?clipboard_broker.Ticket = null,
+    clipboard_displayed: ?clipboard_ui.Consent = null,
+    clipboard_press: ?clipboard_ui.Press = null,
+    clipboard_consume_release: bool = false,
+    clipboard_painted: ?clipboard_ui.Consent = null,
+    clipboard_candidate: ?clipboard_ui.Consent = null,
+    clipboard_configures: u64 = 0,
+    clipboard_scale: u32 = 0,
+    clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger } = null,
     settings_scroll_offset: f32 = 0,
     settings_scroll_grab: ?f32 = null,
     color_drag: ?u8 = null,
@@ -409,13 +424,140 @@ pub const App = struct {
     pub fn notification(self: *App) wake.Notification {
         return wake.Notification.eventFd(self.wake_fd);
     }
-    /// Terminal-originated clipboard consent remains explicitly unavailable
-    /// until its real approval gesture and broker publication are composed.
-    pub fn clipboardBroker(_: *App) ?*@import("clipboard_broker.zig").Broker {
-        return null;
+    /// The actual workers borrow this single process-wide broker.
+    pub fn clipboardBroker(self: *App) ?*clipboard_broker.Broker {
+        return self.broker;
     }
-    /// This host does not acquire clipboard authority yet.
-    pub fn syncClipboardFocus(_: *App) void {}
+    /// Compare deadlines in the exact worker clock domain.
+    pub fn clipboardNow(self: *const App) u64 {
+        return @intCast(std.Io.Clock.awake.now(self.init.io).toNanoseconds());
+    }
+    /// Selection/focus must be observed and usable before broker admission.
+    pub fn clipboardReady(self: *App) bool {
+        return self.clipboard_known;
+    }
+    /// Metadata only; never fetch a clipboard payload on child request.
+    pub fn clipboardInventory(self: *App) clipboard_broker.InventoryResult {
+        const clipboard = if (self.clipboard) |*value| value else return .unavailable;
+        return clipboard.inventory();
+    }
+    /// Publish using only the real release ticket of this exact consent.
+    pub fn clipboardPublish(self: *App, ticket: clipboard_broker.Ticket, data: *VT.KittyWriteData) VT.KittyWriteStatus {
+        const clipboard = if (self.clipboard) |*value| value else return .ENOSYS;
+        const approved = self.clipboard_approval orelse return .EPERM;
+        if (!std.meta.eql(approved.ticket, ticket)) return .EPERM;
+        return clipboard.publishKitty(approved.trigger, data);
+    }
+    /// Record the real, already delivered approval release occurrence.
+    pub fn admitClipboardApproval(self: *App, ticket: clipboard_broker.Ticket) bool {
+        const trigger = self.clipboard_trigger orelse return false;
+        self.display.input.checkDataTrigger(.clipboard, trigger) catch return false;
+        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger };
+        return true;
+    }
+    /// Retire transport authority independently of the broker's copied payload.
+    pub fn retireClipboardApproval(self: *App) void {
+        self.clipboard_approval = null;
+    }
+    /// Clear unarmed paint receipts and modal input without spinning idle.
+    pub fn retireClipboardPresentation(self: *App) void {
+        const had_prompt = self.clipboard_input_prompt != null or self.clipboard_painted != null or self.clipboard_candidate != null;
+        self.clipboard_painted = null;
+        self.clipboard_candidate = null;
+        if (had_prompt) {
+            self.keyboard.retireOverlay();
+            self.display.input.cancelActiveRepeat();
+            self.window.invalidate();
+        }
+    }
+    /// Yield all current terminal input to the exact consent occurrence.
+    pub fn retireClipboardInput(self: *App) !void {
+        self.retireFieldPresentation();
+        self.cancelPaneDrag();
+        self.chrome_pressed = .none;
+        self.window_grab = false;
+        self.wheel.reset();
+        self.axes = .{};
+        try self.finishPointer();
+        self.display.input.cancelActiveRepeat();
+        try self.keyboard.releaseTerminal();
+        self.window.invalidate();
+    }
+    /// Shared clipboard focus reconciliation.
+    pub const syncClipboardFocus = ClipboardUI.syncClipboardFocus;
+    const setClipboardFocus = ClipboardUI.setClipboardFocus;
+    const clipboardSuperseded = ClipboardUI.clipboardSuperseded;
+
+    fn observeClipboard(self: *App) void {
+        const clipboard = if (self.clipboard) |*value| value else return;
+        const selected = clipboard.selection() catch {
+            if (self.clipboard_known) self.clipboardSuperseded();
+            self.clipboard_known = false;
+            self.clipboard_selection = null;
+            self.setClipboardFocus(null);
+            return;
+        };
+        if (self.clipboard_known and !std.meta.eql(selected, self.clipboard_selection)) self.clipboardSuperseded();
+        self.clipboard_known = true;
+        self.clipboard_selection = selected;
+    }
+
+    fn clipboardGeometryCurrent(self: *const App) bool {
+        return self.window.configures == self.clipboard_configures and self.window.scale == self.clipboard_scale;
+    }
+
+    // A committed draw is not itself input authority. Wait for its frame
+    // callback and drain earlier input before arming the visible prompt.
+    fn armClipboardConsent(self: *App) void {
+        const candidate = self.clipboard_candidate orelse return;
+        if (!self.clipboardGeometryCurrent()) {
+            self.clipboard_displayed = null;
+            self.clipboard_press = null;
+            self.retireClipboardPresentation();
+            return;
+        }
+        if (self.window.callback != null or self.display.input.hasFor(self.window.surface)) return;
+        const prompt = ClipboardUI.prompt(self) orelse return;
+        if (!std.meta.eql(candidate.ticket, prompt.ticket) or !self.focused) return;
+        // Includes any un-delivered input tickets still in a framed queue.
+        self.display.input.revokeDataTrigger();
+        self.clipboard_displayed = candidate;
+        self.clipboard_candidate = null;
+    }
+
+    fn clipboardPointer(self: *App, event: api.input.Event) bool {
+        const prompt = ClipboardUI.prompt(self);
+        if (prompt) |value| ClipboardUI.admitPrompt(self, value);
+        switch (event.value) {
+            .pointer_enter => return false,
+            .pointer_leave => {
+                self.clipboard_press = null;
+                return false;
+            },
+            .button => |b| {
+                if (mouse.button(b.code) != .left) {
+                    self.clipboard_press = null;
+                    return prompt != null;
+                }
+                const x = mouse.logical(b.at.x);
+                const y = mouse.logical(b.at.y);
+                var fresh = self.clipboardGeometryCurrent();
+                if (self.clipboard_trigger) |trigger| {
+                    self.display.input.checkDataTrigger(.clipboard, trigger) catch {
+                        fresh = false;
+                    };
+                } else fresh = false;
+                if (b.pressed) return ClipboardUI.press(self, x, y, fresh);
+                return ClipboardUI.release(self, x, y, fresh);
+            },
+            .motion => |e| {
+                if (prompt == null) return false;
+                self.hover_point = .{ .x = mouse.logical(e.at.x), .y = mouse.logical(e.at.y) };
+                return true;
+            },
+            else => return prompt != null,
+        }
+    }
     /// Observe close; do not invent an unavailable minimized-state fact.
     pub fn windowVisible(self: *const App) bool {
         return !self.window.closed;
@@ -471,6 +613,7 @@ pub const App = struct {
     }
     /// Retire the old logical input owner.
     pub fn loseKeyboard(self: *App) !void {
+        self.setClipboardFocus(null);
         const was_overlay = self.overlay();
         self.settings_scroll_grab = null;
         self.color_drag = null;
@@ -493,6 +636,7 @@ pub const App = struct {
     }
     /// Route actual focus only when a terminal owns input.
     pub fn gainKeyboard(self: *App) !void {
+        self.syncClipboardFocus();
         if (self.workspace.tab_count == 0 or !self.focused or self.overlay()) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
@@ -766,11 +910,17 @@ pub const App = struct {
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
         const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        self.clipboardSuperseded();
         try clipboard.publish(self.clipboard_trigger, bytes);
     }
 
     fn clipboardTurn(self: *App) !void {
         const clipboard = if (self.clipboard) |*value| value else return;
+        self.observeClipboard();
+        ClipboardUI.turn(self);
+        if (self.clipboard_approval) |approved| {
+            if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
+        }
         try clipboard.sendTurn(self.now);
         const destination = self.clipboardDestination();
         const completed = (try clipboard.readTurn(destination, self.now)) orelse return;
@@ -784,6 +934,16 @@ pub const App = struct {
     }
 
     fn route(self: *App, fact: *const key.Fact) !bool {
+        if (ClipboardUI.prompt(self)) |prompt| {
+            ClipboardUI.admitPrompt(self, prompt);
+            self.clipboard_press = null;
+            // Retain the shared physical key/held-release bookkeeping but
+            // never turn a modal key into an editor or terminal operation.
+            // zig-audit: acknowledge discard
+            // reason: The consent modal deliberately consumes all text and key routes.
+            _ = try key.route(&self.keyboard, fact, null, null, true);
+            return false;
+        }
         if (fact.transition.action != .release) self.cancelClipboardRead();
         if (fact.transition.action == .press) {
             const before = self.settingsFieldOwner();
@@ -1200,6 +1360,7 @@ pub const App = struct {
         }
     }
     fn pointerFact(self: *App, event: api.input.Event) !void {
+        if (self.clipboardPointer(event)) return;
         if (try self.axes.observe(event)) |batch| {
             if (batch.samples.len != 0) self.cancelClipboardRead();
             if (batch.reset_before) self.wheel.reset();
@@ -1319,6 +1480,12 @@ pub const App = struct {
     }
 
     fn drain(self: *App) !void {
+        self.observeClipboard();
+        if ((self.clipboard_displayed != null or self.clipboard_candidate != null) and !self.clipboardGeometryCurrent()) {
+            self.clipboard_displayed = null;
+            self.clipboard_press = null;
+            self.retireClipboardPresentation();
+        }
         while (self.display.input.popDeliveryFor(self.window.surface)) |delivery| {
             if (!self.workspace.running) return;
             const event = switch (delivery) {
@@ -1337,6 +1504,8 @@ pub const App = struct {
             };
             self.clipboard_trigger = event.dataTrigger();
             defer self.clipboard_trigger = null;
+            if (self.clipboard_approval != null and (self.clipboard_trigger != null or event.value == .keyboard_map or event.value == .pointer_leave))
+                self.clipboardSuperseded();
             switch (event.value) {
                 .keyboard_enter => {
                     self.focused = true;
@@ -1383,6 +1552,7 @@ pub const App = struct {
             self.pending_sync = true;
             self.sync_covers_modifier = true;
         }
+        self.armClipboardConsent();
     }
     fn configure(self: *App) !void {
         const logical = self.window.logical orelse return;
@@ -1452,7 +1622,7 @@ pub const App = struct {
             try sink.fill(place.rect, colors.panel);
             if (p.canvas.frame()) |cut| {
                 const placed = pointer.placement(rect, cut.surface, self.scale);
-                const focused = self.focused and place.pane == self.tab().tree.active and !self.overlay() and !status.closed and p.graphics_failure == null;
+                const focused = self.focused and place.pane == self.tab().tree.active and !self.overlay() and ClipboardUI.prompt(self) == null and !status.closed and p.graphics_failure == null;
                 const cfg = self.configuration.value;
                 const now = self.now / ms;
                 const show = p.blink.update(now, cut, focused, .{ .policy = cfg.cursor_blink, .interval_ms = cfg.cursor_blink_interval_ms, .idle_ms = cfg.cursor_blink_idle_ms });
@@ -1511,9 +1681,24 @@ pub const App = struct {
             try PaintUI.drawSettings(self, &settings_sink);
         }
         if (!self.field_used) self.retireWorkspace();
+        var consent_sink = sink;
+        self.clipboard_painted = try ClipboardUI.draw(self, &consent_sink);
         try drawing.end();
     }
     fn presented(self: *App) void {
+        if (self.clipboard_painted) |consent| {
+            if (!std.meta.eql(self.clipboard_displayed, @as(?clipboard_ui.Consent, consent))) {
+                self.clipboard_displayed = null;
+                self.clipboard_press = null;
+                self.clipboard_candidate = consent;
+                self.clipboard_configures = self.window.configures;
+                self.clipboard_scale = self.window.scale;
+            }
+        } else {
+            self.clipboard_displayed = null;
+            self.clipboard_press = null;
+            self.clipboard_candidate = null;
+        }
         for (self.tab().panes, 0..) |maybe, i| if (maybe) |p| {
             if (self.panePotentiallyVisible(self.workspace.active, i) and p.graphics_failure == null) if (p.owner) |owner| owner.requestFrame();
         };
@@ -1522,6 +1707,7 @@ pub const App = struct {
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
             if (try owner.takeClipboardSet(allocator)) |bytes| {
                 allocator.free(bytes);
+                self.clipboardSuperseded();
                 self.report(error.ClipboardUnavailable);
             }
             if (owner.takeAttention() and !self.focused) self.report(error.AttentionUnavailable);
@@ -1543,6 +1729,7 @@ pub const App = struct {
         return due;
     }
     fn deinit(self: *App) void {
+        self.setClipboardFocus(null);
         if (self.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
         self.clipboard = null;
         if (self.chooser != null) ChooserUI.releaseChooser(self);
@@ -1627,12 +1814,15 @@ pub fn main(initial: std.process.Init) !void {
     defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
     const renderer = try render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{ .max_textures = 64 * 260 + 256, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 256 * 1024 * 1024 } });
     defer renderer.deinit();
+    var broker = clipboard_broker.Broker.init(init.io);
+    defer broker.deinit();
     var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
     defer app.deinit();
     app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
         error.ClipboardUnavailable, error.SeatRequired => null,
         else => return failure,
     };
+    if (app.clipboard != null) app.broker = &broker;
     app.now = try api.wait.nowNs();
     try app.createTab(try app.startup(), null);
     while (app.workspace.running and !surface.closed) {

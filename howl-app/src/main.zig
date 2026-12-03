@@ -126,18 +126,9 @@ const ClipboardHost = struct {
         };
     }
 };
-const ClipboardButtons = struct {
-    allow: layout.Rect,
-    deny: layout.Rect,
-};
-const ClipboardConsent = struct {
-    ticket: clipboard_broker.Ticket,
-    buttons: ClipboardButtons,
-};
-const ClipboardPress = struct {
-    consent: ClipboardConsent,
-    allow: bool,
-};
+const clipboard_ui = @import("clipboard_ui.zig");
+const ClipboardConsent = clipboard_ui.Consent;
+const ClipboardPress = clipboard_ui.Press;
 
 /// Direct SDL host for terminal panes, Settings state and desktop lifecycle.
 pub const App = struct {
@@ -306,6 +297,7 @@ pub const App = struct {
     }
 
     const InputUI = settings_input.ForHost(@This());
+    const ClipboardUI = clipboard_ui.ForHost(@This());
     const ChooserUI = font_chooser.ForHost(@This());
     const PaintUI = settings_paint.ForHost(@This());
     /// Concrete color and drawing sink used by the shared Settings document.
@@ -1058,210 +1050,75 @@ pub const App = struct {
         self.cancelComposition();
         try p.submit(.{ .input = .{ .paste = bytes } });
     }
-    fn clipboardNow(self: *const App) u64 {
+    /// The shared broker uses the same clock as the worker.
+    pub fn clipboardNow(self: *const App) u64 {
         return @intCast(std.Io.Clock.awake.now(self.init.io).toNanoseconds());
     }
-
-    // Main owns pane lifetimes. Waking existing descriptors never exposes
-    // a worker's canonical VT or retains a pointer beyond this turn.
-    fn wakeClipboardWorkers(self: *App) void {
-        for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe| {
-            for (maybe.?.panes) |pane_value| {
-                if (pane_value) |p| if (p.owner) |owner| owner.wakeClipboard();
-            }
-        }
+    /// Incumbent provider is selected only while its desktop is live.
+    pub fn clipboardReady(self: *App) bool {
+        return self.clipboard_host != null;
     }
-
-    fn setClipboardFocus(self: *App, owner: ?u64) void {
-        const host = self.clipboard_host orelse return;
-        if (host.broker.focusedOwner() == owner) return;
-        host.broker.setFocus(owner, self.clipboardNow());
-        self.clipboard_input_prompt = null;
-        self.clipboard_displayed = null;
-        self.clipboard_press = null;
-        self.wakeClipboardWorkers();
+    /// Concrete provider's copied MIME inventory.
+    pub fn clipboardInventory(self: *App) clipboard_broker.InventoryResult {
+        return self.clipboard_host.?.inventory();
     }
-
-    // A newer local copy or observed external selection invalidates consent
-    // for an earlier uncommitted write, even if the pane remains focused.
-    fn clipboardSuperseded(self: *App) void {
-        const host = self.clipboard_host orelse return;
-        host.broker.supersede();
-        self.clipboard_input_prompt = null;
-        self.clipboard_displayed = null;
-        self.clipboard_press = null;
-        self.wakeClipboardWorkers();
+    /// Incumbent callback-provider publication; no serial supplied by the app.
+    pub fn clipboardPublish(self: *App, _: clipboard_broker.Ticket, data: *vt.Terminal.KittyWriteData) vt.Terminal.KittyWriteStatus {
+        return self.clipboard_host.?.publish(data);
     }
+    /// The incumbent relies on its freshly painted SDL click.
+    pub fn admitClipboardApproval(_: *App, _: clipboard_broker.Ticket) bool {
+        return true;
+    }
+    /// Incumbent approval has no additional retained transport token.
+    pub fn retireClipboardApproval(_: *App) void {}
+    /// No extra pending paint beyond the shared displayed receipt.
+    pub fn retireClipboardPresentation(_: *App) void {}
+    /// Release the existing terminal input lane before consent.
+    pub fn retireClipboardInput(self: *App) !void {
+        self.cancelDrag();
+        self.cancelComposition();
+        try self.finishPointer();
+        try self.keyboard.releaseTerminal();
+    }
+    const setClipboardFocus = ClipboardUI.setClipboardFocus;
+    const clipboardSuperseded = ClipboardUI.clipboardSuperseded;
+    const clipboardTurn = ClipboardUI.turn;
+    const clipboardBox = ClipboardUI.clipboardBox;
+    const clipboardButtons = ClipboardUI.clipboardButtons;
+    /// Reconcile actual terminal focus with the shared broker.
+    pub const syncClipboardFocus = ClipboardUI.syncClipboardFocus;
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
         self.clipboardSuperseded();
         try setClipboard(bytes);
     }
 
-    /// Reconcile the incumbent clipboard broker with current focus.
-    pub fn syncClipboardFocus(self: *App) void {
-        if (self.clipboard_host == null) return;
-        const owner: ?u64 = blk: {
-            if (!self.workspace.running or !self.focused or self.window_visibility != 0 or self.workspace.tab_count == 0 or
-                self.rename_editor != null or self.palette != null or self.settings_editor != null or
-                self.chooser != null or self.pane().finder != null) break :blk null;
-            const worker = self.pane().owner orelse break :blk null;
-            const status = worker.snapshot();
-            if (status.closed or status.child_exit != null or status.failure != null) break :blk null;
-            break :blk worker.occurrenceIdentity();
-        };
-        self.setClipboardFocus(owner);
-    }
-
-    // A host service turn runs before any frame draw, including when the
-    // renderer has no new content. The provider call is main-thread only.
-    fn clipboardTurn(self: *App) void {
-        const host = self.clipboard_host orelse return;
-        self.syncClipboardFocus();
-        const owner = host.broker.focusedOwner() orelse return;
-        const notice = host.broker.noticeFor(owner) orelse {
-            self.clipboard_input_prompt = null;
-            self.clipboard_displayed = null;
-            self.clipboard_press = null;
-            return;
-        };
-        if (notice == .prompt and !std.meta.eql(self.clipboard_input_prompt, @as(?clipboard_broker.Ticket, notice.prompt.ticket))) {
-            self.clipboard_input_prompt = notice.prompt.ticket;
-            // Retire held keyboard/pointer input before the modal captures
-            // releases. If the existing input lane cannot safely yield,
-            // refuse the prompt rather than leave an affirmative control.
-            self.cancelDrag();
-            self.cancelComposition();
-            self.finishPointer() catch |failure| {
-                self.report(failure);
-                if (host.broker.decide(notice.prompt.ticket, false, self.clipboardNow())) self.wakeClipboardWorkers();
-                return;
-            };
-            self.keyboard.releaseTerminal() catch |failure| {
-                self.report(failure);
-                if (host.broker.decide(notice.prompt.ticket, false, self.clipboardNow())) self.wakeClipboardWorkers();
-                return;
-            };
-        }
-        if (notice == .inventory) {
-            self.clipboard_input_prompt = null;
-            if (!host.broker.takeInventory(notice.inventory, self.clipboardNow())) return;
-            const result = host.inventory();
-            const recorded = host.broker.recordInventory(notice.inventory, result, self.clipboardNow());
-            std.debug.assert(recorded);
-            self.wakeClipboardWorkers();
-        }
-        if (notice == .prepared) {
-            self.clipboard_input_prompt = null;
-            var publication = host.broker.takePublication(notice.prepared, self.clipboardNow()) orelse return;
-            defer publication.data.deinit();
-            const status = host.publish(&publication.data);
-            const recorded = host.broker.recordOutcome(publication.completion, status);
-            std.debug.assert(recorded);
-            self.wakeClipboardWorkers();
-        }
-    }
-
-    fn clipboardBox(self: *const App) layout.Rect {
-        const width = @max(1, @min(460, self.width - 24));
-        const height = @max(1, @min(164, self.height - 24));
-        return .{ .x = (self.width - width) / 2, .y = (self.height - height) / 2, .width = width, .height = height };
-    }
-
-    fn clipboardButtons(box: layout.Rect) ClipboardButtons {
-        const width = @max(1, (box.width - 42) / 2);
-        const y = box.y + box.height - 46;
-        return .{
-            .allow = .{ .x = box.x + 14, .y = y, .width = width, .height = 32 },
-            .deny = .{ .x = box.x + 28 + width, .y = y, .width = width, .height = 32 },
-        };
-    }
-
-    // Only a fresh press/release on a successfully painted exact prompt can
-    // authorize data. No app title, password, Enter key or stale click does.
     fn clipboardEvent(self: *App, value: c.SDL_Event) bool {
-        const host = self.clipboard_host orelse return false;
-        if (value.type == c.SDL_EVENT_MOUSE_BUTTON_UP and value.button.button == c.SDL_BUTTON_LEFT and self.clipboard_consume_release) {
-            self.clipboard_consume_release = false;
-            const pressed = self.clipboard_press orelse return true;
-            self.clipboard_press = null;
-            const shown = self.clipboard_displayed orelse return true;
-            if (!std.meta.eql(shown, pressed.consent) or
-                value.button.windowID != c.SDL_GetWindowID(self.window) or
-                value.button.timestamp < self.clipboard_displayed_ns) return true;
-            const rect = if (pressed.allow) shown.buttons.allow else shown.buttons.deny;
-            if (!rect.contains(value.button.x, value.button.y)) return true;
-            self.syncClipboardFocus();
-            if (host.broker.decide(shown.ticket, pressed.allow, self.clipboardNow())) {
-                self.clipboard_displayed = null;
-                self.wakeClipboardWorkers();
-            }
-            return true;
-        }
-        const prompt_value = host.broker.prompt(self.clipboardNow()) orelse {
-            if (value.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN and value.button.button == c.SDL_BUTTON_LEFT) {
-                self.clipboard_consume_release = false;
-                self.clipboard_press = null;
-            }
-            return false;
-        };
+        if (self.clipboard_host == null) return false;
         switch (value.type) {
-            c.SDL_EVENT_MOUSE_BUTTON_DOWN => {
-                if (value.button.button != c.SDL_BUTTON_LEFT) return true;
-                self.clipboard_consume_release = true;
-                self.clipboard_press = null;
-                const shown = self.clipboard_displayed orelse return true;
-                if (!std.meta.eql(shown.ticket, prompt_value.ticket) or
-                    value.button.windowID != c.SDL_GetWindowID(self.window) or
-                    value.button.timestamp < self.clipboard_displayed_ns) return true;
-                if (shown.buttons.allow.contains(value.button.x, value.button.y)) {
-                    self.clipboard_press = .{ .consent = shown, .allow = true };
-                } else if (shown.buttons.deny.contains(value.button.x, value.button.y)) {
-                    self.clipboard_press = .{ .consent = shown, .allow = false };
-                }
-                return true;
+            c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
+                if (value.button.button != c.SDL_BUTTON_LEFT) return ClipboardUI.prompt(self) != null;
+                const fresh = value.button.windowID == c.SDL_GetWindowID(self.window) and value.button.timestamp >= self.clipboard_displayed_ns;
+                return if (value.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN)
+                    ClipboardUI.press(self, value.button.x, value.button.y, fresh)
+                else
+                    ClipboardUI.release(self, value.button.x, value.button.y, fresh);
             },
-            c.SDL_EVENT_KEY_DOWN,
-            c.SDL_EVENT_KEY_UP,
-            c.SDL_EVENT_TEXT_INPUT,
-            c.SDL_EVENT_TEXT_EDITING,
-            c.SDL_EVENT_MOUSE_BUTTON_UP,
-            c.SDL_EVENT_MOUSE_MOTION,
-            c.SDL_EVENT_MOUSE_WHEEL,
-            c.SDL_EVENT_DROP_FILE,
-            c.SDL_EVENT_DROP_TEXT,
-            => return true,
+            c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP, c.SDL_EVENT_TEXT_INPUT, c.SDL_EVENT_TEXT_EDITING, c.SDL_EVENT_MOUSE_MOTION, c.SDL_EVENT_MOUSE_WHEEL, c.SDL_EVENT_DROP_FILE, c.SDL_EVENT_DROP_TEXT => {
+                if (ClipboardUI.prompt(self)) |prompt| {
+                    ClipboardUI.admitPrompt(self, prompt);
+                    return true;
+                }
+                return false;
+            },
             else => return false,
         }
     }
 
     fn drawClipboardConsent(self: *App) !?ClipboardConsent {
-        const host = self.clipboard_host orelse return null;
-        const prompt_value = host.broker.prompt(self.clipboardNow()) orelse return null;
-        // No invisible or too-small affirmative control.
-        if (self.width < 300 or self.height < 188 or self.workspace.tab_count == 0) {
-            if (host.broker.decide(prompt_value.ticket, false, self.clipboardNow())) self.wakeClipboardWorkers();
-            return null;
-        }
-        const box = self.clipboardBox();
-        const buttons = clipboardButtons(box);
-        const colors = try self.uiPalette();
-        try fill(self.renderer, box, colors.title);
-        try outline(self.renderer, box, colors.border);
-        const inner = box.x + 14;
-        const line_width = box.width - 28;
-        try self.clippedText("Allow one clipboard write?", .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
-        var identity: [96]u8 = undefined;
-        const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · ordinary clipboard", .{ self.workspace.active + 1, self.tab().tree.active + 1 });
-        try self.clippedTextColor(label, .{ .x = inner, .y = box.y + 38, .width = line_width, .height = 24 }, inner, colors.muted);
-        try self.clippedTextColor("This terminal may replace the clipboard once.", .{ .x = inner, .y = box.y + 65, .width = line_width, .height = 24 }, inner, colors.text);
-        try fill(self.renderer, buttons.allow, colors.active);
-        try outline(self.renderer, buttons.allow, colors.border);
-        try self.clippedText("Allow once", buttons.allow, buttons.allow.x + 10);
-        try fill(self.renderer, buttons.deny, colors.idle);
-        try outline(self.renderer, buttons.deny, colors.accent);
-        try self.clippedText("Deny", buttons.deny, buttons.deny.x + 10);
-        return .{ .ticket = prompt_value.ticket, .buttons = buttons };
+        var sink: SettingsSink = .{ .app = self };
+        return ClipboardUI.draw(self, &sink);
     }
 
     fn desktopHost(self: *App) !void {

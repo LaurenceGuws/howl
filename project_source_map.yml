@@ -106,9 +106,14 @@ experimental:
     the exact selected Wattle Platform ordinary clipboard lease, bounded
     text payload, destination occurrence and reactor pipe interests.
     wattle_main.zig admits real copy gestures and delivers complete paste
-    into the existing canonical worker or checked field. Terminal-originated
-    clipboard consent, primary selection, drops and remaining platform
-    actions remain unadmitted or refuse; no complete daily-driver parity claim.
+    into the existing canonical worker or checked field. clipboard_ui.zig
+    shares broker focus, service turns, prompt paint and exact press/release
+    admission with SDL. Wattle retains a real release ticket for opaque
+    Kitty MIME publication; its selection observation revokes older
+    uncommitted consent. clipboard_broker.zig remains the sole transaction
+    owner. Legacy OSC 52 writes on Wattle, terminal payload reads, primary
+    selection, drops and remaining platform actions remain unadmitted or
+    refuse; no complete daily-driver parity claim.
     Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

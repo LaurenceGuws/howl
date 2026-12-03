@@ -380,9 +380,20 @@ selection/focus and local destination identity; new edits or input-owner
 retirement cancel a pending paste. Field copy/cut/paste shares checked
 editor policy; terminal paste uses canonical VT framing. Non-text,
 malformed UTF-8, embedded NUL and excess bytes refuse without partial
-delivery. Terminal-originated clipboard writes/consent, primary
-selection, drops, hyperlink activation and additional windows remain
-unavailable or unadmitted. Pointer
+delivery. The existing Kitty clipboard broker and rounded consent
+dialog are shared by both hosts. Wattle arms a successfully submitted
+prompt after its frame callback and earlier input drain. A matching
+fresh press/release authorizes only that broker ticket; publication uses
+the release's exact one-use selection authority, retired on newer input,
+focus/selection replacement or expiry. Explicit approval can publish
+opaque MIME bundles or clear the ordinary selection; aliases share a
+captured blob. The provider retains at most 4 MiB across four sources,
+and acknowledges local queue admission, not peer receipt. Focused
+metadata-only queries copy MIME names without fetching payloads.
+Terminal-originated payload reads, primary-channel Kitty writes and
+legacy OSC 52 writes in Wattle remain refused. Primary selection, drops,
+hyperlink activation and additional windows remain unavailable or
+unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic

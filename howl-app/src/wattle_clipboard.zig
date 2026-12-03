@@ -6,6 +6,8 @@ const platform = @import("wattle_platform");
 const clip = platform.clipboard;
 const linux = std.os.linux;
 const allocator = std.heap.smp_allocator;
+const Terminal = @import("howl_vt").Terminal;
+const broker = @import("clipboard_broker.zig");
 
 /// The existing worker admits at most one bounded standalone paste.
 pub const paste_limit = @import("pty_vt.zig").input_event_limit;
@@ -17,6 +19,9 @@ pub const interest_count = 1 + writers;
 const total_ns = 5 * std.time.ns_per_s;
 const idle_ns = 1 * std.time.ns_per_s;
 const Owner = clip.Owner(api);
+/// The exact focused selection occurrence, including its focus identity.
+pub const Offer = clip.OfferId;
+const retained_limit = 4 * copy_limit;
 
 /// Exact local destination occurrence; no borrowed pane or field pointer.
 pub const Destination = struct {
@@ -86,7 +91,7 @@ pub const Clipboard = struct {
         return .{ .owner = try Owner.open(allocator, display, .{
             .readers = 1,
             .committed_bytes = paste_limit,
-            .publication = .{ .writers = writers, .sources = 4, .retained_bytes = 4 * copy_limit, .total_ns = total_ns, .idle_ns = idle_ns },
+            .publication = .{ .writers = writers, .sources = 4, .retained_bytes = retained_limit, .total_ns = total_ns, .idle_ns = idle_ns },
         }) };
     }
 
@@ -98,13 +103,45 @@ pub const Clipboard = struct {
         try self.owner.publish(trigger orelse return error.NoClipboardTrigger, &.{bytes}, &representations);
     }
 
+    /// Observe selection authority without reading any payload.
+    pub fn selection(self: *Clipboard) !?Offer {
+        return self.owner.selection();
+    }
+
+    /// Copy only bounded MIME metadata, never request clipboard contents.
+    pub fn inventory(self: *Clipboard) broker.InventoryResult {
+        const offer = (self.owner.selection() catch return .unavailable) orelse return .{ .available = .{} };
+        var names: clip.Inventory = .{};
+        self.owner.inventory(offer, &names) catch return .busy;
+        var result: broker.Inventory = .{};
+        for (0..names.count) |index| result.append(names.name(index) orelse return .busy) catch return .busy;
+        return .{ .available = result };
+    }
+
+    /// Publish one already-approved, fully staged opaque MIME bundle.
+    /// Aliases retain a single captured blob; the terminal write is not
+    /// coerced to text and no source payload is exposed before admission.
+    pub fn publishKitty(self: *Clipboard, trigger: api.Window.DataTrigger, data: *const Terminal.KittyWriteData) Terminal.KittyWriteStatus {
+        const view = data.view();
+        if (view.location != .clipboard) return .ENOSYS;
+        if (view.bytes.len > retained_limit) return .EFBIG;
+        if (view.count() == 0) {
+            self.owner.clear(trigger) catch |failure| return writeFailure(failure);
+            return .DONE;
+        }
+        var bundle: Bundle = undefined;
+        bundle.prepare(view) catch |failure| return writeFailure(failure);
+        self.owner.publish(trigger, bundle.blobs[0..bundle.count], bundle.representations[0..view.count()]) catch |failure| return writeFailure(failure);
+        return .DONE;
+    }
+
     /// Admit a focused selection read with one bounded payload allocation.
     pub fn begin(self: *Clipboard, destination: Destination, now: u64) !void {
         try self.cancel();
         const offer = (try self.owner.selection()) orelse return error.ClipboardEmpty;
-        var inventory: clip.Inventory = .{};
-        try self.owner.inventory(offer, &inventory);
-        const mime = try chooseMime(&inventory);
+        var names: clip.Inventory = .{};
+        try self.owner.inventory(offer, &names);
+        const mime = try chooseMime(&names);
         const storage = try allocator.alloc(u8, paste_limit);
         errdefer allocator.free(storage);
         const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
@@ -205,6 +242,50 @@ pub const Clipboard = struct {
     }
 };
 
+// Bounded temporary metadata only. The Platform owner copies each unique
+// blob once before returning; the broker retains the original until then.
+const Bundle = struct {
+    names: [clip.Inventory.max_bytes]u8,
+    blobs: [clip.Inventory.max_names][]const u8,
+    representations: [clip.Inventory.max_names]clip.Representation,
+    count: usize,
+
+    fn prepare(self: *Bundle, view: Terminal.KittyWriteView) !void {
+        if (view.count() > clip.Inventory.max_names) return error.MimeLimit;
+        self.count = 0;
+        var used: usize = 0;
+        for (0..view.count()) |index| {
+            const entry = view.entry(index) orelse return error.InvalidPublication;
+            if (entry.mime.len == 0 or entry.mime.len >= self.names.len - used or std.mem.indexOfScalar(u8, entry.mime, 0) != null) return error.MimeLimit;
+            const end = used + entry.mime.len;
+            @memcpy(self.names[used..end], entry.mime);
+            self.names[end] = 0;
+            var blob: usize = 0;
+            while (blob < self.count) : (blob += 1) {
+                if (self.blobs[blob].ptr == entry.bytes.ptr and self.blobs[blob].len == entry.bytes.len) break;
+            }
+            if (blob == self.count) {
+                self.blobs[blob] = entry.bytes;
+                self.count += 1;
+            }
+            self.representations[index] = .{ .mime = self.names[used..end :0], .blob = blob };
+            used = end + 1;
+        }
+    }
+};
+
+// zig-audit: acknowledge anyerror
+// reason: Transport and local bundle errors converge to the finite protocol reply vocabulary.
+fn writeFailure(failure: anyerror) Terminal.KittyWriteStatus {
+    return switch (failure) {
+        error.StaleDataTrigger, error.NotFocused, error.StaleDataDevice => .EPERM,
+        error.ClipboardUnavailable, error.PublicationDisabled => .ENOSYS,
+        error.SourceLimit, error.SourceBudget => .EBUSY,
+        error.InvalidPublication, error.MimeLimit => .EINVAL,
+        else => .EIO,
+    };
+}
+
 test "explicit clipboard text formats prefer UTF-8 and refuse non-text" {
     var inventory: clip.Inventory = .{};
     const names = "image/png\x00text/plain\x00UTF8_STRING\x00text/plain;charset=utf-8\x00";
@@ -222,4 +303,35 @@ test "explicit clipboard text formats prefer UTF-8 and refuse non-text" {
     try std.testing.expectError(error.InvalidClipboardText, validate("a\x00b"));
     try std.testing.expectError(error.InvalidClipboardText, validate("\xff"));
     try std.testing.expect(!std.meta.eql(Destination{ .worker = 1, .epoch = 2, .field = true }, Destination{ .worker = 1, .epoch = 3, .field = true }));
+}
+
+test "prepared Kitty bundle retains opaque direct bytes and shares exact aliases" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    try std.testing.expect((try terminal.feed("\x1b]5522;type=write:id=bundle\x07")).stateChanged());
+    try terminal.beginKittyClipboardWrite(terminal.consequenceHead().?.id(), .clipboard);
+    try std.testing.expect((try terminal.feed(
+        "\x1b]5522;type=wdata:mime=YXBwbGljYXRpb24vb2N0ZXQtc3RyZWFt;AAEC/w==\x07" ++
+            "\x1b]5522;type=walias:mime=YXBwbGljYXRpb24vb2N0ZXQtc3RyZWFt;YmluYXJ5\x07" ++
+            "\x1b]5522;type=wdata:mime=dGV4dC9odG1s;PGI+eDwvYj4=\x07" ++
+            "\x1b]5522;type=wdata\x07",
+    )).stateChanged());
+    for (0..3) |_| try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+    const end = terminal.consequenceHead().?.id();
+    try std.testing.expectEqual(Terminal.KittyWriteProgress.ready, try terminal.stageKittyClipboardWrite(end));
+    var data = try terminal.takeKittyClipboardWrite(end);
+    defer data.deinit();
+    var bundle: Bundle = undefined;
+    try bundle.prepare(data.view());
+    try std.testing.expectEqual(@as(usize, 2), bundle.count);
+    try std.testing.expectEqual(@as(usize, 3), data.view().count());
+    try std.testing.expectEqualStrings("application/octet-stream", bundle.representations[0].mime);
+    try std.testing.expectEqualStrings("binary", bundle.representations[1].mime);
+    try std.testing.expectEqual(bundle.representations[0].blob, bundle.representations[1].blob);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, bundle.blobs[bundle.representations[0].blob]);
+    try std.testing.expectEqualStrings("<b>x</b>", bundle.blobs[bundle.representations[2].blob]);
+    try std.testing.expectEqual(Terminal.KittyWriteStatus.EPERM, writeFailure(error.StaleDataTrigger));
+    try std.testing.expectEqual(Terminal.KittyWriteStatus.EBUSY, writeFailure(error.SourceBudget));
+    try std.testing.expectEqual(Terminal.KittyWriteStatus.EINVAL, writeFailure(error.MimeLimit));
+    try terminal.acknowledgeKittyClipboardWrite(end, .DONE);
 }
