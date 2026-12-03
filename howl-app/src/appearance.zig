@@ -103,7 +103,8 @@ pub fn closeHover(base: c.SDL_Color) c.SDL_Color {
 /// Host-owned black/white fallback meets WCAG contrast for any opaque RGB,
 /// shared by application selected items and terminal selected text pixels.
 pub fn contrastingInk(background: c.SDL_Color) c.SDL_Color {
-    return if (luminance(background) > 0.179) rgb(0, 0, 0) else rgb(255, 255, 255);
+    const ink = colors.contrastingInk(.{ .r = background.r, .g = background.g, .b = background.b });
+    return rgb(ink.r, ink.g, ink.b);
 }
 /// Text selection has its own contrasting ink; list-active colors are not text-selection roles.
 pub fn selection(value: Palette) struct { background: c.SDL_Color, foreground: c.SDL_Color } {
@@ -111,13 +112,9 @@ pub fn selection(value: Palette) struct { background: c.SDL_Color, foreground: c
     return .{ .background = background, .foreground = contrastingInk(background) };
 }
 fn luminance(color: c.SDL_Color) f64 {
-    var result: f64 = 0;
-    for ([_]u8{ color.r, color.g, color.b }, [_]f64{ 0.2126, 0.7152, 0.0722 }) |component, weight| {
-        const channel = @as(f64, @floatFromInt(component)) / 255;
-        result += weight * (if (channel <= 0.04045) channel / 12.92 else std.math.pow(f64, (channel + 0.055) / 1.055, 2.4));
-    }
-    return result;
+    return colors.luminance(.{ .r = color.r, .g = color.g, .b = color.b });
 }
+
 test "every theme has contrasting selected text and a neutral brighter hover tint" {
     for (themes.app_ids) |id| {
         const value = try palette(id);

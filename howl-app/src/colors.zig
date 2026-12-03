@@ -156,3 +156,17 @@ test "family terminal defaults resolve completely while explicit roles override 
     try std.testing.expectEqual(try parse("#665c54"), gruvbox.cursor_text.?);
     try std.testing.expectError(error.InvalidTheme, (TerminalColors{}).resolve("slate"));
 }
+
+/// Relative luminance of the encoded application RGB colour.
+pub fn luminance(color: Terminal.Rgb) f64 {
+    var result: f64 = 0;
+    for ([_]u8{ color.r, color.g, color.b }, [_]f64{ 0.2126, 0.7152, 0.0722 }) |component, weight| {
+        const channel = @as(f64, @floatFromInt(component)) / 255;
+        result += weight * (if (channel <= 0.04045) channel / 12.92 else std.math.pow(f64, (channel + 0.055) / 1.055, 2.4));
+    }
+    return result;
+}
+/// App-selected black/white ink for opaque backgrounds.
+pub fn contrastingInk(background: Terminal.Rgb) Terminal.Rgb {
+    return if (luminance(background) > 0.179) .{ .r = 0, .g = 0, .b = 0 } else .{ .r = 255, .g = 255, .b = 255 };
+}

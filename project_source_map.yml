@@ -78,6 +78,14 @@ experimental:
     Actual private two-pane composition qualifies capture and wheel
     ownership and CPU rendering of accepted cuts; complete application
     chrome and overlay dispatch still belong to the incumbent host.
+    pane_paint.zig owns shared content damage decisions, immutable
+    command ordering and selection/cursor composition. The incumbent
+    canvas.zig uses this policy with SDL residency and submission;
+    wattle_canvas.zig provides the actual retained CPU pane backend
+    over the same accepted worker cuts, with independent resource and
+    content budgets. The Wattle pane backend is qualified separately,
+    not yet the installed complete app host. No old scratch painter
+    becomes a maintained product owner.
     SDL currently consumes immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

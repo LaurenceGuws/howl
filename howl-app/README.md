@@ -73,6 +73,25 @@ scroll and extra mouse buttons remain outside the existing semantic
 vocabulary. The bounded private two-pane witness is not the complete
 replacement host or qualification of arbitrary mixed gesture frames.
 
+The shared pane paint policy owns the exact immutable depth order, row
+damage, text blink repair, selected ink and cursor composition. Both
+the incumbent SDL canvas and the Wattle CPU pane backend use it.
+`zig build test:wattle-pane` qualifies the latter without importing
+SDL, over actual VT cuts and the real terminal worker. Each Wattle
+pane owns its immutable cut, exact atlas/image residency and bounded
+retained XRGB content. Preparation completes before the caller starts
+the window frame. Cursor and selection-only draws do not repair
+retained content. Invalidated pixels can be reconstructed from the
+held cut, without demanding a new terminal publication. A rejected
+candidate cut releases its lease; backend resource or content-budget
+failure does not terminate the canonical worker. XRGB explicitly uses
+a black matte for translucent source backgrounds, not a transparent
+window promise. A private two-pane witness now uses this actual
+backend for ordinary text, Kitty images, accepted selection and
+cursor presentation. It is not yet the full replacement host;
+GPU execution, the complete chrome/action/field/platform composition
+and the terminal performance rematch remain open.
+
 Cursor shapes follow application DECSCUSR requests: block, bar and underline.
 Appearance → “Cursor blink” selects Off (the conservative default), Application
 (follow the program's blink intent) or Always (blink any visible cursor).

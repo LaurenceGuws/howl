@@ -1,0 +1,759 @@
+//! Wattle CPU pane backend: exact immutable worker cut, retained
+//! resource residency and opaque content pixels. App paint decisions
+//! live in pane_paint; no terminal semantics or window lifetime here.
+const std = @import("std");
+const render = @import("wattle_render");
+const output = @import("howl_vt_output");
+const commands = @import("howl_vt_output_commands");
+const limits = @import("howl_vt_output_limits");
+const terminal = @import("terminal.zig");
+const selection = @import("selection.zig");
+const policy = @import("pane_paint.zig");
+const cursor_effects = @import("cursor.zig");
+
+const Snapshot = output.Snapshot;
+const Slot = struct { residency: commands.Residency, texture: render.Texture };
+
+fn rgb(color: commands.Color) render.Rgb {
+    return .{ .red = color.r, .green = color.g, .blue = color.b };
+}
+
+fn pixelView(bytes: []const u8, size: commands.Size, format: render.PixelFormat) !render.PixelView {
+    return render.PixelView.init(bytes, .{
+        .extent = .{ .width = size.width, .height = size.height },
+        .stride_bytes = @as(usize, size.width) * format.bytesPerPixel(),
+        .max_bytes = bytes.len,
+        .format = format,
+    });
+}
+
+/// One pane owns its exact cut, backend residency and retained content.
+/// The caller owns the selected renderer, which outlives all panes.
+pub const Canvas = struct {
+    allocator: std.mem.Allocator,
+    renderer: *render.Renderer,
+    max_content_bytes: usize,
+    lease: ?terminal.Frame = null,
+    owner: ?*terminal.Terminal = null,
+    selection_paint: selection.Paint = .{},
+    atlas: [2]?Slot = @splat(null),
+    images: []?Slot = &.{},
+    generation: u64 = 0,
+    pixels: []u8 = &.{},
+    size: commands.Size = .{ .width = 0, .height = 0 },
+    damage: policy.Damage = .{},
+
+    /// No allocation until the first admitted cut.
+    pub fn init(allocator: std.mem.Allocator, renderer: *render.Renderer, max_content_bytes: usize) Canvas {
+        return .{ .allocator = allocator, .renderer = renderer, .max_content_bytes = max_content_bytes };
+    }
+
+    /// Retire the live cut before its worker, then all owned render resources.
+    pub fn deinit(self: *Canvas) void {
+        if (self.lease) |lease| {
+            // zig-audit: acknowledge catch_unreachable
+            // reason: This owner holds the exact live immutable worker cut.
+            self.owner.?.releaseFrame(lease) catch unreachable;
+        }
+        self.clearResources();
+        self.allocator.free(self.pixels);
+        self.* = undefined;
+    }
+
+    /// Copy input and presentation facts from the accepted prepared cut.
+    pub fn frame(self: *const Canvas) ?@import("frame_info.zig").Info {
+        if (self.lease) |*lease| return @import("frame_info.zig").Info.fromSnapshot(&lease.snapshot, lease.presentation_generation, lease.serial);
+        return null;
+    }
+
+    /// Adopt a new immutable cut before the window frame begins.
+    /// A backend failure never leaves a candidate cut pinned or accepted.
+    pub fn update(self: *Canvas, owner: *terminal.Terminal) !void {
+        if (self.owner != null and self.owner != owner) return error.WrongTerminal;
+        const cut = (try owner.replaceFrame(if (self.lease) |*previous| previous else null, &self.selection_paint)) orelse return;
+        self.lease = null;
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Candidate ownership transfers from this worker exactly once.
+        errdefer owner.releaseFrame(cut) catch unreachable;
+        try self.prepareCut(cut.presentation_generation, &cut.snapshot);
+        self.owner = owner;
+        self.lease = cut;
+    }
+
+    /// Paint a previously prepared cut in physical pixels. The caller
+    /// supplies the clipped physical pane and a live frame of this renderer.
+    /// All resource preparation must finish before that frame begins.
+    pub fn draw(self: *const Canvas, root: render.Canvas, pane: render.Rect, cursor: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
+        const cut = if (self.lease) |*lease| &lease.snapshot else return;
+        try self.drawCut(root, pane, cut, cursor, outline_pixels, motion);
+    }
+
+    /// Rebuild invalidated backend pixels from the exact held cut,
+    /// without asking the worker for another publication.
+    pub fn prepare(self: *Canvas) !void {
+        const cut = if (self.lease) |*lease| lease else return;
+        try self.prepareCut(cut.presentation_generation, &cut.snapshot);
+    }
+
+    /// Force the next accepted cut to reconstruct its retained content.
+    pub fn invalidateContent(self: *Canvas) void {
+        self.damage.invalidate();
+    }
+
+    fn retire(self: *Canvas, slot: *?Slot) void {
+        if (slot.*) |prior| {
+            // zig-audit: acknowledge catch_unreachable
+            // reason: The renderer outlives all pane resources; this exact slot owns its texture.
+            self.renderer.destroyTexture(prior.texture) catch unreachable;
+            slot.* = null;
+        }
+    }
+
+    fn clearResources(self: *Canvas) void {
+        for (&self.atlas) |*slot| self.retire(slot);
+        for (self.images) |*slot| self.retire(slot);
+        self.allocator.free(self.images);
+        self.images = &.{};
+        self.invalidateContent();
+    }
+
+    fn upload(self: *Canvas, slot: *?Slot, residency: commands.Residency, bytes: []const u8) !void {
+        try residency.resource.validate();
+        if (slot.*) |old| if (std.meta.eql(old.residency.resource, residency.resource)) {
+            if (!std.meta.eql(old.residency, residency)) return error.InvalidResidency;
+            return;
+        };
+        const format: render.PixelFormat = if (residency.format == .alpha8) .alpha8 else .rgba8;
+        const texture = try self.renderer.createTexture(try pixelView(bytes, residency.size, format));
+        self.retire(slot);
+        slot.* = .{ .residency = residency, .texture = texture };
+    }
+
+    fn syncResources(self: *Canvas, generation: u64, snapshot: *const Snapshot) !void {
+        try policy.validateResources(snapshot);
+        if (self.generation != generation) {
+            self.clearResources();
+            self.generation = generation;
+        }
+        const needed = snapshot.graphics.images.len;
+        if (needed > self.images.len) {
+            const previous = self.images.len;
+            self.images = try self.allocator.realloc(self.images, needed);
+            @memset(self.images[previous..], null);
+        }
+        if (self.atlas[1]) |old| {
+            if (snapshot.color_resource == null or !std.meta.eql(old.residency.resource, snapshot.color_resource.?)) self.retire(&self.atlas[1]);
+        }
+        for (self.images, 0..) |*slot, index| {
+            const existing = slot.* orelse continue;
+            if (index >= needed or !std.meta.eql(existing.residency.resource, snapshot.graphics.images[index].resource)) self.retire(slot);
+        }
+        if (needed == 0) {
+            self.allocator.free(self.images);
+            self.images = &.{};
+        }
+        try self.upload(&self.atlas[0], .{ .resource = snapshot.resource, .format = .alpha8, .size = .{ .width = snapshot.atlas_width, .height = snapshot.atlas_height } }, snapshot.atlas_pixels);
+        if (snapshot.color_resource) |ref| try self.upload(&self.atlas[1], .{ .resource = ref, .format = .rgba8, .size = .{ .width = snapshot.color_atlas_width, .height = snapshot.color_atlas_height } }, snapshot.color_atlas_pixels);
+        for (snapshot.graphics.images, 0..) |image, i| try self.upload(&self.images[i], .{ .resource = image.resource, .format = .rgba8, .size = image.size }, image.pixels);
+    }
+
+    fn lookup(self: *const Canvas, view: commands.ResourceView) !render.Texture {
+        try commands.validateResourceView(view);
+        const id = try view.resource.resource.identity();
+        const slot = if (id < limits.first_image_resource) self.atlas[@intCast(id - 1)] else blk: {
+            const index = id - limits.first_image_resource;
+            if (index >= self.images.len) return error.MissingTexture;
+            break :blk self.images[@intCast(index)];
+        };
+        const live = slot orelse return error.MissingTexture;
+        if (!std.meta.eql(live.residency, commands.Residency{ .resource = view.resource, .format = view.format, .size = view.size })) return error.StaleTexture;
+        return live.texture;
+    }
+
+    fn prepareCut(self: *Canvas, generation: u64, snapshot: *const Snapshot) !void {
+        if (snapshot.rows == 0 or snapshot.rows > limits.maximum_rows or snapshot.cols == 0 or snapshot.cols > limits.maximum_columns or
+            snapshot.cell_width == 0 or snapshot.cell_height == 0 or snapshot.surface.width != @as(u32, snapshot.cols) * snapshot.cell_width or
+            snapshot.surface.height != @as(u32, snapshot.rows) * snapshot.cell_height) return error.InvalidLattice;
+        const bytes = try std.math.mul(usize, @as(usize, snapshot.surface.width) * 4, snapshot.surface.height);
+        if (bytes > self.max_content_bytes) return error.ContentBudget;
+        errdefer self.damage.invalidate();
+        try self.syncResources(generation, snapshot);
+        if (!std.meta.eql(self.size, snapshot.surface)) {
+            self.pixels = try self.allocator.realloc(self.pixels, bytes);
+            self.size = snapshot.surface;
+            self.damage.invalidate();
+        }
+        if (!self.damage.needsRepair(snapshot)) return;
+        const target = try render.Target.init(self.pixels, .{
+            .width_px = self.size.width,
+            .height_px = self.size.height,
+            .stride_bytes = @as(usize, self.size.width) * 4,
+            .max_bytes = self.max_content_bytes,
+        });
+        const drawing = try self.renderer.begin(target, null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: This scope owns the exclusive frame until successful end.
+        errdefer drawing.abort() catch unreachable;
+        try self.damage.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
+        try drawing.end();
+    }
+
+    fn drawCut(self: *const Canvas, root: render.Canvas, pane: render.Rect, snapshot: *const Snapshot, mode: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
+        if (outline_pixels == 0 or outline_pixels > 16) return error.InvalidOutline;
+        if (self.damage.needsRepair(snapshot) or !std.meta.eql(self.size, snapshot.surface)) return error.UnpreparedContent;
+        try root.validateOwner(self.renderer);
+        const canvas = try root.child(pane);
+        try canvas.drawImage(try pixelView(self.pixels, self.size, .xrgb8888), .{ .destination = .{
+            .x = 0,
+            .y = 0,
+            .width = @floatFromInt(self.size.width),
+            .height = @floatFromInt(self.size.height),
+        }, .filter = .nearest });
+        const sink: Sink = .{ .owner = self, .canvas = canvas };
+        try policy.selected(sink, snapshot, &self.selection_paint);
+        try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
+    }
+};
+
+const Sink = struct {
+    owner: *const Canvas,
+    canvas: render.Canvas,
+    // Requested pane origin relative to a possibly narrower repair clip.
+    x: i32 = 0,
+    y: i32 = 0,
+    narrow_width: ?u16 = null,
+
+    fn rect(self: Sink, value: commands.Rect, row: i32) !render.Rect {
+        return .{
+            .x = try std.math.add(i32, value.x, self.x),
+            .y = std.math.cast(i32, @as(i64, value.y) + self.y + row) orelse return error.ArithmeticOverflow,
+            .width = value.width,
+            .height = value.height,
+        };
+    }
+
+    /// Solid coverage, including translucent selection/ghosts, uses
+    /// Wattle's single encoded-domain source-over implementation.
+    pub fn fill(self: Sink, value: commands.Rect, color: commands.Color) !void {
+        const bounds = try self.rect(value, 0);
+        if (color.a == 255) try self.canvas.fillRect(bounds, rgb(color)) else try self.canvas.roundedRect(render.FractionalRect.fromRect(bounds), .{
+            .radius = 0,
+            .color = rgb(color),
+            .opacity = color.a,
+        });
+    }
+
+    /// Translate the original destination and clip without resampling a
+    /// clipped subrectangle. Atlas alpha stays alpha8, intrinsic RGB stays RGBA.
+    pub fn emit(self: Sink, row: i32, command: commands.Command) !void {
+        if (self.narrow_width) |width| {
+            const ink = switch (command) {
+                .solid => |solid| solid.rect,
+                .alpha_mask => |mask| mask.destination,
+                .rgba => |image| image.destination,
+            };
+            const left = @as(i64, ink.x) + self.x;
+            if (left >= width or left + ink.width <= 0) return;
+        }
+        switch (command) {
+            .solid => |solid| {
+                var shifted = solid.rect;
+                shifted.y = try std.math.add(i32, shifted.y, row);
+                try self.fill(shifted, solid.color);
+            },
+            .alpha_mask => |mask| try self.sample(row, mask.destination, mask.clip, mask.resource, mask.color),
+            .rgba => |image| try self.sample(row, image.destination, image.clip, image.resource, null),
+        }
+    }
+
+    fn sample(self: Sink, row: i32, destination: commands.Rect, clip: commands.Rect, view: commands.ResourceView, tint: ?commands.Color) !void {
+        const texture = try self.owner.lookup(view);
+        const visible = try self.canvas.child(try self.rect(clip, row));
+        const local: render.Rect = .{
+            .x = try std.math.sub(i32, destination.x, clip.x),
+            .y = try std.math.sub(i32, destination.y, clip.y),
+            .width = destination.width,
+            .height = destination.height,
+        };
+        const options: render.Sample = .{
+            .destination = render.FractionalRect.fromRect(local),
+            .source = if (view.source) |src| .{ .x = src.x, .y = src.y, .width = src.width, .height = src.height } else null,
+            .filter = .nearest,
+            .opacity = if (tint) |color| color.a else 255,
+        };
+        if (tint) |color| try visible.drawTextureMask(texture, options, rgb(color)) else try visible.drawTexture(texture, options);
+    }
+};
+
+const Repair = struct {
+    owner: *const Canvas,
+    canvas: render.Canvas,
+    snapshot: *const Snapshot,
+
+    /// Rebuild an admitted complete or damaged region. XRGB uses an
+    /// explicit black matte for translucent source backgrounds.
+    pub fn repairRange(self: Repair, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) !void {
+        var sink: Sink = .{ .owner = self.owner, .canvas = self.canvas };
+        if (region) |clip| {
+            sink.canvas = try self.canvas.child(.{ .x = clip.x, .y = clip.y, .width = clip.width, .height = clip.height });
+            sink.x = -clip.x;
+            sink.y = -clip.y;
+            if (narrow) sink.narrow_width = clip.width;
+        }
+        if (clear) try sink.canvas.fill(.{ .red = 0, .green = 0, .blue = 0 });
+        try policy.content(sink, self.snapshot, first, end, false);
+    }
+};
+
+fn testRenderer(allocator: std.mem.Allocator, budget: usize) !*render.Renderer {
+    return render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
+        .max_textures = 2 * (limits.maximum_output_resources + 1),
+        .max_texture_bytes = budget,
+        .max_total_texture_bytes = budget,
+    } });
+}
+
+fn testTarget(bytes: []u8, size: commands.Size) !render.Target {
+    return render.Target.init(bytes, .{ .width_px = size.width, .height_px = size.height, .stride_bytes = @as(usize, size.width) * 4, .max_bytes = bytes.len });
+}
+
+fn testDraw(canvas: *Canvas, bytes: []u8, snapshot: *const Snapshot, mode: policy.CursorDisplay, motion: ?cursor_effects.Visual) !void {
+    const frame = try canvas.renderer.begin(try testTarget(bytes, snapshot.surface), null);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This test owns exactly this frame until end.
+    errdefer frame.abort() catch unreachable;
+    try canvas.drawCut(try frame.canvas(), .{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height }, snapshot, mode, 1, motion);
+    try frame.end();
+}
+
+test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
+    const a = std.testing.allocator;
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
+    defer font.deinit();
+    const owner = try output.Terminal.initConfig(a, font, .{ .history_capacity = 8 });
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Every loop scope releases its exact immutable cut.
+    defer owner.deinit() catch unreachable;
+    try owner.resize(4, 10);
+    const renderer = try testRenderer(a, 32 * 1024 * 1024);
+    defer renderer.deinit();
+    var retained = Canvas.init(a, renderer, 4 * 1024 * 1024);
+    defer retained.deinit();
+    var reference = Canvas.init(a, renderer, 4 * 1024 * 1024);
+    defer reference.deinit();
+    const cuts = [_][]const u8{
+        "alpha\r\nbeta\r\ngamma",
+        "\x1b[2;2H\x1b[31;44mZ",
+        "\x1b[4;1H\x1b[0mrow4",
+        "\x1b[2;1H\x1b[2Knew",
+        "\x1b[4;1H\nscroll",
+        "",
+        "\x1b[?1049h\x1b[H\x1b[32mALT",
+        "\x1b[?1049l",
+        "\x1b[2J\x1b[Hfinal",
+        "\x1b[1;3Ha",
+        "\x1b[1;4Hn",
+        "\x1b[2;1H界🙂e\u{0301}X",
+        "\x1b[2;9H界",
+        "\x1b[2;9He\u{0301}",
+        "\x1b[2;3H\x1b_Ga=T,i=3,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\",
+        "\x1b_Ga=d,d=I,i=3,q=2;\x1b\\",
+    };
+    for (cuts, 0..) |bytes, index| {
+        if (index == 5) owner.selectHistoryOffset(1);
+        if (index == 6) {
+            owner.selectHistoryOffset(0);
+            try owner.resize(5, 12);
+        }
+        if (index == 10) {
+            try owner.feed("\x1b[1;5Ha");
+            try owner.flush();
+        }
+        try owner.feed(bytes);
+        try owner.flush();
+        const cut = try owner.hold();
+        // zig-audit: acknowledge catch_unreachable
+        // reason: This iteration exclusively owns this exact lease.
+        defer owner.release(cut) catch unreachable;
+        const snap = &cut.snapshot;
+        if (index == 10) try std.testing.expect(snap.content_revision > retained.damage.content_revision.? + 1);
+        if (index == 14) try std.testing.expectEqual(@as(usize, 1), snap.graphics.images.len);
+        if (index == 15) try std.testing.expectEqual(@as(usize, 0), snap.graphics.images.len);
+        if (index == 3) retained.clearResources();
+        try retained.prepareCut(1, snap);
+        reference.invalidateContent();
+        try reference.prepareCut(1, snap);
+        try std.testing.expectEqualSlices(u8, reference.pixels, retained.pixels);
+        const pixels = try a.alloc(u8, retained.pixels.len);
+        defer a.free(pixels);
+        const other = try a.alloc(u8, retained.pixels.len);
+        defer a.free(other);
+        retained.selection_paint = .{ .rows = snap.rows };
+        retained.selection_paint.add(0, 0, 1);
+        reference.selection_paint = retained.selection_paint;
+        const usage = renderer.usage();
+        const revision = retained.damage.content_revision;
+        for ([_]policy.CursorDisplay{ .hidden, .shown, .outline }) |mode| {
+            try testDraw(&retained, pixels, snap, mode, null);
+            try testDraw(&reference, other, snap, mode, null);
+            try std.testing.expectEqualSlices(u8, other, pixels);
+            try std.testing.expectEqual(usage, renderer.usage());
+            try std.testing.expectEqual(revision, retained.damage.content_revision);
+        }
+    }
+}
+
+fn fixtureSolid(x: i32, y: i32, w: u16, h: u16, color: commands.Color) commands.Command {
+    return .{ .solid = .{ .rect = .{ .x = x, .y = y, .width = w, .height = h }, .color = color } };
+}
+
+fn fixtureImage(x: i32, y: i32, w: u16, h: u16, resource: commands.ResourceRef) commands.Command {
+    const bounds: commands.Rect = .{ .x = x, .y = y, .width = w, .height = h };
+    return .{ .rgba = .{ .destination = bounds, .clip = bounds, .resource = .{ .resource = resource, .format = .rgba8, .size = .{ .width = 1, .height = 1 } } } };
+}
+
+fn fixtureSnapshot() Snapshot {
+    return .{
+        .rows = 2,
+        .cols = 4,
+        .cell_width = 10,
+        .cell_height = 10,
+        .surface = .{ .width = 40, .height = 20 },
+        .glyphs = @splat(&.{}),
+        .backgrounds = @splat(&.{}),
+        .decorations = @splat(&.{}),
+        .background = fixtureSolid(0, 0, 40, 20, .{ .r = 10, .g = 20, .b = 30, .a = 255 }),
+        .cursor = null,
+        .cursor_shape = null,
+        .cursor_text_color = null,
+        .cursor_ink = &.{},
+        .atlas_pixels = &.{255},
+        .atlas_width = 1,
+        .atlas_height = 1,
+        .resource = .{ .resource = @fromBackingInt(1), .generation = @fromBackingInt(1) },
+        .content_revision = 1,
+        .visual_context = 1,
+    };
+}
+
+fn expectPixel(bytes: []const u8, size: commands.Size, x: usize, y: usize, value: u32) !void {
+    const at = (y * size.width + x) * 4;
+    try std.testing.expectEqual(value, std.mem.readInt(u32, bytes[at..][0..4], @import("builtin").target.cpu.arch.endian()));
+}
+
+test "Wattle independent pixels prove depth order selection ink cursor and clipped pane" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4 * 1024 * 1024);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 4096);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    const blue: commands.Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const cyan: commands.Color = .{ .r = 0, .g = 255, .b = 255, .a = 255 };
+    const yellow: commands.Color = .{ .r = 255, .g = 255, .b = 0, .a = 255 };
+    snap.backgrounds[0] = &.{ fixtureSolid(0, 0, 8, 10, blue), fixtureSolid(10, 0, 10, 10, blue) };
+    snap.decorations[0] = &.{fixtureSolid(12, 0, 2, 10, cyan)};
+    const color_ref: commands.ResourceRef = .{ .resource = @fromBackingInt(2), .generation = @fromBackingInt(1) };
+    snap.color_resource = color_ref;
+    snap.color_atlas_width = 1;
+    snap.color_atlas_height = 1;
+    snap.color_atlas_pixels = &.{ 220, 30, 100, 255 };
+    const alpha: commands.Command = .{ .alpha_mask = .{
+        .destination = .{ .x = 11, .y = 1, .width = 2, .height = 4 },
+        .clip = .{ .x = 10, .y = 0, .width = 10, .height = 10 },
+        .resource = .{ .resource = snap.resource, .format = .alpha8, .size = .{ .width = 1, .height = 1 } },
+        .color = yellow,
+        .cursor_component = true,
+    } };
+    snap.glyphs[0] = &.{ alpha, fixtureSolid(20, 0, 10, 10, yellow), fixtureImage(15, 1, 3, 4, color_ref) };
+    const refs = [_]commands.ResourceRef{
+        .{ .resource = @fromBackingInt(3), .generation = @fromBackingInt(1) },
+        .{ .resource = @fromBackingInt(4), .generation = @fromBackingInt(1) },
+        .{ .resource = @fromBackingInt(5), .generation = @fromBackingInt(1) },
+    };
+    const image_type = @TypeOf(snap.graphics.images[0]);
+    const images = [_]image_type{
+        .{ .resource = refs[0], .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 255, 0, 0, 255 } },
+        .{ .resource = refs[1], .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 0, 255, 0, 255 } },
+        .{ .resource = refs[2], .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 255, 255, 255, 255 } },
+    };
+    snap.graphics = .{
+        .images = &images,
+        .deep = &.{fixtureImage(0, 0, 10, 10, refs[0])},
+        .negative = &.{fixtureImage(10, 0, 10, 10, refs[1])},
+        .positive = &.{fixtureImage(20, 0, 10, 10, refs[2])},
+    };
+    snap.cursor_cell = .{ .x = 10, .y = 0, .width = 10, .height = 10 };
+    snap.cursor_shape = .block;
+    snap.cursor_text_color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    snap.cursor = fixtureSolid(10, 0, 10, 10, .{ .r = 230, .g = 40, .b = 70, .a = 255 });
+    try pane.prepareCut(1, &snap);
+    var pixels: [40 * 20 * 4]u8 = undefined;
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 5, 5, 0x000000ff);
+    try expectPixel(&pixels, snap.surface, 9, 5, 0x00ff0000);
+    try expectPixel(&pixels, snap.surface, 11, 2, 0x00ffff00);
+    try expectPixel(&pixels, snap.surface, 13, 2, 0x0000ffff);
+    try expectPixel(&pixels, snap.surface, 15, 2, 0x00dc1e64);
+    try expectPixel(&pixels, snap.surface, 18, 5, 0x0000ff00);
+    try expectPixel(&pixels, snap.surface, 25, 5, 0x00ffffff);
+    try expectPixel(&pixels, snap.surface, 35, 5, 0x000a141e);
+    pane.selection_paint = .{ .rows = 2 };
+    pane.selection_paint.add(0, 1, 1);
+    snap.selection_background = .{ .r = 80, .g = 100, .b = 140 };
+    snap.selection_foreground = .{ .r = 240, .g = 241, .b = 242 };
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 11, 2, 0x00f0f1f2);
+    try expectPixel(&pixels, snap.surface, 15, 2, 0x00dc1e64);
+    try expectPixel(&pixels, snap.surface, 19, 8, 0x0050648c);
+    try testDraw(&pane, &pixels, &snap, .outline, null);
+    try expectPixel(&pixels, snap.surface, 10, 5, 0x00e62846);
+    try expectPixel(&pixels, snap.surface, 19, 8, 0x00e62846);
+    try expectPixel(&pixels, snap.surface, 18, 8, 0x0050648c);
+    var visual: cursor_effects.Visual = .{ .rect = .{ .x = 10, .y = 0, .width = 10, .height = 10 }, .ghost_count = 1, .stretch = .{ 0, 0 } };
+    visual.ghosts[0] = .{ .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 }, .alpha = 128 };
+    try testDraw(&pane, &pixels, &snap, .shown, visual);
+    try expectPixel(&pixels, snap.surface, 11, 2, 0x00ffffff);
+    try expectPixel(&pixels, snap.surface, 15, 2, 0x00dc1e64);
+    try expectPixel(&pixels, snap.surface, 18, 8, 0x00e62846);
+    // Independent alpha arithmetic: ghost over opaque blue.
+    try expectPixel(&pixels, snap.surface, 5, 5, 0x007314a2);
+    try std.testing.expectEqual(@as(u32, 5), renderer.usage().textures);
+    snap.graphics = .{};
+    snap.content_revision = 2;
+    snap.visual_context = 2;
+    try pane.prepareCut(1, &snap);
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 25, 5, 0x00ffff00);
+    try std.testing.expectEqual(@as(u32, 2), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, 0), pane.images.len);
+    // Explicit clip and foreign renderer admission; no writes outside.
+    @memset(&pixels, 0x55);
+    const foreign = try testRenderer(a, 4096);
+    defer foreign.deinit();
+    const wrong = try foreign.begin(try testTarget(&pixels, snap.surface), null);
+    try std.testing.expectError(error.WrongOwner, pane.drawCut(try wrong.canvas(), .{ .x = 5, .y = 5, .width = 20, .height = 10 }, &snap, .hidden, 1, null));
+    try wrong.end();
+    for (pixels) |value| try std.testing.expectEqual(@as(u8, 0x55), value);
+    const drawing = try renderer.begin(try testTarget(&pixels, snap.surface), null);
+    try pane.drawCut(try drawing.canvas(), .{ .x = 5, .y = 5, .width = 20, .height = 10 }, &snap, .hidden, 1, null);
+    try drawing.end();
+    try expectPixel(&pixels, snap.surface, 4, 5, 0x55555555);
+    try expectPixel(&pixels, snap.surface, 25, 5, 0x55555555);
+    try expectPixel(&pixels, snap.surface, 10, 10, 0x000000ff);
+}
+
+test "Wattle translucent repair and text blink phase reconstruct without accumulated ink" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4096);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 4096);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    snap.background = fixtureSolid(0, 0, 40, 20, .{ .r = 100, .g = 80, .b = 60, .a = 128 });
+    const bright: commands.Color = .{ .r = 240, .g = 120, .b = 20, .a = 255 };
+    snap.glyphs[0] = &.{fixtureSolid(0, 0, 5, 10, bright)};
+    try pane.prepareCut(1, &snap);
+    try expectPixel(pane.pixels, snap.surface, 2, 2, 0x00f07814);
+    try expectPixel(pane.pixels, snap.surface, 8, 2, 0x0032281e);
+    snap.glyphs[0] = &.{};
+    snap.content_revision += 1;
+    snap.row_generations[0] += 1;
+    snap.row_damage[0] = .{ .first = 0, .after = 5 };
+    try pane.prepareCut(1, &snap);
+    try expectPixel(pane.pixels, snap.surface, 2, 2, 0x0032281e);
+    try expectPixel(pane.pixels, snap.surface, 8, 2, 0x0032281e);
+    var blink = fixtureSolid(0, 0, 5, 10, bright);
+    blink.solid.blink = true;
+    snap.glyphs[0] = &.{blink};
+    snap.content_revision += 1;
+    snap.row_generations[0] += 1;
+    snap.text_blink_rows[0] = true;
+    try pane.prepareCut(1, &snap);
+    try expectPixel(pane.pixels, snap.surface, 2, 2, 0x00f07814);
+    const revision = pane.damage.content_revision;
+    const textures = renderer.usage();
+    for ([_]bool{ false, true, false, true }) |phase| {
+        snap.text_blink_visible = phase;
+        try pane.prepareCut(1, &snap);
+        try expectPixel(pane.pixels, snap.surface, 2, 2, if (phase) 0x00f07814 else 0x0032281e);
+        try std.testing.expectEqual(revision, pane.damage.content_revision);
+        try std.testing.expectEqual(textures, renderer.usage());
+    }
+}
+
+test "Wattle rejected resources and content budgets invalidate repairs and recover without stale draws" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4096);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 1);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    try std.testing.expectError(error.ContentBudget, pane.prepareCut(1, &snap));
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, 0), pane.pixels.len);
+    pane.max_content_bytes = 4096;
+    try pane.prepareCut(1, &snap);
+    const old = pane.atlas[0].?.texture;
+    snap.resource.generation = @fromBackingInt(2);
+    snap.atlas_width = 2048;
+    snap.atlas_height = 2048;
+    try std.testing.expectError(error.SourceTooLarge, pane.prepareCut(1, &snap));
+    try std.testing.expectEqual(old, pane.atlas[0].?.texture);
+    try std.testing.expect(pane.damage.content_revision == null);
+    const too_large: [65 * 65]u8 = @splat(255);
+    snap.atlas_width = 65;
+    snap.atlas_height = 65;
+    snap.atlas_pixels = &too_large;
+    try std.testing.expectError(error.TextureBudget, pane.prepareCut(1, &snap));
+    try std.testing.expectEqual(old, pane.atlas[0].?.texture);
+    snap.atlas_width = 1;
+    snap.atlas_height = 1;
+    snap.atlas_pixels = &.{255};
+    var pixels: [40 * 20 * 4]u8 = @splat(0x55);
+    try std.testing.expectError(error.UnpreparedContent, testDraw(&pane, &pixels, &snap, .hidden, null));
+    for (pixels) |byte| try std.testing.expectEqual(@as(u8, 0x55), byte);
+    try pane.prepareCut(2, &snap);
+    try std.testing.expectEqual(@as(u64, 2), pane.generation);
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 2, 2, 0x000a141e);
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+}
+
+test "Wattle actual worker survives backend budget refusal and retries a new accepted cut" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command = "stty -echo; printf 'HELLO\\033]0;READY\\007'; read line; printf 'WORLD\\033]0;CONTINUED\\007'; sleep 30",
+        .rows = 4,
+        .columns = 20,
+    }, .{
+        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
+        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
+        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
+        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
+        .shaped_capacity = 128,
+        .raster_bytes = 256 * 256,
+    }, null, true);
+    defer owner.destroy();
+    const renderer = try testRenderer(a, 4 * 1024 * 1024);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 1);
+    defer pane.deinit();
+    const Wait = struct {
+        fn title(t: *terminal.Terminal, io: std.Io, expected: []const u8) !u64 {
+            for (0..5000) |_| {
+                const status = t.snapshot();
+                if (status.failure) |failure| return failure;
+                if (status.presentation_failure) |failure| return failure;
+                if (std.mem.eql(u8, status.title[0..status.title_len], expected)) return status.revision;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+    const ready = try Wait.title(owner, threaded.io(), "READY");
+    try std.testing.expect(ready != 0);
+    owner.requestFrame();
+    var refused = false;
+    for (0..5000) |_| {
+        pane.update(owner) catch |failure| {
+            try std.testing.expectEqual(error.ContentBudget, failure);
+            refused = true;
+            break;
+        };
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(refused and pane.frame() == null and pane.lease == null);
+    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+    const continued = try Wait.title(owner, threaded.io(), "CONTINUED");
+    try std.testing.expect(continued > ready);
+    pane.max_content_bytes = 4 * 1024 * 1024;
+    owner.requestFrame();
+    for (0..5000) |_| {
+        try pane.update(owner);
+        if (pane.frame()) |info| {
+            if (info.terminal_revision >= continued) break;
+            owner.requestFrame();
+        }
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    const info = pane.frame() orelse return error.MissingFrame;
+    try std.testing.expect(info.terminal_revision >= continued);
+    const bytes = try a.alloc(u8, pane.pixels.len);
+    defer a.free(bytes);
+    const original = try a.dupe(u8, pane.pixels);
+    defer a.free(original);
+    const usage = renderer.usage();
+    const target = try renderer.begin(try testTarget(bytes, info.surface), null);
+    try pane.draw(try target.canvas(), .{ .x = 0, .y = 0, .width = info.surface.width, .height = info.surface.height }, .hidden, 1, null);
+    try target.end();
+    try std.testing.expectEqualSlices(u8, original, bytes);
+    pane.invalidateContent();
+    try pane.prepare();
+    try std.testing.expectEqual(info, pane.frame().?);
+    try std.testing.expectEqualSlices(u8, original, pane.pixels);
+    try std.testing.expectEqual(usage, renderer.usage());
+    try std.testing.expect(owner.snapshot().failure == null);
+}
+
+test "Wattle full canonical image inventory retires stale high identities without disturbing atlas" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4096);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 4096);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    try pane.prepareCut(1, &snap);
+    const atlas = pane.atlas[0].?.texture;
+    const count = limits.maximum_output_images;
+    const image_type = @TypeOf(snap.graphics.images[0]);
+    var images: [count]image_type = undefined;
+    var pixels: [count][4]u8 = undefined;
+    for (&images, &pixels, 0..) |*image, *bytes, i| {
+        bytes.* = .{ @intCast(i), 30, 80, 255 };
+        image.* = .{
+            .resource = .{ .resource = try commands.ResourceId.init(limits.first_image_resource + i), .generation = @fromBackingInt(1) },
+            .size = .{ .width = 1, .height = 1 },
+            .pixels = bytes,
+        };
+    }
+    const last: commands.ResourceView = .{ .resource = images[count - 1].resource, .size = .{ .width = 1, .height = 1 }, .format = .rgba8 };
+    snap.graphics.images = &images;
+    snap.graphics.positive = &.{fixtureImage(20, 0, 10, 10, last.resource)};
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectEqual(@as(u32, count + 1), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, count), pane.images.len);
+    try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+    const old_high = try pane.lookup(last);
+    try expectPixel(pane.pixels, snap.surface, 25, 5, 0x00ff1e50);
+    snap.graphics.images = images[0..2];
+    snap.graphics.positive = &.{};
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectError(error.MissingTexture, pane.lookup(last));
+    try std.testing.expectEqual(@as(u32, 3), renderer.usage().textures);
+    try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+    try expectPixel(pane.pixels, snap.surface, 25, 5, 0x000a141e);
+    images[count - 1].resource.generation = @fromBackingInt(2);
+    snap.graphics.images = &images;
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectError(error.StaleTexture, pane.lookup(last));
+    var current = last;
+    current.resource = images[count - 1].resource;
+    try std.testing.expect(!std.meta.eql(old_high, try pane.lookup(current)));
+    snap.graphics = .{};
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectEqual(@as(usize, 0), pane.images.len);
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+    try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+}

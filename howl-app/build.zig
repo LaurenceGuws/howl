@@ -119,6 +119,15 @@ pub fn build(b: *std.Build) void {
     const wattle_input_run = b.addRunArtifact(wattle_input_tests);
     b.step("test:wattle-input", "Prove actual Wattle facts at the shared keyboard boundary").dependOn(&wattle_input_run.step);
     test_step.dependOn(&wattle_input_run.step);
+    const render = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"render"}), .@"renderer-backends" = .cpu });
+    const pane_proof = b.createModule(.{ .root_source_file = b.path("src/wattle_canvas.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text" }) |name|
+        pane_proof.addImport(name, root.import_table.get(name).?);
+    pane_proof.addImport("wattle_render", render.module("wattle_render"));
+    const pane_tests = b.addTest(.{ .name = "howl-wattle-pane", .root_module = pane_proof, .use_llvm = true, .use_lld = false });
+    const pane_run = b.addRunArtifact(pane_tests);
+    b.step("test:wattle-pane", "Prove the retained Wattle pane backend over actual VT cuts").dependOn(&pane_run.step);
+    test_step.dependOn(&pane_run.step);
     const check = b.step("check", "Compile the direct Zig SDL app and its proofs");
     check.dependOn(&app.step);
     check.dependOn(&tests.step);
@@ -126,6 +135,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&worker_tests.step);
     check.dependOn(&input_tests.step);
     check.dependOn(&wattle_input_tests.step);
+    check.dependOn(&pane_tests.step);
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));

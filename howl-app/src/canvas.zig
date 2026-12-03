@@ -1,7 +1,7 @@
 //! Retains content pixels and paints the cursor from complete immutable frames.
 const std = @import("std");
 const c = @import("desktop");
-const appearance = @import("appearance.zig");
+const paint = @import("pane_paint.zig");
 const Rgb = @import("howl_vt").Terminal.Rgb;
 const app_presentation = @import("presentation.zig");
 const terminal = @import("terminal.zig");
@@ -13,7 +13,7 @@ const output_limits = @import("howl_vt_output_limits");
 const drawing = @import("pixels.zig");
 
 /// Host focus/blink composition over one immutable cursor frame.
-pub const CursorDisplay = enum { shown, hidden, outline };
+pub const CursorDisplay = paint.CursorDisplay;
 
 // One alpha atlas, one optional colour atlas, and VT's bounded image resources.
 const resource_limit = output_limits.maximum_output_resources;
@@ -116,12 +116,7 @@ pub const Canvas = struct {
     converted: std.ArrayList(u8) = .empty,
     generation: u64 = 0,
     content: ?*c.SDL_Texture = null,
-    content_revision: ?u64 = null,
-    text_blink_visible: ?bool = null,
-    visual_context: ?u64 = null,
-    row_origin: u16 = 0,
-    row_count: u16 = 0,
-    row_generations: [output_limits.maximum_rows]u64 = @splat(0),
+    damage: paint.Damage = .{},
     content_size: output_commands.Size = .{ .width = 1, .height = 1 },
 
     /// Creates an empty backend resource owner with no canonical or frame authority.
@@ -217,13 +212,7 @@ pub const Canvas = struct {
         presentation_generation: u64,
         snapshot: *const @import("howl_vt_output").Snapshot,
     ) !void {
-        if (snapshot.graphics.images.len > output_limits.maximum_output_images) return error.ResourceLimit;
-        if (@backingInt(snapshot.resource.resource) != 1) return error.InvalidResidency;
-        if (snapshot.color_resource) |resource|
-            if (@backingInt(resource.resource) != 2) return error.InvalidResidency;
-        for (snapshot.graphics.images, 0..) |image, index|
-            if (@backingInt(image.resource.resource) != output_limits.first_image_resource + index)
-                return error.InvalidResidency;
+        try paint.validateResources(snapshot);
         if (self.generation != presentation_generation) {
             self.clearTextures();
             self.generation = presentation_generation;
@@ -304,295 +293,86 @@ pub const Canvas = struct {
             self.content_size = snapshot.surface;
         }
         const target = self.content.?;
-        if (self.content_revision != snapshot.content_revision) {
+        if (self.damage.needsRepair(snapshot)) {
             const previous_target = c.SDL_GetRenderTarget(renderer);
             if (!c.SDL_SetRenderTarget(renderer, target)) return error.SDLTexture;
             // zig-audit: acknowledge discard
-            // reason: Best-effort restoration keeps the original backend failure.
+            // reason: Restore the original target while preserving the actual paint error.
             errdefer _ = c.SDL_SetRenderTarget(renderer, previous_target);
-            const target_pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-            const full = self.content_revision == null or self.visual_context != snapshot.visual_context or self.row_origin != snapshot.row_origin or self.row_count != snapshot.rows or
-                (self.text_blink_visible != null and self.text_blink_visible.? != snapshot.text_blink_visible);
-            if (full) {
-                if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0) or !c.SDL_RenderClear(renderer)) return error.SDLTexture;
-                try self.drawSnapshot(renderer, geometry, target_pane, snapshot, 0, snapshot.rows, false, null);
-            } else {
-                // A damage band describes only one accepted output transition.
-                // Missed cuts must replay complete rows from this latest snapshot.
-                const consecutive = if (self.content_revision) |previous|
-                    snapshot.content_revision > previous and snapshot.content_revision - previous == 1
-                else
-                    false;
-                var changed_rows: usize = 0;
-                if (consecutive) for (0..snapshot.rows) |index| {
-                    if (self.row_generations[index] != snapshot.row_generations[index]) changed_rows += 1;
-                };
-                const narrow = consecutive and changed_rows <= 4;
-                var row: u16 = 0;
-                while (row < snapshot.rows) {
-                    if (self.row_generations[row] == snapshot.row_generations[row]) {
-                        row += 1;
-                        continue;
-                    }
-                    if (narrow) if (snapshot.row_damage[row]) |band| {
-                        const first = row;
-                        row += 1;
-                        if (band.first != band.after) {
-                            const clip: c.SDL_Rect = .{
-                                .x = band.first,
-                                .y = @intCast(@as(u32, first) * snapshot.cell_height),
-                                .w = @intCast(band.after - band.first),
-                                .h = snapshot.cell_height,
-                            };
-                            if (!opaqueBackground(snapshot.background)) try clearContentClip(renderer, clip);
-                            try self.drawSnapshotImpl(true, renderer, geometry, target_pane, snapshot, first, row, false, clip);
-                        }
-                        continue;
-                    };
-                    const first = row;
-                    row += 1;
-                    while (row < snapshot.rows and self.row_generations[row] != snapshot.row_generations[row] and (!narrow or snapshot.row_damage[row] == null)) row += 1;
-                    const row_clip: c.SDL_Rect = .{ .x = 0, .y = @intCast(@as(u32, first) * snapshot.cell_height), .w = snapshot.surface.width, .h = @intCast(@as(u32, row - first) * snapshot.cell_height) };
-                    if (!opaqueBackground(snapshot.background)) try clearContentClip(renderer, row_clip);
-                    try self.drawSnapshot(renderer, geometry, target_pane, snapshot, first, row, false, row_clip);
-                }
-            }
+            errdefer self.damage.invalidate();
+            const repair: RepairSink = .{ .owner = self, .renderer = renderer, .geometry = geometry, .snapshot = snapshot };
+            // Keep damage local while repair calls use the concrete canvas.
+            var next = self.damage;
+            try next.repair(snapshot, repair);
             if (!c.SDL_SetRenderTarget(renderer, previous_target)) return error.SDLTexture;
-            self.visual_context = snapshot.visual_context;
-            self.row_origin = snapshot.row_origin;
-            self.row_count = snapshot.rows;
-            @memcpy(self.row_generations[0..snapshot.rows], snapshot.row_generations[0..snapshot.rows]);
-            self.content_revision = snapshot.content_revision;
-        } else if (self.text_blink_visible != null and self.text_blink_visible.? != snapshot.text_blink_visible) {
-            // Presentation-only phase: reuse the same held immutable glyph
-            // commands and atlas. Never advance the canonical content
-            // revision or upload another resource for text blinking.
-            const previous_target = c.SDL_GetRenderTarget(renderer);
-            if (!c.SDL_SetRenderTarget(renderer, target)) return error.SDLTexture;
-            // zig-audit: acknowledge discard
-            // reason: Retain original drawing failure while restoring SDL target.
-            errdefer _ = c.SDL_SetRenderTarget(renderer, previous_target);
-            const target_pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-            var row: u16 = 0;
-            while (row < snapshot.rows) {
-                if (!snapshot.text_blink_rows[row]) {
-                    row += 1;
-                    continue;
-                }
-                const first = row;
-                row += 1;
-                while (row < snapshot.rows and snapshot.text_blink_rows[row]) row += 1;
-                const clip: c.SDL_Rect = .{
-                    .x = 0,
-                    .y = @intCast(@as(u32, first) * snapshot.cell_height),
-                    .w = snapshot.surface.width,
-                    .h = @intCast(@as(u32, row - first) * snapshot.cell_height),
-                };
-                try clearContentClip(renderer, clip);
-                try self.drawSnapshot(renderer, geometry, target_pane, snapshot, first, row, false, clip);
-            }
-            if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderTarget(renderer, previous_target)) return error.SDLTexture;
+            self.damage = next;
         }
-        self.text_blink_visible = snapshot.text_blink_visible;
         const clip = drawing.clipBounds(pane);
         const dest: c.SDL_FRect = .{ .x = pane.x, .y = pane.y, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
         if (!c.SDL_SetRenderClipRect(renderer, &clip) or !c.SDL_RenderTexture(renderer, target, null, &dest)) return error.SDLTexture;
         try self.drawSelection(renderer, geometry, pane, snapshot);
-        switch (cursor) {
-            .hidden => {},
-            .shown => if (motion) |visual| {
-                try self.drawMovingCursor(renderer, geometry, pane, snapshot, visual);
-            } else if (snapshot.cursor) |command| {
-                try self.drawCommands(renderer, geometry, pane, &.{command});
-                try self.drawCommands(renderer, geometry, pane, snapshot.cursor_ink);
-            },
-            .outline => if (snapshot.cursor_cell) |rect| if (snapshot.cursor) |command| {
-                const color = command.solid.color;
-                const width = @min(rect.width, outline_pixels);
-                const height = @min(rect.height, outline_pixels);
-                const commands = [_]output_commands.Command{
-                    .{ .solid = .{ .rect = .{ .x = rect.x, .y = rect.y, .width = rect.width, .height = height }, .color = color } },
-                    .{ .solid = .{ .rect = .{ .x = rect.x, .y = rect.y + @as(i32, rect.height - height), .width = rect.width, .height = height }, .color = color } },
-                    .{ .solid = .{ .rect = .{ .x = rect.x, .y = rect.y, .width = width, .height = rect.height }, .color = color } },
-                    .{ .solid = .{ .rect = .{ .x = rect.x + @as(i32, rect.width - width), .y = rect.y, .width = width, .height = rect.height }, .color = color } },
-                };
-                try self.drawCommands(renderer, geometry, pane, &commands);
-            },
+        if (cursor != .hidden and snapshot.cursor != null and (cursor != .outline or snapshot.cursor_cell != null)) {
+            try beginCommands(renderer, geometry);
+            try paint.cursor(Sink(false){ .owner = self, .renderer = renderer, .geometry = geometry, .pane = pane, .clip = clip }, snapshot, cursor, outline_pixels, motion);
+            try geometry.finish(renderer);
         }
         if (!c.SDL_SetRenderClipRect(renderer, null)) return error.SDLClip;
         if (!c.SDL_SetRenderScale(renderer, previous_x, previous_y)) return error.SDLScale;
     }
 
-    fn drawMovingCursor(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, pane: c.SDL_FRect, snapshot: *const @import("howl_vt_output").Snapshot, visual: cursor_effects.Visual) !void {
-        const cell = snapshot.cursor_cell orelse return;
-        const body = (snapshot.cursor orelse return).solid;
-        const ink = snapshot.cursor_text_color orelse return;
-        std.debug.assert(visual.ghost_count <= visual.ghosts.len);
-        var ghosts: [4]output_commands.Command = undefined;
-        for (0..visual.ghost_count) |index| {
-            const ghost = visual.ghosts[visual.ghost_count - 1 - index];
-            var color = body.color;
-            color.a = @intCast((@as(u16, color.a) * ghost.alpha + 127) / 255);
-            ghosts[index] = .{ .solid = .{ .rect = cursorBody(body.rect, cell, ghost.rect), .color = color } };
-        }
-        if (visual.ghost_count != 0) try self.drawCommands(renderer, geometry, pane, ghosts[0..visual.ghost_count]);
-        const painted = stretchedBody(cursorBody(body.rect, cell, visual.rect), visual.stretch, snapshot.surface);
-        try self.drawCommands(renderer, geometry, pane, &.{.{ .solid = .{ .rect = painted, .color = body.color } }});
-        if (snapshot.cursor_shape != .block and std.meta.eql(visual.stretch, [2]i32{ 0, 0 })) return;
-        const color_id = if (snapshot.color_resource) |resource| resource.resource else null;
-        try beginCommands(renderer, geometry);
-        // VT clips each row's ink to that row, so only intersected rows can contribute.
-        const first: usize = @intCast(@divFloor(painted.y, snapshot.cell_height));
-        const end = @min(@as(usize, snapshot.rows), (@as(usize, @intCast(painted.y)) + painted.height - 1) / snapshot.cell_height + 1);
-        for (first..end) |row| for (snapshot.glyphs[row]) |source| {
-            var command = source;
-            const y: i32 = @intCast(row * snapshot.cell_height);
-            switch (command) {
-                .alpha_mask => |*mask| {
-                    mask.destination.y += y;
-                    mask.clip.y += y;
-                },
-                .rgba => |*image| {
-                    image.destination.y += y;
-                    image.clip.y += y;
-                },
-                .solid => continue,
-            }
-            const replay = (try cursorRecolor(command, painted, ink, color_id)) orelse continue;
-            try self.appendCommand(renderer, geometry, pane, drawing.clipBounds(pane), replay);
-        };
-        try geometry.finish(renderer);
-    }
-
-    fn drawSelection(
-        self: *Canvas,
+    const RepairSink = struct {
+        owner: *Canvas,
         renderer: *c.SDL_Renderer,
         geometry: *Geometry,
-        pane: c.SDL_FRect,
         snapshot: *const @import("howl_vt_output").Snapshot,
-    ) !void {
-        // Selection belongs to the accepted host frame, outside the
-        // retained content texture and below the cursor. Canonical VT
-        // colors are copied with that same immutable output snapshot.
+
+        /// Paint one admitted shared content repair into the bound SDL target.
+        pub fn repairRange(self: RepairSink, first: u16, end: u16, region: ?output_commands.Rect, narrow: bool, clear: bool) !void {
+            const snapshot = self.snapshot;
+            const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
+            const clip: ?c.SDL_Rect = if (region) |r| .{ .x = r.x, .y = r.y, .w = r.width, .h = r.height } else null;
+            if (clear) {
+                if (clip) |r| {
+                    try clearContentClip(self.renderer, r);
+                } else if (!c.SDL_SetRenderClipRect(self.renderer, null) or !c.SDL_SetRenderDrawColor(self.renderer, 0, 0, 0, 0) or !c.SDL_RenderClear(self.renderer)) return error.SDLTexture;
+            }
+            if (narrow) try self.owner.drawSnapshotImpl(true, self.renderer, self.geometry, pane, snapshot, first, end, false, clip) else try self.owner.drawSnapshot(self.renderer, self.geometry, pane, snapshot, first, end, false, clip);
+        }
+    };
+
+    fn Sink(comptime narrow: bool) type {
+        return struct {
+            owner: *Canvas,
+            renderer: *c.SDL_Renderer,
+            geometry: *Geometry,
+            pane: c.SDL_FRect,
+            clip: c.SDL_Rect,
+
+            /// Submit one immutable row-local command using the existing batch.
+            pub fn emit(self: @This(), y: i32, command: output_commands.Command) !void {
+                var origin = self.pane;
+                origin.y += @as(f32, @floatFromInt(y));
+                try self.owner.appendContentCommand(self.renderer, self.geometry, origin, self.clip, command, narrow);
+            }
+
+            /// Paint one selected span using the incumbent direct fill.
+            pub fn fill(self: @This(), rect: output_commands.Rect, color: output_commands.Color) !void {
+                if (!c.SDL_SetRenderClipRect(self.renderer, &self.clip) or
+                    !c.SDL_SetRenderDrawColor(self.renderer, color.r, color.g, color.b, color.a) or
+                    !c.SDL_RenderFillRect(self.renderer, &destination(rect, self.pane))) return error.SDLGeometry;
+            }
+        };
+    }
+
+    fn drawSelection(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, pane: c.SDL_FRect, snapshot: *const @import("howl_vt_output").Snapshot) !void {
         if (self.selection_paint.rows == 0) return;
-        std.debug.assert(snapshot.cell_width != 0 and snapshot.cell_height != 0);
-        const rows = @min(self.selection_paint.rows, snapshot.rows);
-        const columns = @min(snapshot.cols, output_limits.maximum_columns);
-        const clip = drawing.clipBounds(pane);
-        if (!c.SDL_SetRenderClipRect(renderer, &clip)) return error.SDLClip;
+        try beginCommands(renderer, geometry);
         // zig-audit: acknowledge discard
-        // reason: An SDL drawing failure must not leave this overlay's clip on the renderer.
+        // reason: Retire the exact temporary selection clip even on draw failure.
         errdefer _ = c.SDL_SetRenderClipRect(renderer, null);
-
-        const background = snapshot.selection_background;
-        const foreground = snapshot.selection_foreground orelse if (background) |chosen| contrastSelectionInk(chosen) else null;
-        const tint: c.SDL_Color = if (background) |chosen|
-            .{ .r = chosen.r, .g = chosen.g, .b = chosen.b, .a = 255 }
-        else
-            .{ .r = 180, .g = 180, .b = 180, .a = 100 };
-        if (!c.SDL_SetRenderDrawColor(renderer, tint.r, tint.g, tint.b, tint.a)) return error.SDLGeometry;
-
-        // Paint the whole selection before re-playing text ink. This
-        // keeps sparse spans exact, including wide glyph continuations.
-        for (0..rows) |row| {
-            var col: usize = 0;
-            while (col < columns) {
-                if (!self.selection_paint.contains(row, col)) {
-                    col += 1;
-                    continue;
-                }
-                const first = col;
-                while (col < columns and self.selection_paint.contains(row, col)) : (col += 1) {}
-                const rect: c.SDL_FRect = .{
-                    .x = pane.x + @as(f32, @floatFromInt(first * snapshot.cell_width)),
-                    .y = pane.y + @as(f32, @floatFromInt(row * snapshot.cell_height)),
-                    .w = @floatFromInt((col - first) * snapshot.cell_width),
-                    .h = @floatFromInt(snapshot.cell_height),
-                };
-                if (!c.SDL_RenderFillRect(renderer, &rect)) return error.SDLGeometry;
-            }
-        }
-        // Without configured colors the historical translucent overlay
-        // already preserves the original glyph pixels underneath.
-        if (foreground) |selected_rgb| {
-            const selected: output_commands.Color = .{ .r = selected_rgb.r, .g = selected_rgb.g, .b = selected_rgb.b, .a = 255 };
-            try beginCommands(renderer, geometry);
-            for (0..rows) |row| {
-                var origin = pane;
-                origin.y += @as(f32, @floatFromInt(row * snapshot.cell_height));
-                var col: usize = 0;
-                while (col < columns) {
-                    if (!self.selection_paint.contains(row, col)) {
-                        col += 1;
-                        continue;
-                    }
-                    const first = col;
-                    while (col < columns and self.selection_paint.contains(row, col)) : (col += 1) {}
-                    const selected_rect: output_commands.Rect = .{
-                        .x = @intCast(first * snapshot.cell_width),
-                        .y = 0,
-                        .width = @intCast((col - first) * snapshot.cell_width),
-                        .height = snapshot.cell_height,
-                    };
-                    for (snapshot.decorations[row]) |command| {
-                        if (!snapshot.text_blink_visible and output_commands.blinks(command)) continue;
-                        try self.replaySelectionInk(renderer, geometry, origin, clip, command, selected_rect, selected);
-                    }
-                    for (snapshot.glyphs[row]) |command| {
-                        if (!snapshot.text_blink_visible and output_commands.blinks(command)) continue;
-                        try self.replaySelectionInk(renderer, geometry, origin, clip, command, selected_rect, selected);
-                    }
-                }
-            }
-            try geometry.finish(renderer);
-        }
+        try paint.selected(Sink(false){ .owner = self, .renderer = renderer, .geometry = geometry, .pane = pane, .clip = drawing.clipBounds(pane) }, snapshot, &self.selection_paint);
+        try geometry.finish(renderer);
         if (!c.SDL_SetRenderClipRect(renderer, null)) return error.SDLClip;
-    }
-
-    // Shared host perceptual contrast, used only to paint selected pixels.
-    // This derived ink is never reported as a canonical OSC color.
-    fn contrastSelectionInk(background: Rgb) Rgb {
-        const ink = appearance.contrastingInk(.{ .r = background.r, .g = background.g, .b = background.b, .a = 255 });
-        return .{ .r = ink.r, .g = ink.g, .b = ink.b };
-    }
-
-    // Clip one immutable text/decoration command to exactly one selected
-    // run, preserving intrinsic RGBA glyph pixels instead of repainting
-    // emoji/image color planes as monochrome ink.
-    fn replaySelectionInk(
-        self: *Canvas,
-        renderer: *c.SDL_Renderer,
-        geometry: *Geometry,
-        origin: c.SDL_FRect,
-        pane_clip: c.SDL_Rect,
-        command: output_commands.Command,
-        selected_rect: output_commands.Rect,
-        selected: output_commands.Color,
-    ) !void {
-        var replay = command;
-        switch (replay) {
-            .alpha_mask => |*mask| {
-                const intersection = (try output_commands.intersectRects(mask.clip, selected_rect)) orelse return;
-                if (try output_commands.intersectRects(mask.destination, intersection) == null) return;
-                mask.clip = intersection;
-                mask.color.r = selected.r;
-                mask.color.g = selected.g;
-                mask.color.b = selected.b;
-            },
-            .rgba => |*image| {
-                const intersection = (try output_commands.intersectRects(image.clip, selected_rect)) orelse return;
-                if (try output_commands.intersectRects(image.destination, intersection) == null) return;
-                image.clip = intersection;
-            },
-            .solid => |*solid| {
-                const intersection = (try output_commands.intersectRects(solid.rect, selected_rect)) orelse return;
-                solid.rect = intersection;
-                solid.color.r = selected.r;
-                solid.color.g = selected.g;
-                solid.color.b = selected.b;
-            },
-        }
-        try self.appendCommand(renderer, geometry, origin, pane_clip, replay);
     }
 
     /// Discards backend content pixels; the next draw reconstructs from the held frame.
@@ -604,13 +384,7 @@ pub const Canvas = struct {
 
     // A failed draw may have this texture bound; retire its validity, not storage.
     fn invalidateContentRevision(self: *Canvas) void {
-        self.content_revision = null;
-        self.visual_context = null;
-        self.text_blink_visible = null;
-    }
-
-    fn opaqueBackground(command: output_commands.Command) bool {
-        return command == .solid and command.solid.color.a == 255;
+        self.damage.invalidate();
     }
 
     // A translucent background cannot erase retained ink by source-over.
@@ -684,33 +458,7 @@ pub const Canvas = struct {
         }
         errdefer self.invalidateContentRevision();
         try beginCommands(renderer, geometry);
-        try self.appendContentCommand(renderer, geometry, pane, visible, snapshot.background, narrow_x);
-        for (snapshot.graphics.deep) |command|
-            try self.appendContentCommand(renderer, geometry, pane, visible, command, narrow_x);
-        for (first..end) |row| {
-            var origin = pane;
-            origin.y += @as(f32, @floatFromInt(row * snapshot.cell_height));
-            for (snapshot.backgrounds[row]) |command|
-                try self.appendContentCommand(renderer, geometry, origin, visible, command, narrow_x);
-        }
-        for (snapshot.graphics.negative) |command|
-            try self.appendContentCommand(renderer, geometry, pane, visible, command, narrow_x);
-        inline for (.{ "decorations", "glyphs" }) |phase| {
-            for (first..end) |row| {
-                var origin = pane;
-                origin.y += @as(f32, @floatFromInt(row * snapshot.cell_height));
-                for (@field(snapshot, phase)[row]) |command| {
-                    if (!snapshot.text_blink_visible and output_commands.blinks(command)) continue;
-                    try self.appendContentCommand(renderer, geometry, origin, visible, command, narrow_x);
-                }
-            }
-        }
-        for (snapshot.graphics.positive) |command|
-            try self.appendContentCommand(renderer, geometry, pane, visible, command, narrow_x);
-        if (show_cursor) if (snapshot.cursor) |command| {
-            try self.appendContentCommand(renderer, geometry, pane, visible, command, narrow_x);
-            for (snapshot.cursor_ink) |ink| try self.appendContentCommand(renderer, geometry, pane, visible, ink, narrow_x);
-        };
+        try paint.content(Sink(narrow_x){ .owner = self, .renderer = renderer, .geometry = geometry, .pane = pane, .clip = visible }, snapshot, first, end, show_cursor);
         try geometry.finish(renderer);
     }
 
@@ -803,29 +551,7 @@ pub const Canvas = struct {
     }
 };
 
-/// Repaint stationary ink through a moving host cursor without changing VT.
-/// Alpha text uses cursor ink colour; intrinsic RGBA glyphs keep their pixels.
-fn cursorRecolor(command: output_commands.Command, rect: output_commands.Rect, color: output_commands.Color, color_id: ?output_commands.ResourceId) output_commands.Error!?output_commands.Command {
-    const Glyph = struct { destination: output_commands.Rect, clip: output_commands.Rect };
-    const glyph: Glyph = switch (command) {
-        .alpha_mask => |value| if (value.cursor_component) .{ .destination = value.destination, .clip = value.clip } else return null,
-        .rgba => |value| if (color_id != null and value.resource.resource.resource == color_id.?) .{ .destination = value.destination, .clip = value.clip } else return null,
-        .solid => return null,
-    };
-    const clip = (try output_commands.intersectRects(glyph.clip, rect)) orelse return null;
-    if (try output_commands.intersectRects(glyph.destination, clip) == null) return null;
-    var result = command;
-    switch (result) {
-        .alpha_mask => |*value| {
-            value.clip = clip;
-            value.color = color;
-            value.cursor_component = false;
-        },
-        .rgba => |*value| value.clip = clip,
-        .solid => return null,
-    }
-    return result;
-}
+const cursorRecolor = paint.cursorRecolor;
 
 test "moving cursor ink replays only clipped text and intrinsic colour glyphs" {
     const alpha: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(1), .generation = @fromBackingInt(1) };
@@ -857,19 +583,6 @@ test "moving cursor ink replays only clipped text and intrinsic colour glyphs" {
     const clipped = (try cursorRecolor(image, cursor, ink, rgba.resource)).?.rgba;
     try std.testing.expectEqualDeep(recolored.clip, clipped.clip);
     try std.testing.expectEqualDeep(image.rgba.resource, clipped.resource);
-}
-
-fn cursorBody(body: output_commands.Rect, origin: output_commands.Rect, rect: output_commands.Rect) output_commands.Rect {
-    return .{ .x = body.x + rect.x - origin.x, .y = body.y + rect.y - origin.y, .width = body.width, .height = body.height };
-}
-
-fn stretchedBody(body: output_commands.Rect, tail: [2]i32, surface: output_commands.Size) output_commands.Rect {
-    const left = @max(0, @min(body.x, body.x + tail[0]));
-    const top = @max(0, @min(body.y, body.y + tail[1]));
-    const right = @min(@as(i32, surface.width), @max(body.x, body.x + tail[0]) + @as(i32, body.width));
-    const bottom = @min(@as(i32, surface.height), @max(body.y, body.y + tail[1]) + @as(i32, body.height));
-    std.debug.assert(right > left and bottom > top);
-    return .{ .x = left, .y = top, .width = @intCast(right - left), .height = @intCast(bottom - top) };
 }
 
 fn destination(rect: output_commands.Rect, pane: c.SDL_FRect) c.SDL_FRect {
@@ -1476,7 +1189,7 @@ test "selection-only RGB updates repaint overlay without invalidating retained c
         if (first_texture) |previous| {
             try std.testing.expectEqual(previous, backend.content.?);
         } else first_texture = backend.content.?;
-        try std.testing.expectEqual(@as(?u64, 1), backend.content_revision);
+        try std.testing.expectEqual(@as(?u64, 1), backend.damage.content_revision);
         var pixel: [3]u8 = undefined;
         try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 5, 5, &pixel[0], &pixel[1], &pixel[2], null));
         const expected: [3]u8 = switch (pass) {
@@ -1721,8 +1434,8 @@ test "SGR text blink phase repaints only its row and preserves selected ink and 
         try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &snapshot);
         try std.testing.expect(c.SDL_RenderPresent(renderer));
         if (original) |texture| try std.testing.expectEqual(texture, backend.content.?) else original = backend.content.?;
-        try std.testing.expectEqual(@as(?u64, 1), backend.content_revision);
-        try std.testing.expectEqual(@as(?bool, visible), backend.text_blink_visible);
+        try std.testing.expectEqual(@as(?u64, 1), backend.damage.content_revision);
+        try std.testing.expectEqual(@as(?bool, visible), backend.damage.text_blink_visible);
         var rgb: [3]u8 = undefined;
         try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 1, 1, &rgb[0], &rgb[1], &rgb[2], null));
         try std.testing.expectEqualDeep(if (visible) [3]u8{ 220, 30, 40 } else [3]u8{ 10, 20, 30 }, rgb);
@@ -1834,9 +1547,9 @@ test "row command phases share flat SDL traversal and preserve full pane clippin
         };
     }
     backend.clearTextures();
-    backend.content_revision = 123;
+    backend.damage.content_revision = 123;
     try std.testing.expectError(error.MissingTexture, backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, null));
-    try std.testing.expectEqual(@as(?u64, null), backend.content_revision);
+    try std.testing.expectEqual(@as(?u64, null), backend.damage.content_revision);
 }
 
 test "synthetic row consumer crosses 2048 quads without producer command limits" {
@@ -1880,7 +1593,7 @@ test "failed row pass invalidates metadata without destroying an active target a
     geometry.* = .{};
     const target = c.SDL_CreateTexture(renderer, c.SDL_PIXELFORMAT_RGBA32, c.SDL_TEXTUREACCESS_TARGET, 8, 8) orelse return error.SDL;
     backend.content = target;
-    backend.content_revision = 123;
+    backend.damage.content_revision = 123;
     if (!c.SDL_SetRenderTarget(renderer, target)) return error.SDL;
     const background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .color = .{ .r = 17, .g = 23, .b = 31, .a = 255 } } };
     const missing: output_commands.Command = .{ .alpha_mask = .{
@@ -1894,12 +1607,12 @@ test "failed row pass invalidates metadata without destroying an active target a
     try std.testing.expectError(error.MissingTexture, backend.drawSnapshot(renderer, geometry, pane, &bad, 0, bad.rows, false, null));
     try std.testing.expect(c.SDL_GetRenderTarget(renderer) == target);
     try std.testing.expect(backend.content == target);
-    try std.testing.expectEqual(@as(?u64, null), backend.content_revision);
-    backend.content_revision = 456;
+    try std.testing.expectEqual(@as(?u64, null), backend.damage.content_revision);
+    backend.damage.content_revision = 456;
     try std.testing.expectError(error.MissingTexture, backend.drawSnapshot(renderer, geometry, pane, &bad, 0, bad.rows, false, .{ .x = 0, .y = 0, .w = 4, .h = 4 }));
     try std.testing.expect(c.SDL_GetRenderTarget(renderer) == target);
     try std.testing.expect(backend.content == target);
-    try std.testing.expectEqual(@as(?u64, null), backend.content_revision);
+    try std.testing.expectEqual(@as(?u64, null), backend.damage.content_revision);
     // A failed pass is not pixel-atomic: explicitly clear the complete target.
     if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0) or !c.SDL_RenderClear(renderer)) return error.SDL;
     const empty = testSnapshot(background, &.{}, null, &.{}, 8);
@@ -1964,11 +1677,11 @@ test "clipped row subset repairs retained pixels exactly and intersects the pane
     };
     // No intersection means no pass, not even a geometry reset.
     geometry.count = 1;
-    backend.content_revision = 123;
+    backend.damage.content_revision = 123;
     try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, .{ .x = 30, .y = 30, .w = 1, .h = 1 });
     try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, .{ .x = 3, .y = 2, .w = 0, .h = 8 });
     try std.testing.expectEqual(@as(usize, 1), geometry.count);
-    try std.testing.expectEqual(@as(?u64, 123), backend.content_revision);
+    try std.testing.expectEqual(@as(?u64, 123), backend.damage.content_revision);
     geometry.count = 0;
 }
 
@@ -2261,7 +1974,7 @@ test "direct retained row repair matches full repaint across viewport changes an
         const lease = try owner.hold();
         const snapshot = &lease.snapshot;
         if (index == 9) try std.testing.expect(snapshot.row_damage[0] != null);
-        if (index == 10) try std.testing.expect(snapshot.content_revision > direct.content_revision.? + 1);
+        if (index == 10) try std.testing.expect(snapshot.content_revision > direct.damage.content_revision.? + 1);
         if (index == 12 or index == 13) try std.testing.expect(snapshot.row_damage[1] != null);
         if (index == 5) try std.testing.expectEqual(@as(u32, 1), snapshot.history_offset);
         if (index == 6) try std.testing.expectEqual(@as(u16, 5), snapshot.rows);
@@ -2682,7 +2395,7 @@ test "WezTerm RGBA pixels compose once through retained narrow and missed-cut re
         const snap = &held.snapshot;
         try std.testing.expect(snap.surface.width <= 256 and snap.surface.height <= 128);
         if (index == 2) try std.testing.expect(snap.row_damage[0] != null);
-        if (index == 4) try std.testing.expect(snap.content_revision > retained.content_revision.? + 1);
+        if (index == 4) try std.testing.expect(snap.content_revision > retained.damage.content_revision.? + 1);
         try retained.applySnapshotResources(renderer, 1, snap);
         try fresh.applySnapshotResources(reference_renderer, 1, snap);
         fresh.invalidateContent();
