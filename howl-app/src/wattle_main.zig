@@ -283,6 +283,7 @@ pub const App = struct {
     chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *ui.Painter } = null,
     clipboard: ?selection_clipboard.Clipboard = null,
     primary: ?selection_clipboard.Primary = null,
+    drop_choice: ?DropChoice = null,
     clipboard_trigger: ?W.DataTrigger = null,
     broker: ?*clipboard_broker.Broker = null,
     clipboard_known: bool = false,
@@ -897,7 +898,103 @@ pub const App = struct {
         return .{ .worker = owner.occurrenceIdentity(), .epoch = self.field_epoch, .field = self.overlay() };
     }
 
+    const DropTarget = struct {
+        destination: selection_clipboard.Destination,
+        configures: u64,
+        scale: u32,
+    };
+    const DropChoice = struct {
+        id: selection_clipboard.DragId,
+        target: ?DropTarget,
+        format: ?selection_clipboard.DropFormat,
+    };
+
+    fn dropPane(self: *App, x_256: i32, y_256: i32) ?*Pane {
+        if (!self.workspace.running or self.window.closed or self.workspace.tab_count == 0 or
+            self.overlay() or ClipboardUI.prompt(self) != null or self.capture != null or
+            self.selecting != null or self.scrolling != null or self.drag != .none or self.window_grab) return null;
+        const logical = self.window.logical orelse return null;
+        if (self.width != @as(f32, @floatFromInt(logical.width)) or self.height != @as(f32, @floatFromInt(logical.height)) or
+            self.scale != @as(f32, @floatFromInt(self.window.scale)) / 120) return null;
+        const x = @as(f32, @floatFromInt(x_256)) / 256;
+        const y = @as(f32, @floatFromInt(y_256)) / 256;
+        const slot = self.pointerPane(x, y) orelse return null;
+        const p = self.tab().panes[slot] orelse return null;
+        const owner = p.owner orelse return null;
+        const status = owner.snapshot();
+        if (status.closed or status.child_exit != null or status.failure != null or p.finder != null or p.graphics_failure != null) return null;
+        if (self.pointerLocation(p, x, y, false) == null) return null;
+        return p;
+    }
+
+    fn dropTarget(self: *App, x_256: i32, y_256: i32) ?DropTarget {
+        const p = self.dropPane(x_256, y_256) orelse return null;
+        return .{
+            .destination = .{ .worker = p.owner.?.occurrenceIdentity(), .epoch = self.field_epoch, .field = false },
+            .configures = self.window.configures,
+            .scale = self.window.scale,
+        };
+    }
+
+    fn dropTurn(self: *App, clipboard: *selection_clipboard.Clipboard) !void {
+        // A retained drop has priority over hover. Recheck the exact
+        // destination at the final coordinates, not the current focus.
+        if (try clipboard.pendingDrop()) |drop| {
+            errdefer {
+                if (clipboard.pendingDrop() catch null) |pending| {
+                    if (std.meta.eql(pending.id, drop.id)) clipboard.discardDrop(drop.id) catch |failure| self.report(failure);
+                }
+                self.drop_choice = null;
+            }
+            const choice = self.drop_choice orelse return error.StaleDrop;
+            const destination_target = self.dropTarget(drop.x_256, drop.y_256) orelse return error.StaleDrop;
+            if (!std.meta.eql(choice.id, drop.id) or !std.meta.eql(choice.target, @as(?DropTarget, destination_target))) return error.StaleDrop;
+            const format = choice.format orelse return error.StaleDrop;
+            if (drop.phase == .awaiting_read) {
+                // Share the ordinary receive lane and revoke any previous
+                // primary paste; a drop is never a second pending paste.
+                if (self.primary) |*primary| try primary.cancel();
+                try clipboard.beginDrop(drop.id, destination_target.destination, self.now);
+            } else if (drop.phase != .reading) return error.DropNotComplete;
+            const complete = (try clipboard.readTurn(destination_target.destination, self.now)) orelse return;
+            defer complete.deinit();
+            if (!std.meta.eql(complete.drop, @as(?selection_clipboard.DragId, drop.id))) return error.StaleDrop;
+            const quoted: []u8 = if (format == .files) try allocator.alloc(u8, selection_clipboard.paste_limit) else &.{};
+            defer allocator.free(quoted);
+            const bytes = try selection_clipboard.dropPayload(format, complete.bytes(), quoted);
+            const p = self.dropPane(drop.x_256, drop.y_256) orelse return error.StaleDrop;
+            try p.submit(.{ .input = .{ .paste = bytes } });
+            // The worker now owns the complete copied paste intent.
+            // No finish for invalid data or a refused worker admission.
+            try clipboard.finishDrop(drop.id);
+            self.drop_choice = null;
+            self.window.invalidate();
+            return;
+        }
+        const hover = clipboard.hover() catch |failure| switch (failure) {
+            error.MimeLimit => null,
+            else => return failure,
+        } orelse {
+            self.drop_choice = null;
+            return;
+        };
+        const destination_target = if (hover.id.surface == self.window.surface.stamp and hover.copy_offered and clipboard.readIdle())
+            self.dropTarget(hover.x_256, hover.y_256)
+        else
+            null;
+        if (self.drop_choice) |previous| {
+            // Motion within the same admitted pane is not a new MIME
+            // decision. On a boundary change chooseDrag still receives the
+            // exact current hover revision from Platform.
+            if (std.meta.eql(previous.id, hover.id) and std.meta.eql(previous.target, destination_target)) return;
+        }
+        self.drop_choice = null;
+        const format = try clipboard.chooseDrop(hover, destination_target != null);
+        self.drop_choice = .{ .id = hover.id, .target = destination_target, .format = format };
+    }
+
     fn cancelClipboardRead(self: *App) void {
+        self.drop_choice = null;
         if (self.clipboard) |*clipboard| clipboard.cancel() catch |failure| self.report(failure);
         if (self.primary) |*primary| primary.cancel() catch |failure| self.report(failure);
     }
@@ -952,24 +1049,27 @@ pub const App = struct {
                 if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
             }
         }
+        if (self.clipboard) |*clipboard| self.dropTurn(clipboard) catch |failure| self.report(failure);
         // Distinct leases and pipe interests, singular complete-paste
         // admission. Failure or absence of one channel cannot service
         // the other channel's payload or prevent its outgoing progress.
         inline for (.{ &self.clipboard, &self.primary }) |slot| {
             if (slot.*) |*channel| {
                 channel.sendTurn(self.now) catch |failure| self.report(failure);
-                const destination = self.clipboardDestination();
-                const completed = channel.readTurn(destination, self.now) catch |failure| blk: {
-                    self.report(failure);
-                    break :blk null;
-                };
-                if (completed) |value| {
-                    defer value.deinit();
-                    if (destination.?.field) {
-                        // Complete payload, not a manufactured physical key.
-                        self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.report(failure);
-                    } else self.pane().submit(.{ .input = .{ .paste = value.bytes() } }) catch |failure| self.report(failure);
-                    self.window.invalidate();
+                if (!channel.readingDrop()) {
+                    const destination = self.clipboardDestination();
+                    const completed = channel.readTurn(destination, self.now) catch |failure| blk: {
+                        self.report(failure);
+                        break :blk null;
+                    };
+                    if (completed) |value| {
+                        defer value.deinit();
+                        if (destination.?.field) {
+                            // Complete payload, not a manufactured physical key.
+                            self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.report(failure);
+                        } else self.pane().submit(.{ .input = .{ .paste = value.bytes() } }) catch |failure| self.report(failure);
+                        self.window.invalidate();
+                    }
                 }
             }
         }

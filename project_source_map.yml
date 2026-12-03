@@ -117,8 +117,13 @@ experimental:
     outside terminal mouse reporting (Shift overrides); Wattle publishes
     the exact worker selection serial on primary, never ordinary. Legacy
     OSC 52 writes on Wattle, terminal payload reads, primary-channel
-    Kitty writes, drops and remaining platform actions remain unadmitted
-    or refuse; no complete daily-driver parity claim.
+    Kitty writes remain refused. Incoming copy drops share the ordinary
+    receive owner, with exact hover/drop/pane occurrence and geometry
+    checked by wattle_main.zig; desktop.zig owns local URI-list decoding
+    and the incumbent path quoting/text admission. Finish follows copied
+    worker admission; invalid data or retired destination discards.
+    Outgoing drags and remaining platform actions remain unadmitted;
+    no complete daily-driver parity claim.
     Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

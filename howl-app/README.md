@@ -402,8 +402,17 @@ admission policy as ordinary paste, but never falls back to the
 ordinary clipboard. Terminal mouse reporting retains its existing
 priority, with Shift selecting local gestures; editable fields do not
 admit middle-button primary paste. The incumbent SDL host retains its
-previous explicit clipboard policy. Drops, hyperlink activation and
-additional windows remain unavailable or unadmitted. Pointer
+previous explicit clipboard policy. Incoming copy-only drops share the ordinary clipboard's existing
+receive lane. The exact entered surface and hovered live terminal pane
+are rechecked at drop and during transfer. URI-list references take
+priority over plain text: only local absolute file paths are decoded,
+bounded, and quoted with the existing POSIX path policy; malformed or
+remote references refuse the whole drop without fallback. Complete
+validated text or the quoted path batch enters canonical terminal paste
+framing. No pre-drop receive, file opening, move action or finish before
+local worker admission. Modal/editor/header targets and retired
+destinations refuse. Outgoing drags, hyperlink activation and additional
+windows remain unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic

@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const allocator = std.heap.smp_allocator;
 const Terminal = @import("howl_vt").Terminal;
 const broker = @import("clipboard_broker.zig");
+const desktop = @import("desktop.zig");
 
 /// The existing worker admits at most one bounded standalone paste.
 pub const paste_limit = @import("pty_vt.zig").input_event_limit;
@@ -20,6 +21,15 @@ const total_ns = 5 * std.time.ns_per_s;
 const idle_ns = 1 * std.time.ns_per_s;
 /// The exact focused selection occurrence, including its focus identity.
 pub const Offer = clip.OfferId;
+/// Exact ordinary-device drag occurrence.
+pub const DragId = clip.DragId;
+/// Copy-only hover facts supplied by Platform.
+pub const DragHover = clip.DragHover;
+/// Exact retained drop and phase.
+pub const DropView = clip.DropView;
+/// Application admission of a representation; URI list never falls back.
+pub const DropFormat = enum { text, files };
+const Origin = union(enum) { selection: Offer, drop: DragId };
 const retained_limit = 4 * copy_limit;
 
 /// Exact local destination occurrence; no borrowed pane or field pointer.
@@ -31,16 +41,18 @@ pub const Destination = struct {
 
 const Read = struct {
     id: clip.ReadId,
-    offer: clip.OfferId,
+    origin: Origin,
     destination: Destination,
     storage: []u8,
     len: usize = 0,
 };
 
-/// Only completed, validated payload storage may leave this owner.
+/// Complete payload storage. Selection text is validated here; copy
+/// drops still require application MIME-specific admission before finish.
 pub const Completed = struct {
     storage: []u8,
     len: usize,
+    drop: ?DragId = null,
 
     /// Borrow the complete admitted text.
     pub fn bytes(self: Completed) []const u8 {
@@ -59,6 +71,14 @@ const representations = [_]clip.Representation{
     .{ .mime = text_mimes[1], .blob = 0 },
     .{ .mime = text_mimes[2], .blob = 0 },
 };
+
+fn hasMime(inventory: *const clip.Inventory, mime: []const u8) bool {
+    for (0..inventory.count) |i| {
+        const name = inventory.name(i) orelse return false;
+        if (std.mem.eql(u8, mime, name)) return true;
+    }
+    return false;
+}
 
 fn chooseMime(inventory: *const clip.Inventory) ![]const u8 {
     for (text_mimes) |wanted| {
@@ -98,6 +118,7 @@ fn Selection(comptime primary: bool) type {
             return .{ .owner = try Owner.open(allocator, display, .{
                 .readers = 1,
                 .committed_bytes = paste_limit,
+                .accept_drops = !primary,
                 .publication = .{ .writers = writers, .sources = 4, .retained_bytes = retained_limit, .total_ns = total_ns, .idle_ns = idle_ns },
             }) };
         }
@@ -111,6 +132,79 @@ fn Selection(comptime primary: bool) type {
             if (bytes.len > copy_limit) return error.CopyLimit;
             try validate(bytes);
             try self.owner.publish(trigger orelse return error.NoClipboardTrigger, &.{bytes}, &representations);
+        }
+
+        /// Observe an ordinary-device drag without reading payloads.
+        pub fn hover(self: *Self) !?DragHover {
+            if (comptime primary) return error.DragDisabled;
+            return self.owner.dragHover();
+        }
+
+        /// Negotiate exactly one supported MIME at the current revision.
+        /// URI lists take precedence over other text representations.
+        pub fn chooseDrop(self: *Self, view: DragHover, accept: bool) !?DropFormat {
+            if (comptime primary) return error.DragDisabled;
+            var chosen: ?[]const u8 = null;
+            var format: ?DropFormat = null;
+            if (accept and view.copy_offered and self.read == null and try self.owner.pendingDrop() == null) {
+                var names: clip.Inventory = .{};
+                try self.owner.dragInventory(view.id, &names);
+                if (hasMime(&names, "text/uri-list")) {
+                    chosen = "text/uri-list";
+                    format = .files;
+                } else if (chooseMime(&names)) |mime| {
+                    chosen = mime;
+                    format = .text;
+                } else |failure| {
+                    if (failure != error.ClipboardTextUnavailable) return failure;
+                }
+            }
+            try self.owner.chooseDrag(view, chosen);
+            return format;
+        }
+
+        /// Borrow the exact retained drop; no clipboard selection fallback.
+        pub fn pendingDrop(self: *Self) !?DropView {
+            if (comptime primary) return error.DragDisabled;
+            return self.owner.pendingDrop();
+        }
+
+        /// Admit a single bounded copy-drop payload into the same read lane.
+        pub fn beginDrop(self: *Self, drop: DragId, destination: Destination, now: u64) !void {
+            if (comptime primary) return error.DragDisabled;
+            if (self.read != null) return error.ReadLimit;
+            const storage = try allocator.alloc(u8, paste_limit);
+            errdefer allocator.free(storage);
+            const id = try self.owner.receiveDrop(drop, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
+            self.read = .{ .id = id, .origin = .{ .drop = drop }, .destination = destination, .storage = storage };
+        }
+
+        /// Retire exactly this drop, including its live pipe, without finish.
+        pub fn discardDrop(self: *Self, drop: DragId) !void {
+            if (comptime primary) return error.DragDisabled;
+            try self.owner.discardDrop(drop);
+            if (self.read) |read| {
+                if (read.origin == .drop and std.meta.eql(read.origin.drop, drop)) {
+                    allocator.free(read.storage);
+                    self.read = null;
+                }
+            }
+        }
+
+        /// Confirm local consumption of one complete copy drop.
+        pub fn finishDrop(self: *Self, drop: DragId) !void {
+            if (comptime primary) return error.DragDisabled;
+            try self.owner.finishDrop(drop);
+        }
+
+        /// A hover may negotiate only while the shared receive lane is free.
+        pub fn readIdle(self: *const Self) bool {
+            return self.read == null;
+        }
+
+        /// True only while an exact copy-drop read occupies the shared lane.
+        pub fn readingDrop(self: *const Self) bool {
+            return if (self.read) |read| read.origin == .drop else false;
         }
 
         /// Observe selection authority without reading any payload.
@@ -156,12 +250,15 @@ fn Selection(comptime primary: bool) type {
             const storage = try allocator.alloc(u8, paste_limit);
             errdefer allocator.free(storage);
             const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
-            self.read = .{ .id = id, .offer = offer, .destination = destination, .storage = storage };
+            self.read = .{ .id = id, .origin = .{ .selection = offer }, .destination = destination, .storage = storage };
         }
 
         /// Revoke the exact pending read before changing local input ownership.
         pub fn cancel(self: *Self) !void {
             if (self.read) |read| {
+                if (comptime !primary) {
+                    if (read.origin == .drop) return self.discardDrop(read.origin.drop);
+                }
                 try self.owner.cancel(read.id);
                 allocator.free(read.storage);
                 self.read = null;
@@ -176,13 +273,21 @@ fn Selection(comptime primary: bool) type {
                 try self.cancel();
                 return null;
             }
-            const current = self.owner.selection() catch |failure| {
-                try self.cancel();
-                return failure;
-            };
-            if (!std.meta.eql(current, @as(?clip.OfferId, read.offer))) {
-                try self.cancel();
-                return error.ClipboardSuperseded;
+            if (read.origin == .selection) {
+                const current = self.owner.selection() catch |failure| {
+                    try self.cancel();
+                    return failure;
+                };
+                if (!std.meta.eql(current, @as(?Offer, read.origin.selection))) {
+                    try self.cancel();
+                    return error.ClipboardSuperseded;
+                }
+            } else if (comptime !primary) {
+                const current = try self.owner.pendingDrop();
+                if (current == null or !std.meta.eql(current.?.id, read.origin.drop) or current.?.phase != .reading) {
+                    try self.cancel();
+                    return error.StaleDrop;
+                }
             }
             const interest = try self.owner.interest(read.id);
             const progress = self.owner.step(read.id, now, try ready(interest.poll), read.storage[read.len..]) catch |failure| {
@@ -192,6 +297,12 @@ fn Selection(comptime primary: bool) type {
                     try self.cancel();
                 } else |state| {
                     if (state != error.StaleRead) return state;
+                    if (comptime !primary) {
+                        if (read.origin == .drop) {
+                            try self.discardDrop(read.origin.drop);
+                            return failure;
+                        }
+                    }
                     allocator.free(read.storage);
                     self.read = null;
                 }
@@ -200,10 +311,10 @@ fn Selection(comptime primary: bool) type {
             switch (progress) {
                 .bytes => |count| read.len += count,
                 .complete => {
-                    const completed: Completed = .{ .storage = read.storage, .len = read.len };
+                    const completed: Completed = .{ .storage = read.storage, .len = read.len, .drop = if (read.origin == .drop) read.origin.drop else null };
                     self.read = null;
                     errdefer completed.deinit();
-                    try validate(completed.bytes());
+                    if (completed.drop == null) try validate(completed.bytes());
                     return completed;
                 },
                 else => {},
@@ -252,6 +363,17 @@ fn Selection(comptime primary: bool) type {
             }
         }
     };
+}
+
+/// Convert a complete copy-drop payload to the canonical bounded paste.
+/// Caller owns output storage; plain text borrows the captured bytes.
+pub fn dropPayload(format: DropFormat, bytes: []const u8, output: []u8) ![]const u8 {
+    const text = switch (format) {
+        .text => try desktop.dropText(bytes),
+        .files => try desktop.dropUris(bytes, output),
+    };
+    if (text.len > paste_limit) return error.DropLimit;
+    return text;
 }
 
 // Bounded temporary metadata only. The Platform owner copies each unique
