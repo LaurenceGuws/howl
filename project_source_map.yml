@@ -102,8 +102,13 @@ experimental:
     geometry and exact click hits; one lazy workspace retires with its
     fields. wattle_main.zig owns actual editable-field provider focus,
     ordered transactions, painted context and disable fences. Terminal
-    provider IME, Settings/clipboard/drop/platform actions remain
-    unadmitted or refuse; no complete daily-driver parity claim.
+    provider IME remains unadmitted. wattle_clipboard.zig composes
+    the exact selected Wattle Platform ordinary clipboard lease, bounded
+    text payload, destination occurrence and reactor pipe interests.
+    wattle_main.zig admits real copy gestures and delivers complete paste
+    into the existing canonical worker or checked field. Terminal-originated
+    clipboard consent, primary selection, drops and remaining platform
+    actions remain unadmitted or refuse; no complete daily-driver parity claim.
     Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

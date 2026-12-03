@@ -17,6 +17,7 @@ const settings_input = @import("settings_input.zig");
 const settings_paint = @import("settings_paint.zig");
 const picker = @import("picker.zig");
 const ime = @import("wattle_ime.zig");
+const selection_clipboard = @import("wattle_clipboard.zig");
 const find = @import("find.zig");
 const terminal = @import("terminal.zig");
 const VT = @import("howl_vt").Terminal;
@@ -277,6 +278,8 @@ pub const App = struct {
     chooser: ?*font_chooser.Chooser = null,
     chooser_preview_base: ?config.Config = null,
     chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *ui.Painter } = null,
+    clipboard: ?selection_clipboard.Clipboard = null,
+    clipboard_trigger: ?W.DataTrigger = null,
     settings_scroll_offset: f32 = 0,
     settings_scroll_grab: ?f32 = null,
     color_drag: ?u8 = null,
@@ -406,7 +409,8 @@ pub const App = struct {
     pub fn notification(self: *App) wake.Notification {
         return wake.Notification.eventFd(self.wake_fd);
     }
-    /// No clipboard consent is admitted before platform/modal integration.
+    /// Terminal-originated clipboard consent remains explicitly unavailable
+    /// until its real approval gesture and broker publication are composed.
     pub fn clipboardBroker(_: *App) ?*@import("clipboard_broker.zig").Broker {
         return null;
     }
@@ -560,6 +564,7 @@ pub const App = struct {
     /// Immediately retire logical provider authority. The exact wire
     /// field is disabled after draining already queued provider facts.
     pub fn retireFieldPresentation(self: *App) void {
+        self.cancelClipboardRead();
         std.debug.assert(self.field_epoch != std.math.maxInt(u64));
         self.field_epoch += 1;
         self.cancelComposition();
@@ -579,6 +584,7 @@ pub const App = struct {
     }
 
     fn localFieldChange(self: *App) void {
+        self.cancelClipboardRead();
         if (self.preedit.len != 0) self.retireFieldPresentation() else self.cancelComposition();
         self.context_cause = .other;
         self.window.invalidate();
@@ -725,12 +731,60 @@ pub const App = struct {
                 .open_settings => try self.toggleSettings(),
                 else => return error.OverlayUnavailable,
             },
-            .paste_clipboard, .copy_selection => return error.ClipboardUnavailable,
+            .paste_clipboard => try self.beginClipboardPaste(),
+            .copy_selection => {
+                const bytes = try (try self.pane().requireOwner()).copySelection(allocator, selection_clipboard.copy_limit);
+                defer allocator.free(bytes);
+                try self.copyClipboard(bytes);
+            },
             .toggle_find => try self.toggleFind(),
             else => return error.ActionUnavailable,
         }
     }
+    fn clipboardDestination(self: *App) ?selection_clipboard.Destination {
+        if (!self.focused or !self.workspace.running or self.workspace.tab_count == 0 or !self.windowVisible()) return null;
+        const owner = self.pane().owner orelse return null;
+        const status = owner.snapshot();
+        if (status.closed or status.child_exit != null or status.failure != null) return null;
+        if (self.chooser) |chooser| {
+            if (chooser.button != null) return null;
+        } else if (self.settings_editor != null and self.settingsFieldOwner() == .none) return null;
+        return .{ .worker = owner.occurrenceIdentity(), .epoch = self.field_epoch, .field = self.overlay() };
+    }
+
+    fn cancelClipboardRead(self: *App) void {
+        if (self.clipboard) |*clipboard| clipboard.cancel() catch |failure| self.report(failure);
+    }
+
+    fn beginClipboardPaste(self: *App) !void {
+        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        // Retire composed ink before capturing the committed destination.
+        if (self.overlay()) self.localFieldChange();
+        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+        try clipboard.begin(destination, self.now);
+    }
+
+    fn copyClipboard(self: *App, bytes: []const u8) !void {
+        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        try clipboard.publish(self.clipboard_trigger, bytes);
+    }
+
+    fn clipboardTurn(self: *App) !void {
+        const clipboard = if (self.clipboard) |*value| value else return;
+        try clipboard.sendTurn(self.now);
+        const destination = self.clipboardDestination();
+        const completed = (try clipboard.readTurn(destination, self.now)) orelse return;
+        defer completed.deinit();
+        if (destination.?.field) {
+            // This is a completed payload, not a manufactured physical key
+            // or new selection authority. Reuse the exact field edit lane.
+            try self.fieldKey(null, null, .{}, completed.bytes());
+        } else try self.pane().submit(.{ .input = .{ .paste = completed.bytes() } });
+        self.window.invalidate();
+    }
+
     fn route(self: *App, fact: *const key.Fact) !bool {
+        if (fact.transition.action != .release) self.cancelClipboardRead();
         if (fact.transition.action == .press) {
             const before = self.settingsFieldOwner();
             self.color_drag = null;
@@ -755,21 +809,37 @@ pub const App = struct {
         const result = try key.route(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, field_owned);
         switch (result.route) {
             .command => |action| self.dispatch(action) catch |failure| self.report(failure),
-            .overlay => self.fieldKey(fact, result.text) catch |failure| self.report(failure),
+            .overlay => self.fieldKey(fact.transition.named, fact.shortcut, fact.transition.mods.effective, result.text) catch |failure| self.report(failure),
             .handled => if (result.text) |bytes| if (!field_owned) if (owner) |t| {
                 const status = t.snapshot();
                 if (status.failure == null and !status.closed) try t.submit(.{ .input = .{ .committed_text = bytes } });
             },
         }
-        return (result.route == .handled or result.route == .overlay) and fact.repeatable and fact.transition.action == .press and epoch == self.field_epoch;
+        // Clipboard actions are one-shot; a repeat cannot publish another
+        // selection or keep restarting an in-flight read.
+        const clipboard_key = if (fact.shortcut) |shortcut| shortcut == .ascii and fact.transition.mods.effective.control and
+            (shortcut.ascii == 'c' or shortcut.ascii == 'x' or shortcut.ascii == 'v') else false;
+        return !(clipboard_key and field_owned and result.route == .overlay) and (result.route == .handled or result.route == .overlay) and fact.repeatable and fact.transition.action == .press and epoch == self.field_epoch;
     }
 
-    // Apply only the shared logical field key/commit policy. Clipboard
-    // effects remain explicitly unavailable until their provider is composed.
-    fn editField(edit: *widgets.Text, buffer: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !fields.KeyEdit {
+    // Apply the existing checked editor, with effects admitted by the
+    // selected clipboard owner. A failed copy cannot cut the field.
+    fn editField(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !fields.KeyEdit {
         const result = try fields.keyEdit(edit, buffer, len, shortcut, mods);
         switch (result) {
-            .copy, .cut, .paste => return error.ClipboardUnavailable,
+            .copy, .cut => {
+                const selected = (try edit.editor.selected(buffer[0..len.*])) orelse return .ignored;
+                try self.copyClipboard(buffer[selected.start..selected.end]);
+                if (result == .cut) {
+                    try edit.erase(buffer, len, false);
+                    return .changed;
+                }
+                return .ignored;
+            },
+            .paste => {
+                try self.beginClipboardPaste();
+                return .ignored;
+            },
             .ignored => if (bytes) |text_bytes| {
                 try edit.insert(buffer, len, text_bytes);
                 return .changed;
@@ -781,7 +851,7 @@ pub const App = struct {
 
     /// Use actual local text and the same checked editor for Settings.
     pub fn settingsTextKey(self: *App, edit: *widgets.Text, bytes: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, committed: ?[]const u8) !bool {
-        const result = try editField(edit, bytes, len, shortcut, mods, committed);
+        const result = try self.editField(edit, bytes, len, shortcut, mods, committed);
         if (result != .ignored) self.localFieldChange();
         return result == .changed;
     }
@@ -801,26 +871,25 @@ pub const App = struct {
         if (!std.meta.eql(before, self.settingsFieldOwner())) self.settingsFieldBoundary();
     }
 
-    fn fieldKey(self: *App, fact: *const key.Fact, bytes: ?[]const u8) !void {
-        const named = fact.transition.named;
+    fn fieldKey(self: *App, named: ?VT.NamedKey, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
         if (self.rename_editor) |*editor| {
             if (named == .escape) return self.finishRename(false);
             if (named == .enter) return self.finishRename(true);
-            if (try editField(&editor.edit, &editor.bytes, &editor.len, fact.shortcut, fact.transition.mods.effective, bytes) != .ignored) self.localFieldChange();
+            if (try self.editField(&editor.edit, &editor.bytes, &editor.len, shortcut, mods, bytes) != .ignored) self.localFieldChange();
             return;
         }
-        if (self.chooser != null) return ChooserUI.chooserKey(self, fact.shortcut, fact.transition.mods.effective, bytes);
+        if (self.chooser != null) return ChooserUI.chooserKey(self, shortcut, mods, bytes);
         if (self.settings_editor != null) {
             const before = self.settingsFieldOwner();
             defer self.reconcileSettingsField(before);
-            return InputUI.settingsKey(self, fact.shortcut, fact.transition.mods.effective, bytes);
+            return InputUI.settingsKey(self, shortcut, mods, bytes);
         }
         if (self.palette) |*value| {
-            if (try self.paletteNavigate(named, fact.transition.mods.effective)) {
+            if (try self.paletteNavigate(named, mods)) {
                 try self.paletteReconcile();
                 return;
             }
-            const result = try editField(&value.edit, &value.query, &value.len, fact.shortcut, fact.transition.mods.effective, bytes);
+            const result = try self.editField(&value.edit, &value.query, &value.len, shortcut, mods, bytes);
             if (result == .changed) value.reset();
             if (result != .ignored) self.localFieldChange();
             try self.paletteReconcile();
@@ -831,10 +900,10 @@ pub const App = struct {
         if (named == .escape) return self.toggleFind();
         if (named == .enter or named == .keypad_enter or named == .up or named == .down) {
             self.localFieldChange();
-            return self.findRequest(p, .{ .serial = 0, .kind = if (named == .up or fact.transition.mods.effective.shift) .previous else .next });
+            return self.findRequest(p, .{ .serial = 0, .kind = if (named == .up or mods.shift) .previous else .next });
         }
         var candidate = p.finder.?;
-        const result = try editField(&candidate.edit, &candidate.bytes, &candidate.len, fact.shortcut, fact.transition.mods.effective, bytes);
+        const result = try self.editField(&candidate.edit, &candidate.bytes, &candidate.len, shortcut, mods, bytes);
         if (result == .ignored) return;
         // Retire preedit before findRequest clears it. Do not publish a
         // candidate query unless the actual worker admits its serial.
@@ -1132,6 +1201,7 @@ pub const App = struct {
     }
     fn pointerFact(self: *App, event: api.input.Event) !void {
         if (try self.axes.observe(event)) |batch| {
+            if (batch.samples.len != 0) self.cancelClipboardRead();
             if (batch.reset_before) self.wheel.reset();
             for (batch.samples) |scroll| {
                 if (self.rename_editor != null) self.wheel.reset() else if (self.chooser != null) ChooserUI.chooserScroll(self, scroll.detents()) else if (self.settings_editor != null) try InputUI.settingsWheel(self, scroll) else if (self.palette != null) try self.paletteScroll(scroll.detents()) else try self.wheelTerminal(scroll);
@@ -1190,6 +1260,7 @@ pub const App = struct {
                     return;
                 }
                 if (b.pressed) {
+                    self.cancelClipboardRead();
                     if (try self.fieldPointer(x, y, button, mods)) return;
                     if (try self.continueCapture(x, y, button, mods)) return;
                     if (button == .left and self.drag == .none) {
@@ -1252,6 +1323,7 @@ pub const App = struct {
             if (!self.workspace.running) return;
             const event = switch (delivery) {
                 .ime => |provider| {
+                    if (provider == .transaction) self.cancelClipboardRead();
                     if (self.adapter.needsFence()) try self.finishModifier();
                     self.providerEvent(&provider) catch |failure| self.report(failure);
                     continue;
@@ -1263,6 +1335,8 @@ pub const App = struct {
                 .key, .keyboard_enter, .keyboard_leave, .keyboard_map, .inherited_release, .button => try self.finishModifier(),
                 else => {},
             };
+            self.clipboard_trigger = event.dataTrigger();
+            defer self.clipboard_trigger = null;
             switch (event.value) {
                 .keyboard_enter => {
                     self.focused = true;
@@ -1273,7 +1347,10 @@ pub const App = struct {
                     try self.adapter.retireOccurrence(&self.keyboard);
                     self.focused = false;
                 },
-                .keyboard_map => |map| try self.adapter.replaceMap(&self.keyboard, map.modifiers),
+                .keyboard_map => |map| {
+                    self.cancelClipboardRead();
+                    try self.adapter.replaceMap(&self.keyboard, map.modifiers);
+                },
                 .inherited_release => |m| {
                     try self.adapter.inheritedRelease(m);
                     self.keyboard.observeModifiers(self.adapter.modifierState());
@@ -1466,6 +1543,8 @@ pub const App = struct {
         return due;
     }
     fn deinit(self: *App) void {
+        if (self.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
+        self.clipboard = null;
         if (self.chooser != null) ChooserUI.releaseChooser(self);
         self.discardSettings();
         for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
@@ -1476,8 +1555,8 @@ pub const App = struct {
 };
 
 const Wake = enum { transport, worker, timer, interrupted };
-// One exact connection interest at a time, plus the worker eventfd.
-fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64) !Wake {
+// One exact connection interest plus the worker eventfd and live pipe jobs.
+fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard) !Wake {
     if (try display.conn.dispatchPending() != 0) return .transport;
     switch (try display.flushSome()) {
         .idle, .transferred, .blocked, .interrupted => {},
@@ -1488,8 +1567,12 @@ fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64) !Wake {
     };
     var admitted = true;
     defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
-    var fds = [_]linux.pollfd{ interest.poll, .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 } };
-    var result = try api.wait.until(&fds, deadline);
+    var fds: [2 + selection_clipboard.interest_count]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    fds[0] = interest.poll;
+    fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+    var due = deadline;
+    if (clipboard) |value| try value.interests(fds[2..], &due);
+    var result = try api.wait.until(&fds, due);
     if (result == .timeout) result = try api.wait.readyNow(&fds);
     switch (result) {
         .timeout => return .timer,
@@ -1534,11 +1617,11 @@ pub fn main(initial: std.process.Init) !void {
     // zig-audit: acknowledge catch_unreachable
     // reason: Display retirement releases the only connection in the domain.
     defer domain.deinit() catch unreachable;
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true });
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true });
     defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
     const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
     while (!display.ready()) {
-        if (try waitFor(display, fd, startup_deadline) == .timer) return error.DisplayTimeout;
+        if (try waitFor(display, fd, startup_deadline, null) == .timer) return error.DisplayTimeout;
     }
     const surface = try W.Surface.create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
     defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
@@ -1546,6 +1629,10 @@ pub fn main(initial: std.process.Init) !void {
     defer renderer.deinit();
     var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
     defer app.deinit();
+    app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
+        error.ClipboardUnavailable, error.SeatRequired => null,
+        else => return failure,
+    };
     app.now = try api.wait.nowNs();
     try app.createTab(try app.startup(), null);
     while (app.workspace.running and !surface.closed) {
@@ -1554,13 +1641,15 @@ pub fn main(initial: std.process.Init) !void {
         if (!app.workspace.running or surface.closed) break;
         if (app.visibility_retry_pending) app.syncVisible();
         try app.consequences();
+        app.now = try api.wait.nowNs();
+        app.clipboardTurn() catch |failure| app.report(failure);
         try app.selectionTick();
         if (surface.canDraw() and surface.dirty) {
             try app.prepare();
             if (try surface.draw(&app, App.paint) == .presented) app.presented();
         }
         try app.imeTurn();
-        const reason = try waitFor(display, fd, app.deadline());
+        const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null);
         app.now = try api.wait.nowNs();
         if (reason == .worker or reason == .timer) surface.invalidate();
         if (!display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {

@@ -158,6 +158,8 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "discovery_match", "fontconfig", "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text", "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition" }) |name|
         wattle_root.addImport(name, root.import_table.get(name).?);
     wattle_root.addImport("wattle_window", window.module("wattle_window_libwayland"));
+    const platform = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"platform"}) });
+    wattle_root.addImport("wattle_platform", platform.module("wattle_platform"));
     wattle_root.addImport("wattle_render", render.module("wattle_render"));
     wattle_root.addImport("wattle_ui", presentation);
     wattle_root.addImport("wattle_text_visual", visual);

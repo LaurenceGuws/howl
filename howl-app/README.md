@@ -372,8 +372,17 @@ Editable-field surrounding text is a scalar-aligned window of at most
 4000 UTF-8 bytes retaining the full selection. An oversized selection
 omits surrounding text; stale cropped or out-of-window deletion refuses
 without mutating the field. Commit and preedit remain independent.
-Clipboard copy/paste/consent, drops, hyperlink activation and
-additional windows remain unavailable or unadmitted. Pointer
+Ordinary clipboard copy/paste uses the selected Wattle Platform owner
+on the existing Window reactor. Explicit user copy publishes captured
+UTF-8 under one real delivered input ticket. Paste admits only complete
+UTF-8 text within the existing 65524-byte worker limit, with exact
+selection/focus and local destination identity; new edits or input-owner
+retirement cancel a pending paste. Field copy/cut/paste shares checked
+editor policy; terminal paste uses canonical VT framing. Non-text,
+malformed UTF-8, embedded NUL and excess bytes refuse without partial
+delivery. Terminal-originated clipboard writes/consent, primary
+selection, drops, hyperlink activation and additional windows remain
+unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic
