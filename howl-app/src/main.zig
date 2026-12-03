@@ -221,6 +221,17 @@ pub const App = struct {
     /// Shared app gesture or accepted-lattice operation.
     pub const resizePane = Gestures.resizePane;
     const Work = workspace.ForHost(@This(), Types);
+    const Fields = @import("field_policy.zig").ForHost(@This(), Types);
+
+    /// Rename takes precedence over the incumbent's other overlay owners.
+    pub fn closeOtherEditors(self: *App) void {
+        self.palette = null;
+        self.closeSettings();
+    }
+
+    /// SDL's existing cancellation is performed by gain/loseKeyboard.
+    pub fn retireFieldPresentation(_: *App) void {}
+
     /// Execute the shared workspace action; false delegates a host effect.
     pub const dispatchCommon = Work.dispatchCommon;
 
@@ -867,61 +878,14 @@ pub const App = struct {
             try self.clippedText(label, button, button.x + 6);
         }
     }
-    /// Open the incumbent tab-title editor.
-    pub fn beginRename(self: *App) !void {
-        if (self.rename_editor != null) return;
-        var editor: RenameEditor = .{ .tab = self.tab() };
-        const status = self.pane().snapshot();
-        const current = self.tab().title.resolve(status.title[0..status.title_len]);
-        // An oversized or malformed application title must not prevent a manual name.
-        if (current.len <= editor.bytes.len and tab_title.valid(current))
-            try editor.edit.insert(&editor.bytes, &editor.len, current);
-        try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
-        try self.loseKeyboard();
-        self.keyboard.retireOverlay();
-        self.palette = null;
-        self.closeSettings();
-        self.rename_editor = editor;
-        self.setNotice("Rename tab: Enter saves · Esc cancels · empty restores automatic title");
-    }
-    /// Retire the current tab-title editor.
-    pub fn clearRename(self: *App) void {
-        if (self.rename_editor == null) return;
-        self.rename_editor = null;
-        self.keyboard.retireOverlay();
-        self.keyboard.suppress_text = true;
-        self.notice_len = 0;
-    }
-    fn finishRename(self: *App, commit: bool) !void {
-        const editor = self.rename_editor orelse return;
-        if (commit) {
-            var owned = false;
-            for (self.workspace.tabs[0..self.workspace.tab_count]) |value| if (value == editor.tab) {
-                owned = true;
-                break;
-            };
-            if (!owned) return error.TabClosed;
-            try editor.tab.title.set(editor.bytes[0..editor.len]);
-        }
-        self.clearRename();
-        try self.gainKeyboard();
-    }
-    fn renameField(self: *const App) !layout.Rect {
-        const editor = self.rename_editor orelse return error.TabClosed;
-        for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |value, index| if (value == editor.tab) {
-            // A hidden one-tab header stays hidden: editing floats above the pane
-            // rather than resizing the canonical terminal for a transient field.
-            if (self.headerHeight() == 0) return .{
-                .x = 8,
-                .y = 8,
-                .width = @max(1, @min(400, self.width - 16)),
-                .height = 30,
-            };
-            const rect = self.headerTabs(self.width).body(@intCast(index));
-            return .{ .x = rect.x + 3, .y = rect.y + 2, .width = @max(1, rect.width - 6), .height = @max(1, rect.height - 4) };
-        };
-        return error.TabClosed;
-    }
+    /// Open the shared tab-title editor.
+    pub const beginRename = Fields.beginRename;
+    /// Retire the shared title editor.
+    pub const clearRename = Fields.clearRename;
+    /// Commit or cancel the exact live tab-title draft.
+    pub const finishRename = Fields.finishRename;
+    /// Resolve shared title editor geometry.
+    pub const renameField = Fields.renameField;
     fn renameKey(self: *App, key: c.SDL_KeyboardEvent) !void {
         if (key.key == c.SDLK_ESCAPE) return self.finishRename(false);
         if (key.key == c.SDLK_RETURN) return self.finishRename(true);
@@ -954,35 +918,33 @@ pub const App = struct {
     pub fn textKey(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, event_value: c.SDL_KeyboardEvent) !bool {
         const key = event_value.key;
         const mods = sdl_input.semanticModifiers(event_value.mod);
-        if (mods.control and key == c.SDLK_A) {
-            try edit.editor.selectAll(buffer[0..len.*]);
-            self.keyboard.suppress_text = true;
-        } else if (mods.control and (key == c.SDLK_C or key == c.SDLK_X)) {
-            self.keyboard.suppress_text = true;
-            if (try edit.editor.selected(buffer[0..len.*])) |range| {
-                try self.copyClipboard(buffer[range.start..range.end]);
-                if (key == c.SDLK_X) {
-                    try edit.erase(buffer, len, false);
-                    return true;
+        switch (@import("field_policy.zig").keyEdit(edit, buffer, len, sdl_input.shortcutKey(key), mods) catch |failure| return failure) {
+            .ignored, .navigated => return false,
+            .select_all => {
+                self.keyboard.suppress_text = true;
+                return false;
+            },
+            .changed => return true,
+            .copy, .cut => {
+                const action = if (key == c.SDLK_X) @import("field_policy.zig").KeyEdit.cut else .copy;
+                self.keyboard.suppress_text = true;
+                if (try edit.editor.selected(buffer[0..len.*])) |range| {
+                    try self.copyClipboard(buffer[range.start..range.end]);
+                    if (action == .cut) {
+                        try edit.erase(buffer, len, false);
+                        return true;
+                    }
                 }
-            }
-        } else if (mods.control and key == c.SDLK_V) {
-            self.keyboard.suppress_text = true;
-            const text = c.SDL_GetClipboardText() orelse return error.SDL;
-            defer c.SDL_free(text);
-            try edit.insert(buffer, len, std.mem.span(text));
-            return true;
-        } else switch (key) {
-            c.SDLK_LEFT, c.SDLK_RIGHT => try edit.navigate(buffer[0..len.*], if (key == c.SDLK_LEFT) -1 else 1, mods.shift),
-            c.SDLK_HOME, c.SDLK_END => try edit.editor.jump(buffer[0..len.*], if (key == c.SDLK_HOME) 0 else len.*, mods.shift),
-            c.SDLK_BACKSPACE, c.SDLK_DELETE => {
-                if (mods.control and key == c.SDLK_BACKSPACE) try edit.editor.selectAll(buffer[0..len.*]);
-                try edit.erase(buffer, len, key == c.SDLK_DELETE);
+                return false;
+            },
+            .paste => {
+                self.keyboard.suppress_text = true;
+                const text = c.SDL_GetClipboardText() orelse return error.SDL;
+                defer c.SDL_free(text);
+                try edit.insert(buffer, len, std.mem.span(text));
                 return true;
             },
-            else => {},
         }
-        return false;
     }
     /// Paint an editable text field using the shared UI style.
     pub fn drawField(self: *App, rect: layout.Rect, edit: *widgets.Text, text: []const u8, placeholder: []const u8, active: bool) !void {
@@ -1125,37 +1087,12 @@ pub const App = struct {
             p.list.reveal(try p.indices(self.configuration, &matches), self.paletteRows());
         }
     }
-    fn findRequest(self: *App, p: *Pane, request: find.Request) !void {
-        if (p.selection_serial == std.math.maxInt(u64)) return error.SelectionSerialLimit;
-        var admitted = request;
-        admitted.serial = p.selection_serial + 1;
-        try p.submit(.{ .find = admitted });
-        p.selection_serial = admitted.serial;
-        if (p.finder) |*editor| editor.serial = admitted.serial;
-        p.selection_hit = null;
-        self.notice_len = 0;
-        self.cancelComposition();
-    }
-    fn toggleFind(self: *App) !void {
-        const p = self.pane();
-        try self.loseKeyboard();
-        if (p.finder != null) {
-            try self.findRequest(p, .{ .serial = 0, .kind = .close });
-            p.finder = null;
-        } else {
-            try self.findRequest(p, try find.Request.query(0, ""));
-            p.finder = .{ .serial = p.selection_serial };
-        }
-        try self.gainKeyboard();
-    }
-    fn findAppend(self: *App, text: []const u8) !void {
-        const p = self.pane();
-        var editor = p.finder.?;
-        try editor.edit.insert(&editor.bytes, &editor.len, text);
-        try self.findRequest(p, try find.Request.query(0, editor.bytes[0..editor.len]));
-        editor.serial = p.selection_serial;
-        p.finder = editor;
-    }
+    /// Admit a canonical worker Find request.
+    pub const findRequest = Fields.findRequest;
+    /// Toggle the shared pane Find owner.
+    pub const toggleFind = Fields.toggleFind;
+    /// Commit a checked Find query edit.
+    pub const findAppend = Fields.findAppend;
     fn findKey(self: *App, event_key: c.SDL_KeyboardEvent) !void {
         const p = self.pane();
         switch (event_key.key) {
@@ -1182,18 +1119,11 @@ pub const App = struct {
         const field = findField(rect);
         const colors = try self.uiPalette();
         try fill(self.renderer, field, colors.active);
-        const query_rect: layout.Rect = .{ .x = field.x + 6, .y = field.y, .width = @max(1, field.width * 0.55 - 12), .height = field.height };
+        const query_rect = @import("field_policy.zig").findQuery(field);
         try self.drawField(query_rect, &editor.edit, editor.bytes[0..editor.len], "Find — type text", true);
-        const progress = status.search;
         var buffer: [128]u8 = undefined;
-        const text = if (progress.serial != editor.serial) "Waiting…" else if (progress.failure) |failure| @errorName(failure) else switch (progress.phase) {
-            .idle => "Enter next · Shift+Enter previous · Esc",
-            .scanning => try std.fmt.bufPrint(&buffer, "{d} matches · searching {d}/{d}", .{ progress.count, progress.scanned, progress.total }),
-            .complete, .incomplete => try std.fmt.bufPrint(&buffer, "{d}/{d}{s} · Enter next · Esc", .{ if (progress.current) |index| index + 1 else @as(u16, 0), progress.count, if (progress.phase == .incomplete) " · capped" else "" }),
-            .stale => "Changed — Enter refreshes · Esc",
-            .failed => "Search failed · Enter retries",
-        };
-        const info_rect: layout.Rect = .{ .x = field.x + field.width * 0.55, .y = field.y, .width = @max(1, field.width * 0.45 - 6), .height = field.height };
+        const text = try @import("field_policy.zig").findLabel(status.search, editor.serial, &buffer);
+        const info_rect = @import("field_policy.zig").findInfo(field);
         try self.clippedText(text, info_rect, info_rect.x);
     }
 

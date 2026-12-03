@@ -89,8 +89,14 @@ experimental:
     single-window Local app using libwayland, retained CPU panes and
     header, Wattle labels/icons, and eventfd readiness. The root app-host
     and child host options default to SDL; Wattle is opt-in and not yet
-    installed. Missing modal/IME/clipboard/drop/platform actions refuse
-    or remain unadmitted; no complete daily-driver parity claim.
+    installed. Rename and Find use the shared field_policy.zig lifecycle and logical
+    key policy. field_presentation.zig borrows the exact Wattle path-backed
+    painter, retaining visual lines, source mapping, selection/preedit
+    geometry and exact click hits; one lazy workspace retires with its
+    fields. wattle_main.zig owns actual editable-field provider focus,
+    ordered transactions, painted context and disable fences. Terminal
+    provider IME, other modal/clipboard/drop/platform actions remain
+    unadmitted or refuse; no complete daily-driver parity claim.
     Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,
@@ -115,11 +121,15 @@ experimental:
     Settings document and pixel acceptance tests live in settings_ui_test.zig.
     Field mutation and logical grapheme navigation use Wattle UI's pure
     editor over the exact VT-selected Unicode module; widgets retains
-    field syntax and scroll policy. SDL field painting remains incumbent.
+    field syntax, caret affinity and scroll policy. SDL field painting
+    remains incumbent. The Wattle host shares field lifecycle and
+    logical keys with SDL, using a 5120-scalar retained visual selection
+    over the exact existing Text and Unicode owners.
     Local child-only environment overlays preserve parent state and canonical
     terminal identity. Frame stalls and projection failures cannot stop canonical
     service. SDL preedit/caret/commit is proved; independent Wattle
-    provider transaction admission is qualified. Actual Wattle app
-    field presentation, surrounding-context lifecycle and candidate
-    popup observation remain open.
+    provider transaction admission is qualified. Actual Wattle rename
+    and Find compose editable-field provider context from painted
+    geometry and exact source offsets; provider terminal IME and
+    candidate popup positioning remain separate qualification scope.
     Its package check includes the complete ruleset-3 source audit.

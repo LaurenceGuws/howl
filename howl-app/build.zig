@@ -136,20 +136,41 @@ pub fn build(b: *std.Build) void {
     // Select UI once: the same Text, Editor and Render identities reach
     // the canonical projection, pane backend and retained chrome painter.
     const ui = text;
+    // Settings accepts 4095 committed bytes and the app preedit limit is
+    // 1024. The exact same VT Unicode and low-level Text identities
+    // compose the bounded visual presentation only for the Wattle host.
+    const properties = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"unicode"}), .@"unicode-bidi" = false, .@"unicode-scripts" = true });
+    const bidi = wattle_build.unicode_build.addBidiModule(b, ui.path("wattle-unicode"), target, optimize, 5120);
+    const line = wattle_build.text_build.addLineModuleCapacity(b, ui.path("wattle-text"), target, optimize, ui.module("wattle_text"), unicode, 5120);
+    const visual = wattle_build.text_build.addVisualModule(b, ui.path("wattle-text"), target, optimize, line, bidi, properties.module("wattle_unicode_script"));
+    const presentation = wattle_build.ui_build.addPresentationModule(b, ui.path("wattle-ui"), target, optimize, ui.module("wattle_render"), scalar_editor, ui.module("wattle_text"), visual);
+    std.debug.assert(presentation.import_table.get("wattle_unicode").? == unicode);
+    std.debug.assert(presentation.import_table.get("wattle_ui_editor").? == scalar_editor);
+    std.debug.assert(presentation.import_table.get("wattle_render").? == render.module("wattle_render"));
+    std.debug.assert(presentation.import_table.get("wattle_text").? == root.import_table.get("wattle_text").?);
+    test_step.dependOn(wattle_build.unicode_build.addBidiProof(b, bidi));
+    test_step.dependOn(wattle_build.text_build.addLineProof(b, ui.path("wattle-text"), target, optimize, line, ui.module("wattle_text"), ui.module("wattle_text_test_fonts")));
+    test_step.dependOn(wattle_build.text_build.addVisualProof(b, ui.path("wattle-text"), target, optimize, visual, ui.module("wattle_text_test_fonts")));
     const wattle_root = b.createModule(.{ .root_source_file = b.path("src/wattle_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "fontconfig", "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text", "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition" }) |name|
         wattle_root.addImport(name, root.import_table.get(name).?);
     wattle_root.addImport("wattle_window", window.module("wattle_window_libwayland"));
     wattle_root.addImport("wattle_render", render.module("wattle_render"));
-    wattle_root.addImport("wattle_ui", ui.module("wattle_ui"));
+    wattle_root.addImport("wattle_ui", presentation);
+    wattle_root.addImport("wattle_text_visual", visual);
     wattle_root.addImport("wattle_icons", ui.module("wattle_icons"));
     const wattle_app = b.addExecutable(.{ .name = "howl-app", .root_module = wattle_root, .use_llvm = true, .use_lld = false });
+    const field_tests = b.addTest(.{ .name = "howl-wattle-fields", .root_module = wattle_root, .use_llvm = true, .use_lld = false });
+    const field_run = b.addRunArtifact(field_tests);
+    b.step("test:wattle-fields", "Prove actual Wattle editable field ownership and paint").dependOn(&field_run.step);
+    test_step.dependOn(&field_run.step);
     const selected_app = if (host == .wattle) wattle_app else app;
     b.installArtifact(selected_app);
     b.step("build:wattle", "Compile the opt-in Wattle Local host").dependOn(&wattle_app.step);
     const check = b.step("check", "Compile both graphical hosts and the shared proofs");
     check.dependOn(&app.step);
     check.dependOn(&wattle_app.step);
+    check.dependOn(&field_tests.step);
     check.dependOn(&tests.step);
     check.dependOn(&output_tests.step);
     check.dependOn(&worker_tests.step);

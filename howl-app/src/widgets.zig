@@ -6,11 +6,15 @@ const grapheme = @import("wattle_ui_grapheme_editor");
 
 /// Field syntax checked before mutation; complete values remain configuration policy.
 pub const Kind = enum { text, number, color };
+/// Logical side of an ambiguous visual caret, independent of presentation.
+pub const Affinity = enum { upstream, downstream };
+
 /// Field policy over the shared checked editor. The host retains only
 /// syntax, scroll and logical shortcut choices, not a splice implementation.
 pub const Text = struct {
     editor: shared.Editor = .{},
     scroll: f32 = 0,
+    affinity: Affinity = .downstream,
     kind: Kind = .text,
 
     fn insertedText(value: shared.Candidate) bool {
@@ -46,6 +50,7 @@ pub const Text = struct {
         // The successful checked splice guarantees valid UTF-8 and a
         // scalar cursor. These boundary queries cannot refuse its result.
         self.normalizeCommittedCaret(buffer[0..len.*]);
+        self.affinity = .upstream;
     }
 
     fn constraint(self: Text) shared.Constraint {
@@ -61,11 +66,13 @@ pub const Text = struct {
     /// syntax; deletion-only may leave incomplete values.
     pub fn replaceIme(self: *Text, buffer: []u8, len: *usize, range: shared.Range, bytes: []const u8, commit: bool) shared.Error!void {
         try self.editor.replaceRange(buffer, len, range, bytes, if (commit) self.constraint() else null);
+        self.affinity = if (commit) .upstream else .downstream;
     }
 
     /// Ordinary movement is logical extended-grapheme navigation.
     pub fn navigate(self: *Text, bytes: []const u8, direction: i8, extend: bool) grapheme.Error!void {
         try grapheme.move(&self.editor, bytes, if (direction < 0) .previous else .next, extend);
+        self.affinity = if (direction < 0) .downstream else .upstream;
     }
 
     /// Ordinary deletion admits only whole graphemes. Explicit IME byte
@@ -75,6 +82,7 @@ pub const Text = struct {
         // Deletion may join the retained neighbors without expanding
         // the requested deletion.
         self.normalizeCommittedCaret(buffer[0..len.*]);
+        self.affinity = .downstream;
     }
 
     fn normalizeCommittedCaret(self: *Text, bytes: []const u8) void {

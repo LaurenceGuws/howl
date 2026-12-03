@@ -7,8 +7,14 @@ const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const icons = @import("wattle_icons");
 const Catalog = icons.Catalog(&.{ .lucide_x, .lucide_minus, .lucide_plus, .lucide_chevron_right, .lucide_ellipsis });
-const text = @import("wattle_text");
 const workspace = @import("workspace.zig");
+const fields = @import("field_policy.zig");
+const field_view = @import("field_presentation.zig");
+const widgets = @import("widgets.zig");
+const ime = @import("wattle_ime.zig");
+const find = @import("find.zig");
+const terminal = @import("terminal.zig");
+const VT = @import("howl_vt").Terminal;
 const gestures = @import("workspace_pointer.zig");
 const canvas = @import("wattle_canvas.zig");
 const config = @import("config.zig");
@@ -34,6 +40,7 @@ const Types = workspace.Types(canvas.Canvas);
 const Pane = Types.Pane;
 const Gestures = gestures.ForHost(App, Pane);
 const Work = workspace.ForHost(App, Types);
+const Fields = fields.ForHost(App, Types);
 const ms = std.time.ns_per_ms;
 
 fn rgb(c: Color) render.Rgb {
@@ -52,21 +59,16 @@ fn target(bytes: []u8, w: u32, h: u32, stride: usize) !render.Target {
     return render.Target.init(bytes, .{ .width_px = w, .height_px = h, .stride_bytes = stride, .max_bytes = bytes.len });
 }
 
-// Same accepted font recipe. Wattle copies bounded font bytes at init.
-fn painter(io: std.Io, renderer: *render.Renderer, fonts: *const fonts_module.Fonts, scale: f32) !*ui.Painter {
-    var data: [6][]const u8 = undefined;
+// The same configured path recipe as the terminal and incumbent UI.
+fn painter(renderer: *render.Renderer, fonts: *const fonts_module.Fonts, scale: f32) !*ui.Painter {
+    var fallbacks: [5][]const u8 = undefined;
     var count: usize = 0;
-    var total: usize = 0;
-    defer for (data[0..count]) |bytes| allocator.free(bytes);
-    for ([_]usize{ 0, 4, 5, 6, 7, 8 }) |i| {
-        if (fonts.paths[i].len == 0) continue;
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fonts.paths[i], allocator, .limited(@min(text.max_font_bytes, text.max_font_set_bytes - total)));
-        data[count] = bytes;
+    for (fonts.paths[4..]) |path| {
+        if (path.len == 0) continue;
+        fallbacks[count] = path;
         count += 1;
-        total += bytes.len;
     }
-    if (count == 0) return error.FontMissing;
-    return ui.Painter.init(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = data[0], .fallbacks = data[1..count] });
+    return ui.Painter.initPath(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = fonts.paths[0], .fallbacks = fallbacks[0..count] });
 }
 const HeaderSink = struct {
     canvas: render.Canvas,
@@ -154,6 +156,47 @@ const HeaderCache = struct {
     }
 };
 
+// Complete painted editor context. The wire receipt borrows only this
+// copied snapshot during synchronous publication, never a mutable draft.
+const FieldContext = struct {
+    epoch: u64,
+    bytes: [@import("tab_title.zig").limit + 1]u8 = @splat(0),
+    len: usize,
+    cursor: i32,
+    anchor: i32,
+    rectangle: api.ime.Rectangle,
+    cause: @FieldType(api.ime.Context, "cause"),
+
+    fn wire(self: *const FieldContext) api.ime.Context {
+        return .{
+            .surrounding = .{ .text = self.bytes[0..self.len :0], .cursor = self.cursor, .anchor = self.anchor },
+            .rectangle = self.rectangle,
+            .cause = self.cause,
+        };
+    }
+
+    fn capture(epoch: u64, bytes: []const u8, edit: widgets.Text, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) !FieldContext {
+        if (bytes.len > @import("tab_title.zig").limit) return error.FieldContextLimit;
+        try edit.editor.validate(bytes);
+        const x = std.math.clamp(@round(rect.x / scale), 0, @max(0, width - 1));
+        const y = std.math.clamp(@round(rect.y / scale), 0, @max(0, height - 1));
+        var result: FieldContext = .{
+            .epoch = epoch,
+            .len = bytes.len,
+            .cursor = @intCast(edit.editor.cursor),
+            .anchor = @intCast(edit.editor.anchor orelse edit.editor.cursor),
+            .rectangle = .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(1, @min(width - x, @round(rect.width / scale)))), .height = @intFromFloat(@max(1, @min(height - y, @round(rect.height / scale)))) },
+            .cause = cause,
+        };
+        @memcpy(result.bytes[0..bytes.len], bytes);
+        return result;
+    }
+};
+
+fn innerField(rect: layout.Rect) layout.Rect {
+    return .{ .x = rect.x + 7, .y = rect.y + 3, .width = @max(1, rect.width - 14), .height = @max(1, rect.height - 6) };
+}
+
 /// Actual Local workspace with selected Window and renderer owners.
 pub const App = struct {
     init: std.process.Init,
@@ -178,6 +221,15 @@ pub const App = struct {
     focused: bool = false,
     visibility_retry_pending: bool = false,
     rename_editor: ?Types.RenameEditor = null,
+    field_workspace: ?*field_view.Workspace = null,
+    field_used: bool = false,
+    field_epoch: u64 = 1,
+    preedit: field_view.Preedit = .{},
+    painted_context: ?FieldContext = null,
+    published_context: ?FieldContext = null,
+    ime_field: ?struct { field: api.ime.Field, epoch: u64 } = null,
+    context_cause: @FieldType(api.ime.Context, "cause") = .other,
+
     capture: ?Gestures.PointerCapture = null,
     wheel: pointer.WheelOwner(Pane) = .{},
     selecting: ?Gestures.SelectionDrag = null,
@@ -335,31 +387,90 @@ pub const App = struct {
     }
     /// Retire the old logical input owner.
     pub fn loseKeyboard(self: *App) !void {
+        const was_overlay = self.overlay();
+        self.retireFieldPresentation();
+        self.keyboard.retireOverlay();
+        self.cursor_deadline = null;
+        if (self.workspace.tab_count != 0) {
+            self.pane().blink.reset();
+            self.pane().motion.reset();
+        }
         try self.finishPointer();
         self.wheel.reset();
         self.cancelPaneDrag();
         self.display.input.cancelActiveRepeat();
         try self.keyboard.releaseTerminal();
-        if (self.workspace.tab_count == 0 or !self.focused) return;
+        if (self.workspace.tab_count == 0 or !self.focused or was_overlay) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
         if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .out } });
     }
-    /// Route actual focus to the newly active worker.
+    /// Route actual focus only when a terminal owns input.
     pub fn gainKeyboard(self: *App) !void {
-        if (self.workspace.tab_count == 0 or !self.focused) return;
+        if (self.workspace.tab_count == 0 or !self.focused or self.overlay()) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
         if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .in } });
     }
-    /// No rename editor is admitted yet.
-    pub fn clearRename(self: *App) void {
-        std.debug.assert(self.rename_editor == null);
+
+    /// Shared actual tab-title draft.
+    pub const beginRename = Fields.beginRename;
+    /// Shared retirement and commit/cancel rules.
+    pub const clearRename = Fields.clearRename;
+    /// Commit or cancel the exact live title draft.
+    pub const finishRename = Fields.finishRename;
+    /// Resolve the existing rename editor geometry.
+    pub const renameField = Fields.renameField;
+    /// Submit a canonical worker search request.
+    pub const findRequest = Fields.findRequest;
+    /// Open or close the existing Find editor.
+    pub const toggleFind = Fields.toggleFind;
+    /// Insert through the existing staged Find query policy.
+    pub const findAppend = Fields.findAppend;
+
+    /// No other modal owners are admitted in this host slice.
+    pub fn closeOtherEditors(_: *App) void {}
+
+    /// Immediately retire logical provider authority. The exact wire
+    /// field is disabled after draining already queued provider facts.
+    pub fn retireFieldPresentation(self: *App) void {
+        std.debug.assert(self.field_epoch != std.math.maxInt(u64));
+        self.field_epoch += 1;
+        self.cancelComposition();
+        self.published_context = null;
+        self.context_cause = .other;
     }
-    /// Explicit refusal until field presentation is ready.
-    pub fn beginRename(_: *App) !void {
-        return error.FieldPresentationUnavailable;
+
+    /// Clear transient field composition, not committed bytes.
+    pub fn cancelComposition(self: *App) void {
+        self.preedit.clear();
+        self.painted_context = null;
     }
+
+    fn overlay(self: *const App) bool {
+        return self.workspace.tab_count != 0 and
+            (self.rename_editor != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
+    }
+
+    fn localFieldChange(self: *App) void {
+        if (self.preedit.len != 0) self.retireFieldPresentation() else self.cancelComposition();
+        self.context_cause = .other;
+        self.window.invalidate();
+    }
+
+    fn fieldWorkspace(self: *App) !*field_view.Workspace {
+        if (self.field_workspace == null) self.field_workspace = try field_view.Workspace.create(allocator);
+        return self.field_workspace.?;
+    }
+
+    fn retireWorkspace(self: *App) void {
+        if (self.field_workspace) |value| {
+            value.destroy();
+            self.ui_painter.releaseVisualScratch();
+        }
+        self.field_workspace = null;
+    }
+
     /// Explicit refusal until palette presentation is ready.
     pub fn openPalette(_: *App, _: bool) !void {
         return error.OverlayUnavailable;
@@ -394,35 +505,242 @@ pub const App = struct {
     fn dispatch(self: *App, action: bindings_module.Target) !void {
         if (!self.targetEnabled(action)) return;
         self.notice_len = 0;
+        if (!(action == .action and action.action == .rename_tab)) try self.finishRename(false);
         if (try self.dispatchCommon(action)) return;
         switch (action) {
             .action => |a| switch (a) {
                 .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
                 .new_window => return error.NewWindowUnavailable,
-                .rename_tab => return error.FieldPresentationUnavailable,
+                .rename_tab => try self.beginRename(),
                 else => return error.OverlayUnavailable,
             },
             .paste_clipboard, .copy_selection => return error.ClipboardUnavailable,
-            .toggle_find => return error.FieldPresentationUnavailable,
+            .toggle_find => try self.toggleFind(),
             else => return error.ActionUnavailable,
         }
     }
     fn route(self: *App, fact: *const key.Fact) !bool {
         if (fact.transition.action == .press) self.cancelPaneDrag();
-        const command = if (!fact.compose_consumed) self.bindings.find(fact.shortcut, fact.transition.mods.effective) else null;
+        const epoch = self.field_epoch;
+        const field_owned = self.overlay();
+        const command = if (!fact.compose_consumed and self.rename_editor == null) self.bindings.find(fact.shortcut, fact.transition.mods.effective) else null;
         const owner = self.pane().owner;
-        const result = try key.route(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, false);
-        if (result.text) |bytes| if (owner) |t| {
-            const status = t.snapshot();
-            if (status.failure == null and !status.closed) try t.submit(.{ .input = .{ .committed_text = bytes } });
-        };
+        const result = try key.route(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, field_owned);
         switch (result.route) {
             .command => |action| self.dispatch(action) catch |failure| self.report(failure),
-            .handled => {},
-            .overlay => return error.OverlayUnavailable,
+            .overlay => self.fieldKey(fact, result.text) catch |failure| self.report(failure),
+            .handled => if (result.text) |bytes| if (!field_owned) if (owner) |t| {
+                const status = t.snapshot();
+                if (status.failure == null and !status.closed) try t.submit(.{ .input = .{ .committed_text = bytes } });
+            },
         }
-        return result.route == .handled and fact.repeatable and fact.transition.action == .press;
+        return (result.route == .handled or result.route == .overlay) and fact.repeatable and fact.transition.action == .press and epoch == self.field_epoch;
     }
+
+    // Apply only the shared logical field key/commit policy. Clipboard
+    // effects remain explicitly unavailable until their provider is composed.
+    fn editField(edit: *widgets.Text, buffer: []u8, len: *usize, fact: *const key.Fact, bytes: ?[]const u8) !fields.KeyEdit {
+        const result = try fields.keyEdit(edit, buffer, len, fact.shortcut, fact.transition.mods.effective);
+        switch (result) {
+            .copy, .cut, .paste => return error.ClipboardUnavailable,
+            .ignored => if (bytes) |text_bytes| {
+                try edit.insert(buffer, len, text_bytes);
+                return .changed;
+            },
+            else => {},
+        }
+        return result;
+    }
+
+    fn fieldKey(self: *App, fact: *const key.Fact, bytes: ?[]const u8) !void {
+        const named = fact.transition.named;
+        if (self.rename_editor) |*editor| {
+            if (named == .escape) return self.finishRename(false);
+            if (named == .enter) return self.finishRename(true);
+            if (try editField(&editor.edit, &editor.bytes, &editor.len, fact, bytes) != .ignored) self.localFieldChange();
+            return;
+        }
+        const p = self.pane();
+        if (p.finder == null) return error.NoFieldOwner;
+        if (named == .escape) return self.toggleFind();
+        if (named == .enter or named == .keypad_enter or named == .up or named == .down) {
+            self.localFieldChange();
+            return self.findRequest(p, .{ .serial = 0, .kind = if (named == .up or fact.transition.mods.effective.shift) .previous else .next });
+        }
+        var candidate = p.finder.?;
+        const result = try editField(&candidate.edit, &candidate.bytes, &candidate.len, fact, bytes);
+        if (result == .ignored) return;
+        // Retire preedit before findRequest clears it. Do not publish a
+        // candidate query unless the actual worker admits its serial.
+        self.localFieldChange();
+        if (result == .changed) {
+            try self.findRequest(p, try find.Request.query(0, candidate.bytes[0..candidate.len]));
+            candidate.serial = p.selection_serial;
+        }
+        p.finder = candidate;
+    }
+
+    fn fieldHit(self: *App, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, x: f32, extend: bool) !void {
+        defer self.consume_left_release = true;
+        // A click on composed ink cancels that occurrence; it cannot
+        // reinterpret its display-only offset as a committed source byte.
+        if (self.preedit.len != 0) {
+            self.localFieldChange();
+            return;
+        }
+        const surface = render.Rect{ .x = 0, .y = 0, .width = @intFromFloat(@round(self.width * self.scale)), .height = @intFromFloat(@round(self.height * self.scale)) };
+        const inner = clip(innerField(rect), self.scale).intersect(surface) orelse return;
+        const offset = x * self.scale - @as(f32, @floatFromInt(inner.x)) + edit.scroll * self.scale;
+        const w = try self.fieldWorkspace();
+        const hit = try w.hit(self.ui_painter, bytes, offset);
+        try edit.editor.jump(bytes, hit.byte, extend);
+        edit.affinity = if (hit.side == .upstream) .upstream else .downstream;
+        self.localFieldChange();
+    }
+
+    fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier) !bool {
+        if (self.rename_editor) |*editor| {
+            const rect = try self.renameField();
+            if (button == .left and rect.contains(x, y)) {
+                try self.fieldHit(rect, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
+                return true;
+            }
+            try self.finishRename(true);
+            if (y >= self.headerHeight()) {
+                if (button == .left) self.consume_left_release = true;
+                return true;
+            }
+        }
+        if (button != .left or self.capture != null or self.selecting != null or self.scrolling != null or self.drag != .none) return false;
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const visible = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        for (places[0..visible.panes]) |place| {
+            const p = self.tab().panes[place.pane].?;
+            if (p.finder == null) continue;
+            const bar = gestures.findField(gestures.terminalContent(place.rect, p.snapshot().closed));
+            if (!bar.contains(x, y)) continue;
+            try self.focusPane(place.pane);
+            const query = fields.findQuery(bar);
+            if (query.contains(x, y)) {
+                const editor = &p.finder.?;
+                try self.fieldHit(query, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
+            }
+            self.consume_left_release = true;
+            return true;
+        }
+        return false;
+    }
+
+    fn drawField(self: *App, sink: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
+        self.field_used = true;
+        const colors = try self.uiPalette();
+        try sink.fill(rect, if (active) colors.accent else colors.border);
+        try sink.fill(.{ .x = rect.x + 1, .y = rect.y + 1, .width = @max(0, rect.width - 2), .height = @max(0, rect.height - 2) }, colors.panel);
+        const inner = innerField(rect);
+        const admitted = clip(inner, self.scale).intersect(sink.canvas.bounds) orelse return;
+        const w = try self.fieldWorkspace();
+        const anchor = w.paint(self.ui_painter, try sink.canvas.child(admitted), bytes, edit, if (active and self.focused) &self.preedit else null, placeholder, colors, self.scale, active, self.focused) catch |failure| {
+            if (!field_view.isPresentationRefusal(failure)) return failure;
+            // Refusal is visible and never silently changes source text.
+            try sink.label(@errorName(failure), inner, inner.x, colors.accent, self.scale);
+            return;
+        };
+        if (active and self.focused) self.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.context_cause);
+    }
+
+    fn providerEvent(self: *App, event: *const api.ime.Event) !void {
+        switch (event.*) {
+            .enter => self.window.invalidate(),
+            .leave => |focus| {
+                if (self.ime_field) |held| if (std.meta.eql(held.field.focus, focus)) {
+                    self.ime_field = null;
+                    self.retireFieldPresentation();
+                    self.window.invalidate();
+                };
+            },
+            .transaction => |*tx| {
+                const held = self.ime_field orelse return;
+                if (held.epoch != self.field_epoch or !self.focused or !self.overlay()) return;
+                var next = self.preedit;
+                var changed = false;
+                if (self.rename_editor) |*editor| {
+                    var candidate = editor.*;
+                    const admitted = (try ime.applyEditor(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    changed = candidate.len != editor.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], editor.bytes[0..editor.len]) or !std.meta.eql(candidate.edit.editor, editor.edit.editor) or candidate.edit.affinity != editor.edit.affinity;
+                    editor.* = candidate;
+                } else {
+                    const p = self.pane();
+                    const prior = p.finder.?;
+                    var candidate = prior;
+                    const admitted = (try ime.applyEditor(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const query_changed = candidate.len != prior.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], prior.bytes[0..prior.len]);
+                    changed = query_changed or !std.meta.eql(candidate.edit.editor, prior.edit.editor) or candidate.edit.affinity != prior.edit.affinity;
+                    if (query_changed) {
+                        try self.findRequest(p, try find.Request.query(0, candidate.bytes[0..candidate.len]));
+                        candidate.serial = p.selection_serial;
+                    }
+                    p.finder = candidate;
+                }
+                const preedit_changed = next.len != self.preedit.len or !std.mem.eql(u8, next.bytes[0..next.len], self.preedit.bytes[0..self.preedit.len]) or !std.meta.eql(next.cursor, self.preedit.cursor);
+                self.preedit = next;
+                if (changed or preedit_changed) {
+                    self.keyboard.beginComposition();
+                    self.context_cause = .input_method;
+                    self.painted_context = null;
+                    self.window.invalidate();
+                }
+            },
+        }
+    }
+
+    fn imeTurn(self: *App) !void {
+        const focus = self.display.input.imeFocus();
+        if (self.ime_field) |held| {
+            if (focus == null or !std.meta.eql(held.field.focus, focus.?)) {
+                self.ime_field = null;
+                self.retireFieldPresentation();
+                self.window.invalidate();
+            } else if (held.epoch != self.field_epoch or !self.focused or !self.overlay()) {
+                self.display.disableIme(held.field) catch |failure| switch (failure) {
+                    error.ImeTransitionPending => return,
+                    else => return failure,
+                };
+                self.ime_field = null;
+                self.published_context = null;
+            }
+        }
+        if (focus == null or !self.focused or !self.overlay() or self.display.input.imeTransitionPending() or self.window.dirty) return;
+        const context = self.painted_context orelse {
+            // No admitted visual geometry: do not leave provider authority
+            // attached to a field that can no longer publish its anchor.
+            if (self.ime_field) |held| {
+                self.retireFieldPresentation();
+                self.display.disableIme(held.field) catch |failure| switch (failure) {
+                    error.ImeTransitionPending => return,
+                    else => return failure,
+                };
+                self.ime_field = null;
+                self.window.invalidate();
+            }
+            return;
+        };
+        if (context.epoch != self.field_epoch) return;
+        if (self.ime_field) |held| {
+            if (self.published_context) |published| if (std.meta.eql(published, context)) return;
+            if (!try self.display.updateIme(held.field, context.wire())) return;
+        } else {
+            const field = self.display.enableIme(focus.?, context.wire()) catch |failure| switch (failure) {
+                error.ImeTransitionPending => return,
+                else => return failure,
+            };
+            self.ime_field = .{ .field = field, .epoch = self.field_epoch };
+        }
+        self.published_context = context;
+    }
+
     fn finishModifier(self: *App) !void {
         if (self.adapter.finishFence()) |fact| {
             self.sync_covers_modifier = false;
@@ -434,7 +752,9 @@ pub const App = struct {
     fn pointerFact(self: *App, event: api.input.Event) !void {
         if (try self.axes.observe(event)) |batch| {
             if (batch.reset_before) self.wheel.reset();
-            for (batch.samples) |scroll| try self.wheelTerminal(scroll);
+            for (batch.samples) |scroll| {
+                if (self.rename_editor != null) self.wheel.reset() else try self.wheelTerminal(scroll);
+            }
             if (batch.reset_after) self.wheel.reset();
         }
         const mods = key.modifiers(event.pointer_modifiers);
@@ -458,7 +778,7 @@ pub const App = struct {
                 const y = mouse.logical(e.at.y);
                 self.hover_point = .{ .x = x, .y = y };
                 if (self.window_grab or self.chrome_pressed != .none) return;
-                if (!try self.moveGesture(x, y, mods)) try self.terminalMotion(x, y, mods);
+                if (self.rename_editor == null and !try self.moveGesture(x, y, mods)) try self.terminalMotion(x, y, mods);
             },
             .button => |b| {
                 const button = mouse.button(b.code) orelse return;
@@ -469,6 +789,7 @@ pub const App = struct {
                     return;
                 }
                 if (b.pressed) {
+                    if (try self.fieldPointer(x, y, button, mods)) return;
                     if (try self.continueCapture(x, y, button, mods)) return;
                     if (button == .left and self.drag == .none) {
                         const hit = chrome.hit(x, y, self.width, self.height, self.headerTabs(self.width), .{ .maximized = self.window.toplevel_state.maximized, .fullscreen = self.window.toplevel_state.fullscreen }, self.headerHeight() != 0);
@@ -516,8 +837,16 @@ pub const App = struct {
     }
 
     fn drain(self: *App) !void {
-        while (self.display.input.popFor(self.window.surface)) |event| {
+        while (self.display.input.popDeliveryFor(self.window.surface)) |delivery| {
             if (!self.workspace.running) return;
+            const event = switch (delivery) {
+                .ime => |provider| {
+                    if (self.adapter.needsFence()) try self.finishModifier();
+                    self.providerEvent(&provider) catch |failure| self.report(failure);
+                    continue;
+                },
+                .input => |event| event,
+            };
             // Non-owning pointer activity is not a keyboard fence.
             if (self.adapter.needsFence()) switch (event.value) {
                 .key, .keyboard_enter, .keyboard_leave, .keyboard_map, .inherited_release, .button => try self.finishModifier(),
@@ -573,7 +902,9 @@ pub const App = struct {
         self.height = @floatFromInt(logical.height);
         const next = @as(f32, @floatFromInt(self.window.scale)) / 120;
         if (next == self.scale) return;
-        const replacement = try painter(self.init.io, self.renderer, self.fonts, next);
+        const replacement = try painter(self.renderer, self.fonts, next);
+        self.retireWorkspace();
+        self.painted_context = null;
         self.ui_painter.deinit();
         self.ui_painter = replacement;
         self.scale = next;
@@ -621,6 +952,8 @@ pub const App = struct {
         const sink = HeaderSink{ .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         try self.header.draw(self, sink);
         self.cursor_deadline = null;
+        self.painted_context = null;
+        self.field_used = false;
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
@@ -631,7 +964,7 @@ pub const App = struct {
             try sink.fill(place.rect, colors.panel);
             if (p.canvas.frame()) |cut| {
                 const placed = pointer.placement(rect, cut.surface, self.scale);
-                const focused = self.focused and place.pane == self.tab().tree.active and !status.closed and p.graphics_failure == null;
+                const focused = self.focused and place.pane == self.tab().tree.active and !self.overlay() and !status.closed and p.graphics_failure == null;
                 const cfg = self.configuration.value;
                 const now = self.now / ms;
                 const show = p.blink.update(now, cut, focused, .{ .policy = cfg.cursor_blink, .interval_ms = cfg.cursor_blink_interval_ms, .idle_ms = cfg.cursor_blink_idle_ms });
@@ -648,6 +981,15 @@ pub const App = struct {
                     try sink.fill(bar.track, colors.idle);
                     try sink.fill(bar.thumb, colors.border);
                 };
+            }
+            if (p.finder) |*editor| {
+                const field = gestures.findField(rect);
+                try sink.fill(field, colors.active);
+                const active = place.pane == self.tab().tree.active and self.rename_editor == null;
+                try self.drawField(sink, fields.findQuery(field), &editor.edit, editor.bytes[0..editor.len], "Find — type text", active);
+                var buffer: [128]u8 = undefined;
+                const info = fields.findInfo(field);
+                try sink.label(try fields.findLabel(status.search, editor.serial, &buffer), info, info.x, colors.text, self.scale);
             }
             const failure = if (p.creation_failure) |f| @errorName(f) else if (p.graphics_failure) |f| @errorName(f) else if (status.failure) |f| @errorName(f) else if (status.presentation_failure) |f| @errorName(f) else if (p.font_failure) |f| @errorName(f) else null;
             if (failure != null or status.closed) {
@@ -670,6 +1012,9 @@ pub const App = struct {
                 try sink.label(view.text(), inner, inner.x + 12, colors.text, self.scale);
             }
         }
+        if (self.rename_editor) |*editor|
+            try self.drawField(sink, try self.renameField(), &editor.edit, editor.bytes[0..editor.len], "Automatic title", true);
+        if (!self.field_used) self.retireWorkspace();
         try drawing.end();
     }
     fn presented(self: *App) void {
@@ -704,6 +1049,7 @@ pub const App = struct {
     fn deinit(self: *App) void {
         for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
         self.header.deinit();
+        self.retireWorkspace();
         self.ui_painter.deinit();
     }
 };
@@ -767,7 +1113,7 @@ pub fn main(initial: std.process.Init) !void {
     // zig-audit: acknowledge catch_unreachable
     // reason: Display retirement releases the only connection in the domain.
     defer domain.deinit() catch unreachable;
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape });
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true });
     defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
     const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
     while (!display.ready()) {
@@ -777,7 +1123,7 @@ pub fn main(initial: std.process.Init) !void {
     defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
     const renderer = try render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{ .max_textures = 64 * 260 + 256, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 256 * 1024 * 1024 } });
     defer renderer.deinit();
-    var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(init.io, renderer, &fonts, 1) };
+    var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
     defer app.deinit();
     app.now = try api.wait.nowNs();
     try app.createTab(try app.startup(), null);
@@ -792,6 +1138,7 @@ pub fn main(initial: std.process.Init) !void {
             try app.prepare();
             if (try surface.draw(&app, App.paint) == .presented) app.presented();
         }
+        try app.imeTurn();
         const reason = try waitFor(display, fd, app.deadline());
         app.now = try api.wait.nowNs();
         if (reason == .worker or reason == .timer) surface.invalidate();
@@ -799,4 +1146,21 @@ pub fn main(initial: std.process.Init) !void {
             if (try display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
         }
     }
+}
+
+test {
+    // zig-audit: acknowledge discard
+    // reason: Compile and collect actual Wattle field paint proofs.
+    _ = @import("field_presentation.zig");
+}
+
+test "painted context keeps committed scalar offsets and clamps physical anchor to surface" {
+    const bytes = "e\xcc\x81";
+    const edit: widgets.Text = .{ .editor = try @import("wattle_ui_editor").Editor.init(bytes, 1, 0) };
+    const context = try FieldContext.capture(7, bytes, edit, .{ .x = 321, .y = 15, .width = 1.5, .height = 27 }, 1.5, 214, 30, .other);
+    const wire = context.wire();
+    try std.testing.expectEqualStrings(bytes, wire.surrounding.?.text);
+    try std.testing.expectEqual(@as(i32, 1), wire.surrounding.?.cursor);
+    try std.testing.expectEqual(@as(i32, 0), wire.surrounding.?.anchor);
+    try std.testing.expectEqual(api.ime.Rectangle{ .x = 213, .y = 10, .width = 1, .height = 18 }, wire.rectangle.?);
 }

@@ -336,14 +336,23 @@ a system binary or change Home's dogfood selection.
 The Wattle executable uses libwayland, retained CPU panes and header,
 the shared workspace lifecycle and actions, existing saved profiles,
 Fontconfig discovery, the actual VT/PTy worker, and eventfd readiness.
-The app build composes one Text, Editor and Render identity; it does not
-select the independent visual-line layout graph. Labels use Wattle's
-bounded retained text and icon painters. It supports the common
+The app build composes one Text, Editor and Render identity; the Wattle
+host selects bounded 5120-scalar visual layout over VT's existing
+Unicode owner. The default SDL executable still imports only low-level
+Text and pure editing. Labels and fields use the exact same Wattle
+path-backed retained glyph painter and selected icons. It supports the common
 tab/pane/focus/resize/scroll/selection actions and actual toplevel
 controls. This is a migration target, not a complete daily-driver
-replacement. Rename, Find editing, Settings, command/profile menus,
-clipboard copy/paste/consent, drops, hyperlink activation, additional
-windows and provider IME remain unavailable or unadmitted. Pointer
+replacement. Rename and Find use the existing shared editor and worker search.
+The active field has retained visual geometry, grapheme-safe hit
+positions, source-preserving missing-glyph display, selection ink and
+composed preedit. Editable-field text-input-v3 uses exact field
+occurrences, complete ordered provider transactions, committed source
+byte offsets and the painted caret anchor; the previous field retires
+before a new one is enabled. Provider popup placement and terminal
+IME remain separate qualification scope. Settings, command/profile
+menus, clipboard copy/paste/consent, drops, hyperlink activation and
+additional windows remain unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic
@@ -380,8 +389,10 @@ scalar byte edits excluding selection, and commits use existing field
 constraints. Preedit remains separate, bounded to the current 1024-byte
 app capacity. A terminal has no editable surrounding buffer: provider
 deletion refuses rather than synthesizing Backspace. The accepted
-commit uses the canonical text-only event. Full Wattle application
-focus and field presentation are not yet installed or qualified.
+commit uses the canonical text-only event. The opt-in Wattle application now composes this admission for
+rename and Find fields, including actual provider focus, committed
+surrounding text and painted cursor rectangle. No terminal provider
+IME or full application cutover is claimed.
 
 For a native Linux build with pinned, statically linked SDL3 (3.4.20),
 SDL3_ttf (3.2.2), and the Wattle Text-owned FreeType/HarfBuzz engines:
