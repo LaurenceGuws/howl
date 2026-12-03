@@ -1,6 +1,5 @@
 //! Shared caption geometry and native window hit policy.
 const std = @import("std");
-const c = @import("desktop");
 const Rect = @import("layout.zig").Rect;
 
 /// Logical-pixel chrome rhythm. Four-pixel outer and peer gaps keep full-size
@@ -173,24 +172,28 @@ pub fn headerAt(tabs: Tabs, x: f32, y: f32) HeaderTarget {
     }
     return if (tabs.caption().contains(x, y)) .caption else .none;
 }
-/// Native drag/resize policy; compositor flags remain authoritative.
-pub fn hit(x: f32, y: f32, width: f32, tall: f32, tabs: Tabs, flags: c.SDL_WindowFlags, visible: bool) c.SDL_HitTestResult {
-    if (flags & c.SDL_WINDOW_FULLSCREEN != 0 or x < 0 or y < 0 or x >= width or y >= tall) return c.SDL_HITTEST_NORMAL;
-    if (flags & c.SDL_WINDOW_MAXIMIZED == 0) {
+/// Compositor-confirmed toplevel state for caption hit testing.
+pub const WindowState = struct { maximized: bool = false, fullscreen: bool = false };
+/// Exact app-selected interactive chrome action, not a backend request.
+pub const Hit = enum { normal, move, top_left, top_right, bottom_left, bottom_right, top, bottom, left, right };
+/// Native drag/resize policy; compositor state remains authoritative.
+pub fn hit(x: f32, y: f32, width: f32, tall: f32, tabs: Tabs, state: WindowState, visible: bool) Hit {
+    if (state.fullscreen or x < 0 or y < 0 or x >= width or y >= tall) return .normal;
+    if (!state.maximized) {
         const left = x < 4;
         const right = x >= width - 4;
         const top = y < 4;
         const bottom = y >= tall - 4;
-        if (top and left) return c.SDL_HITTEST_RESIZE_TOPLEFT;
-        if (top and right) return c.SDL_HITTEST_RESIZE_TOPRIGHT;
-        if (bottom and left) return c.SDL_HITTEST_RESIZE_BOTTOMLEFT;
-        if (bottom and right) return c.SDL_HITTEST_RESIZE_BOTTOMRIGHT;
-        if (top) return c.SDL_HITTEST_RESIZE_TOP;
-        if (bottom) return c.SDL_HITTEST_RESIZE_BOTTOM;
-        if (left) return c.SDL_HITTEST_RESIZE_LEFT;
-        if (right) return c.SDL_HITTEST_RESIZE_RIGHT;
+        if (top and left) return .top_left;
+        if (top and right) return .top_right;
+        if (bottom and left) return .bottom_left;
+        if (bottom and right) return .bottom_right;
+        if (top) return .top;
+        if (bottom) return .bottom;
+        if (left) return .left;
+        if (right) return .right;
     }
-    return if (visible and tabs.caption().contains(x, y)) c.SDL_HITTEST_DRAGGABLE else c.SDL_HITTEST_NORMAL;
+    return if (visible and tabs.caption().contains(x, y)) .move else .normal;
 }
 /// Pointer-relative chip drag with bounded reorder geometry.
 pub const Drag = struct {
@@ -213,13 +216,13 @@ pub const Drag = struct {
     }
 };
 test "custom caption excludes controls and tabs; maximized/fullscreen never resize" {
-    try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_RESIZE_TOPLEFT), hit(1, 1, 1000, 650, Tabs.init(2, 1000, false), 0, true));
-    try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(1, 1, 1000, 650, Tabs.init(2, 1000, false), c.SDL_WINDOW_MAXIMIZED, true));
-    try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(400, 20, 1000, 650, Tabs.init(2, 1000, false), c.SDL_WINDOW_FULLSCREEN, true));
+    try std.testing.expectEqual(@as(Hit, .top_left), hit(1, 1, 1000, 650, Tabs.init(2, 1000, false), .{}, true));
+    try std.testing.expectEqual(@as(Hit, .normal), hit(1, 1, 1000, 650, Tabs.init(2, 1000, false), .{ .maximized = true }, true));
+    try std.testing.expectEqual(@as(Hit, .normal), hit(400, 20, 1000, 650, Tabs.init(2, 1000, false), .{ .fullscreen = true }, true));
     const drag = caption(2, 1000);
-    try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_DRAGGABLE), hit(drag.x + 1, 20, 1000, 650, Tabs.init(2, 1000, false), 0, true));
-    try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(settings(1000).x + 1, 20, 1000, 650, Tabs.init(2, 1000, false), 0, true));
-    try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(20, 20, 1000, 650, Tabs.init(2, 1000, false), 0, true));
+    try std.testing.expectEqual(@as(Hit, .move), hit(drag.x + 1, 20, 1000, 650, Tabs.init(2, 1000, false), .{}, true));
+    try std.testing.expectEqual(@as(Hit, .normal), hit(settings(1000).x + 1, 20, 1000, 650, Tabs.init(2, 1000, false), .{}, true));
+    try std.testing.expectEqual(@as(Hit, .normal), hit(20, 20, 1000, 650, Tabs.init(2, 1000, false), .{}, true));
 }
 test "dragged chip preserves grab offset, reorders at midpoint and clamps outside header" {
     const rect = tab(0, 3, 1000);
@@ -257,7 +260,7 @@ test "compact header keeps controls and caption above terminal at fractional wid
             const cap = caption(count, width);
             try std.testing.expect(chip.y + chip.height == height - Geometry.bottom);
             try std.testing.expect(cap.y + cap.height <= height);
-            try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(cap.x + cap.width / 2, height + 0.01, width, 700, Tabs.init(count, width, false), c.SDL_WINDOW_MAXIMIZED, true));
+            try std.testing.expectEqual(@as(Hit, .normal), hit(cap.x + cap.width / 2, height + 0.01, width, 700, Tabs.init(count, width, false), .{ .maximized = true }, true));
             try std.testing.expect(!chip.contains(chip.x + 1, height));
             try std.testing.expect(!plus(count, width).contains(chip.x + 1, height));
         }
@@ -271,10 +274,10 @@ test "profile button never becomes caption; hidden header retains only native ed
             const menu = profiles(count, width);
             try std.testing.expectEqual(plus_rect.x + plus_rect.width + Geometry.action_gap, menu.x);
             try std.testing.expect(menu.x + menu.width <= settings(width).x);
-            try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(menu.x + 16, 20, width, 650, Tabs.init(count, width, false), 0, true));
+            try std.testing.expectEqual(@as(Hit, .normal), hit(menu.x + 16, 20, width, 650, Tabs.init(count, width, false), .{}, true));
             const cap = caption(count, width);
-            try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(cap.x + cap.width / 2, 20, width, 650, Tabs.init(count, width, false), 0, false));
-            try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_RESIZE_TOPLEFT), hit(1, 1, width, 650, Tabs.init(count, width, false), 0, false));
+            try std.testing.expectEqual(@as(Hit, .normal), hit(cap.x + cap.width / 2, 20, width, 650, Tabs.init(count, width, false), .{}, false));
+            try std.testing.expectEqual(@as(Hit, .top_left), hit(1, 1, width, 650, Tabs.init(count, width, false), .{}, false));
         }
     }
 }
@@ -286,7 +289,7 @@ test "fit shares all tab space equally while fixed stays capped and controls rem
             for (1..count) |i| try std.testing.expectEqual(fitted.tab(0).width, fitted.tab(@intCast(i)).width);
             try std.testing.expectApproxEqAbs(@max(@as(f32, 20), (width - 266) / @as(f32, @floatFromInt(count))), fitted.stride, 0.001);
             try std.testing.expect(fitted.profiles().x + 32 <= settings(width).x);
-            try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_NORMAL), hit(fitted.tab(0).x + 8, 20, width, 650, fitted, 0, true));
+            try std.testing.expectEqual(@as(Hit, .normal), hit(fitted.tab(0).x + 8, 20, width, 650, fitted, .{}, true));
         }
     }
     const fitted = Tabs.init(2, 1000, true);
@@ -339,7 +342,7 @@ test "four-pixel header rhythm preserves full-height peer hits at fractional and
         try std.testing.expectEqual(Geometry.right, width - rightmost.x - rightmost.width);
         try std.testing.expect(headerAt(tabs, rightmost.x + rightmost.width - 1, 12) == .window);
         try std.testing.expect(headerAt(tabs, width - Geometry.right / 2, 12) == .none);
-        try std.testing.expectEqual(@as(c.SDL_HitTestResult, c.SDL_HITTEST_RESIZE_RIGHT), hit(width - 1, 12, width, 700, tabs, 0, true));
+        try std.testing.expectEqual(@as(Hit, .right), hit(width - 1, 12, width, 700, tabs, .{}, true));
         for ([_]Rect{ add, menu, settings(width), control(.minimize, width), control(.maximize, width), control(.close, width) }) |target| {
             try std.testing.expectEqual(first.y, target.y);
             try std.testing.expectEqual(first.height, target.height);

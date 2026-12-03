@@ -1,0 +1,802 @@
+//! Opt-in Local host: selected libwayland Window and retained CPU panes.
+//! Workspace, chrome, terminal input and gestures remain app-owned.
+const std = @import("std");
+const api = @import("wattle_window");
+const W = api.Window;
+const render = @import("wattle_render");
+const ui = @import("wattle_ui");
+const icons = @import("wattle_icons");
+const Catalog = icons.Catalog(&.{ .lucide_x, .lucide_minus, .lucide_plus, .lucide_chevron_right, .lucide_ellipsis });
+const text = @import("wattle_text");
+const workspace = @import("workspace.zig");
+const gestures = @import("workspace_pointer.zig");
+const canvas = @import("wattle_canvas.zig");
+const config = @import("config.zig");
+const fonts_module = @import("fonts.zig");
+const wake = @import("host_wake.zig");
+const key = @import("wattle_input.zig");
+const mouse = @import("wattle_pointer.zig");
+const bindings_module = @import("keybindings.zig");
+const pointer = @import("pointer.zig");
+const chrome = @import("chrome.zig");
+const layout = @import("layout.zig");
+const scrollbar = @import("scrollbar.zig");
+const policy = @import("pane_paint.zig");
+const toast = @import("status_toast.zig");
+const host_status = @import("program_status.zig");
+const Color = @import("howl_vt_output_commands").Color;
+const allocator = std.heap.smp_allocator;
+const linux = std.os.linux;
+const Palette = @import("app_palette.zig").ForColor(Color);
+const Header = @import("header_paint.zig").ForColor(Color);
+const HeaderIcon = @import("header_paint.zig").Icon;
+const Types = workspace.Types(canvas.Canvas);
+const Pane = Types.Pane;
+const Gestures = gestures.ForHost(App, Pane);
+const Work = workspace.ForHost(App, Types);
+const ms = std.time.ns_per_ms;
+
+fn rgb(c: Color) render.Rgb {
+    return .{ .red = c.r, .green = c.g, .blue = c.b };
+}
+fn physical(r: layout.Rect, s: f32) render.FractionalRect {
+    return .{ .x = @as(f64, r.x) * s, .y = @as(f64, r.y) * s, .width = @as(f64, r.width) * s, .height = @as(f64, r.height) * s };
+}
+fn clip(r: layout.Rect, s: f32) render.Rect {
+    const p = physical(r, s);
+    const x = @floor(p.x);
+    const y = @floor(p.y);
+    return .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(0, @ceil(p.x + p.width) - x)), .height = @intFromFloat(@max(0, @ceil(p.y + p.height) - y)) };
+}
+fn target(bytes: []u8, w: u32, h: u32, stride: usize) !render.Target {
+    return render.Target.init(bytes, .{ .width_px = w, .height_px = h, .stride_bytes = stride, .max_bytes = bytes.len });
+}
+
+// Same accepted font recipe. Wattle copies bounded font bytes at init.
+fn painter(io: std.Io, renderer: *render.Renderer, fonts: *const fonts_module.Fonts, scale: f32) !*ui.Painter {
+    var data: [6][]const u8 = undefined;
+    var count: usize = 0;
+    var total: usize = 0;
+    defer for (data[0..count]) |bytes| allocator.free(bytes);
+    for ([_]usize{ 0, 4, 5, 6, 7, 8 }) |i| {
+        if (fonts.paths[i].len == 0) continue;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fonts.paths[i], allocator, .limited(@min(text.max_font_bytes, text.max_font_set_bytes - total)));
+        data[count] = bytes;
+        count += 1;
+        total += bytes.len;
+    }
+    if (count == 0) return error.FontMissing;
+    return ui.Painter.init(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = data[0], .fallbacks = data[1..count] });
+}
+const HeaderSink = struct {
+    canvas: render.Canvas,
+    painter: *ui.Painter,
+    scale: f32,
+    /// Paint shared chrome fill at physical density.
+    pub fn fill(self: HeaderSink, r: layout.Rect, c: Color) !void {
+        try self.canvas.fillFractionalRect(physical(r, self.scale), rgb(c));
+    }
+    /// Paint shared rounded chrome at physical density.
+    pub fn rounded(self: HeaderSink, r: layout.Rect, c: Color, radius: f32) !void {
+        try self.canvas.roundedRect(physical(r, self.scale), .{ .radius = @as(f64, radius) * self.scale, .color = rgb(c) });
+    }
+    /// Borrow retained text within the exact clipped label.
+    pub fn label(self: HeaderSink, bytes: []const u8, r: layout.Rect, x: f32, c: Color, density: f32) !void {
+        if (bytes.len == 0 or r.width <= 0 or r.height <= 0) return;
+        std.debug.assert(density == self.scale);
+        const bounds = clip(r, self.scale);
+        const child = try self.canvas.child(bounds);
+        const y = r.y + @max(0, (r.height - 18) / 2);
+        try self.painter.draw(child, bytes, rgb(c), x * self.scale - @as(f32, @floatFromInt(bounds.x)), y * self.scale - @as(f32, @floatFromInt(bounds.y)));
+    }
+    /// Sample the shared icon vocabulary from Wattle's selected catalog.
+    pub fn icon(self: HeaderSink, name: HeaderIcon, r: layout.Rect, c: Color) !void {
+        const asset: icons.Name = switch (name) {
+            .x => .lucide_x,
+            .minus => .lucide_minus,
+            .plus => .lucide_plus,
+            .chevron_right => .lucide_chevron_right,
+            .ellipsis => .lucide_ellipsis,
+        };
+        const desired = r.width * self.scale;
+        var size = icons.sizes[0];
+        for (icons.sizes[1..]) |candidate| if (@abs(@as(f32, @floatFromInt(candidate)) - desired) < @abs(@as(f32, @floatFromInt(size)) - desired)) {
+            size = candidate;
+        };
+        try self.canvas.drawMask(try Catalog.view(asset, size), .{ .destination = physical(r, self.scale), .filter = .linear }, rgb(c));
+    }
+};
+const HeaderCache = struct {
+    pixels: []u8 = &.{},
+    width: u32 = 0,
+    height: u32 = 0,
+    picture: ?Header.Picture = null,
+    fn deinit(self: *HeaderCache) void {
+        allocator.free(self.pixels);
+        self.* = .{};
+    }
+    fn prepare(self: *HeaderCache, app: *App) !void {
+        if (app.headerHeight() == 0) {
+            self.deinit();
+            return;
+        }
+        const picture = try Header.capture(app);
+        if (self.picture) |*previous| if (previous.eql(&picture)) return;
+        const w: u32 = @intFromFloat(@ceil(picture.width * picture.scale));
+        const h: u32 = @intFromFloat(@ceil(chrome.height * picture.scale));
+        const bytes = @as(usize, w) * h * 4;
+        if (bytes > 2 * 1024 * 1024) {
+            self.deinit();
+            return;
+        }
+        if (self.pixels.len != bytes) self.pixels = try allocator.realloc(self.pixels, bytes);
+        self.picture = null;
+        const drawing = try app.renderer.begin(try target(self.pixels, w, h, @as(usize, w) * 4), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact synchronous frame remains owned until end.
+        errdefer drawing.abort() catch unreachable;
+        try drawing.clear(rgb(picture.colors.title));
+        try Header.draw(HeaderSink{ .canvas = try drawing.canvas(), .painter = app.ui_painter, .scale = app.scale }, &picture);
+        try drawing.end();
+        self.width = w;
+        self.height = h;
+        self.picture = picture;
+    }
+    fn draw(self: *const HeaderCache, app: *App, sink: HeaderSink) !void {
+        if (app.headerHeight() == 0) return;
+        if (self.picture != null) {
+            const view = try render.PixelView.init(self.pixels, .{ .extent = .{ .width = self.width, .height = self.height }, .stride_bytes = @as(usize, self.width) * 4, .max_bytes = self.pixels.len, .format = .xrgb8888 });
+            try sink.canvas.drawImage(view, .{ .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.width), .height = @floatFromInt(self.height) }, .filter = .nearest });
+        } else {
+            const picture = try Header.capture(app);
+            try Header.draw(sink, &picture);
+        }
+    }
+};
+
+/// Actual Local workspace with selected Window and renderer owners.
+pub const App = struct {
+    init: std.process.Init,
+    configuration: *config.Config,
+    fonts: *fonts_module.Fonts,
+    display: *W.Display,
+    window: *W.Surface,
+    renderer: *render.Renderer,
+    ui_painter: *ui.Painter,
+    wake_fd: std.posix.fd_t,
+    bindings: bindings_module.Bindings,
+    width: f32 = 1000,
+    height: f32 = 650,
+    scale: f32 = 1,
+    now: u64 = 0,
+    workspace: Types.State = .{},
+    keyboard: key.Keyboard = .{},
+    adapter: key.Adapter = .{},
+    axes: mouse.AxisFrame = .{},
+    pending_sync: bool = false,
+    sync_covers_modifier: bool = false,
+    focused: bool = false,
+    visibility_retry_pending: bool = false,
+    rename_editor: ?Types.RenameEditor = null,
+    capture: ?Gestures.PointerCapture = null,
+    wheel: pointer.WheelOwner(Pane) = .{},
+    selecting: ?Gestures.SelectionDrag = null,
+    scrolling: ?Gestures.ScrollDrag = null,
+    selection_tick: u64 = 0,
+    drag: gestures.Drag = .none,
+    chrome_pressed: chrome.Button = .none,
+    hover_point: ?struct { x: f32, y: f32 } = null,
+    consume_left_release: bool = false,
+    window_grab: bool = false,
+    cursor_deadline: ?u64 = null,
+    notice: [256]u8 = undefined,
+    notice_len: usize = 0,
+    notice_until: u64 = 0,
+    toast_animated: bool = false,
+    toast_owner: ?u16 = null,
+    toast_last_summary: host_status.Summary = .{},
+    toast_done_until: u64 = 0,
+    header: HeaderCache = .{},
+    /// Borrow the current active tab.
+    pub const tab = Work.tab;
+    /// Borrow the current active pane.
+    pub const pane = Work.pane;
+    /// Resolve the shared caption geometry.
+    pub const headerTabs = Work.headerTabs;
+    /// Return the persisted header visibility policy.
+    pub const headerHeight = Work.headerHeight;
+    /// Resolve the exact logical pane layout region.
+    pub const terminalBody = Work.terminalBody;
+    /// Resolve a recipe font size against the saved default.
+    pub const profileFont = Work.profileFont;
+    /// Resolve the saved startup recipe.
+    pub const startup = Work.startup;
+    /// Borrow the existing shared Text store and cursor stroke policy.
+    pub const presentationConfig = Work.presentationConfig;
+    /// Create the complete selected terminal worker with the original profile policy.
+    pub const launch = Work.launch;
+    /// Create one owned pane or retain its explicit creation failure.
+    pub const createPane = Work.createPane;
+    /// Retire backend gestures, frame, worker, recipe and pane.
+    pub const destroyPane = Work.destroyPane;
+    /// Retire all owned panes and the tab recipe.
+    pub const destroyTab = Work.destroyTab;
+    /// Observe tab, zoom and host visibility together.
+    pub const panePotentiallyVisible = Work.panePotentiallyVisible;
+    /// Apply existing visible-worker projection policy.
+    pub const syncVisible = Work.syncVisible;
+    /// Change tab with exact keyboard and visibility retirement.
+    pub const selectTab = Work.selectTab;
+    /// Admit a new tab and initial pane before changing active state.
+    pub const createTab = Work.createTab;
+    /// Retire the active tab; closing the last ends the app.
+    pub const closeTab = Work.closeTab;
+    /// Commit the candidate split only after its pane is admitted.
+    pub const split = Work.split;
+    /// Close one pane, or its entire final tab.
+    pub const closePane = Work.closePane;
+    /// Change active pane without retargeting a held key.
+    pub const focusPane = Work.focusPane;
+    /// Reorder the exact active tab identity.
+    pub const moveTab = Work.moveTab;
+    /// Recover the actual worker or its presentation from the saved recipe.
+    pub const recover = Work.recover;
+    /// Check contextual availability of an application action.
+    pub const actionEnabled = Work.actionEnabled;
+    /// Check contextual availability of a typed shortcut target.
+    pub const targetEnabled = Work.targetEnabled;
+    /// Resolve the physical resize extent of a controlled visible pane.
+    pub const surfaceFor = Work.surfaceFor;
+    /// Apply one transactional worker font reconfiguration.
+    pub const configureFont = Work.configureFont;
+    /// Execute the shared workspace action; false delegates a host effect.
+    pub const dispatchCommon = Work.dispatchCommon;
+    /// Resolve the actual notice and program-status lifetime.
+    pub const toastState = Work.toastState;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const scrollPoint = Gestures.scrollPoint;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const selectPoint = Gestures.selectPoint;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const selectionEdge = Gestures.selectionEdge;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const selectionTick = Gestures.selectionTick;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerPane = Gestures.pointerPane;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerLocation = Gestures.pointerLocation;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerPress = Gestures.pointerPress;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerRelease = Gestures.pointerRelease;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const finishPointer = Gestures.finishPointer;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const continueCapture = Gestures.continueCapture;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerBodyDown = Gestures.pointerBodyDown;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerBodyUp = Gestures.pointerBodyUp;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const moveGesture = Gestures.moveGesture;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const terminalMotion = Gestures.terminalMotion;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const wheelTerminal = Gestures.wheelTerminal;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const cancelPaneDrag = Gestures.cancelPaneDrag;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const resizePane = Gestures.resizePane;
+    /// Selected retained pane resource owner.
+    pub fn makeCanvas(self: *App) canvas.Canvas {
+        return canvas.Canvas.init(allocator, self.renderer, 64 * 1024 * 1024);
+    }
+    /// Borrow eventfd until every pane joins.
+    pub fn notification(self: *App) wake.Notification {
+        return wake.Notification.eventFd(self.wake_fd);
+    }
+    /// No clipboard consent is admitted before platform/modal integration.
+    pub fn clipboardBroker(_: *App) ?*@import("clipboard_broker.zig").Broker {
+        return null;
+    }
+    /// This host does not acquire clipboard authority yet.
+    pub fn syncClipboardFocus(_: *App) void {}
+    /// Observe close; do not invent an unavailable minimized-state fact.
+    pub fn windowVisible(self: *const App) bool {
+        return !self.window.closed;
+    }
+    /// Use the compositor-confirmed maximize state.
+    pub fn windowMaximized(self: *App) bool {
+        return self.window.toplevel_state.maximized;
+    }
+    /// Monotonic clock sampled for this host turn.
+    pub fn nowNs(self: *App) u64 {
+        return self.now;
+    }
+    /// Resolve the actual saved palette.
+    pub fn uiPalette(self: *const App) !Palette.Palette {
+        return Palette.resolve(self.configuration.value.app_theme, self.configuration.value.app_colors);
+    }
+
+    /// Retire logical gestures and key holds before the pane dies.
+    pub fn retirePane(self: *App, p: *Pane) void {
+        if (self.capture) |held| if (held.target == p) {
+            self.finishPointer() catch |failure| self.report(failure);
+            self.capture = null;
+        };
+        if (self.selecting) |held| if (held.pane == p) {
+            self.selecting = null;
+        };
+        if (self.scrolling) |held| if (held.pane == p) {
+            self.scrolling = null;
+        };
+        if (self.wheel.target == p) self.wheel.reset();
+        if (p.owner) |owner| self.keyboard.forget(owner);
+    }
+    /// Retire the old logical input owner.
+    pub fn loseKeyboard(self: *App) !void {
+        try self.finishPointer();
+        self.wheel.reset();
+        self.cancelPaneDrag();
+        self.display.input.cancelActiveRepeat();
+        try self.keyboard.releaseTerminal();
+        if (self.workspace.tab_count == 0 or !self.focused) return;
+        const owner = self.pane().owner orelse return;
+        const status = owner.snapshot();
+        if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .out } });
+    }
+    /// Route actual focus to the newly active worker.
+    pub fn gainKeyboard(self: *App) !void {
+        if (self.workspace.tab_count == 0 or !self.focused) return;
+        const owner = self.pane().owner orelse return;
+        const status = owner.snapshot();
+        if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .in } });
+    }
+    /// No rename editor is admitted yet.
+    pub fn clearRename(self: *App) void {
+        std.debug.assert(self.rename_editor == null);
+    }
+    /// Explicit refusal until field presentation is ready.
+    pub fn beginRename(_: *App) !void {
+        return error.FieldPresentationUnavailable;
+    }
+    /// Explicit refusal until palette presentation is ready.
+    pub fn openPalette(_: *App, _: bool) !void {
+        return error.OverlayUnavailable;
+    }
+    /// Explicit refusal until Settings presentation is ready.
+    pub fn toggleSettings(_: *App) !void {
+        return error.OverlayUnavailable;
+    }
+    /// No hyperlink activation until platform integration.
+    pub fn openHyperlink(_: *App, _: *Pane, _: f32, _: f32) !void {
+        return error.HyperlinkUnavailable;
+    }
+    /// Record a bounded visible notice.
+    pub fn setNotice(self: *App, message: []const u8) void {
+        self.notice_len = @min(message.len, self.notice.len);
+        @memcpy(self.notice[0..self.notice_len], message[0..self.notice_len]);
+        self.notice_until = self.now / ms +| 5000;
+        self.window.invalidate();
+    }
+    /// Expire on the same clock as cursor and status.
+    pub fn expireNotice(self: *App, now: u64) void {
+        if (now >= self.notice_until) self.notice_len = 0;
+    }
+    /// Report the precise nonfatal host error.
+    // zig-audit: acknowledge anytype
+    // reason: Distinct owner errors retain their exact inferred error sets.
+    pub fn report(self: *App, failure: anytype) void {
+        std.log.warn("Howl Wattle: {s}", .{@errorName(failure)});
+        self.setNotice(@errorName(failure));
+    }
+
+    fn dispatch(self: *App, action: bindings_module.Target) !void {
+        if (!self.targetEnabled(action)) return;
+        self.notice_len = 0;
+        if (try self.dispatchCommon(action)) return;
+        switch (action) {
+            .action => |a| switch (a) {
+                .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
+                .new_window => return error.NewWindowUnavailable,
+                .rename_tab => return error.FieldPresentationUnavailable,
+                else => return error.OverlayUnavailable,
+            },
+            .paste_clipboard, .copy_selection => return error.ClipboardUnavailable,
+            .toggle_find => return error.FieldPresentationUnavailable,
+            else => return error.ActionUnavailable,
+        }
+    }
+    fn route(self: *App, fact: *const key.Fact) !bool {
+        if (fact.transition.action == .press) self.cancelPaneDrag();
+        const command = if (!fact.compose_consumed) self.bindings.find(fact.shortcut, fact.transition.mods.effective) else null;
+        const owner = self.pane().owner;
+        const result = try key.route(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, false);
+        if (result.text) |bytes| if (owner) |t| {
+            const status = t.snapshot();
+            if (status.failure == null and !status.closed) try t.submit(.{ .input = .{ .committed_text = bytes } });
+        };
+        switch (result.route) {
+            .command => |action| self.dispatch(action) catch |failure| self.report(failure),
+            .handled => {},
+            .overlay => return error.OverlayUnavailable,
+        }
+        return result.route == .handled and fact.repeatable and fact.transition.action == .press;
+    }
+    fn finishModifier(self: *App) !void {
+        if (self.adapter.finishFence()) |fact| {
+            self.sync_covers_modifier = false;
+            // zig-audit: acknowledge discard
+            // reason: Modifier transitions never arm repeat.
+            _ = try self.route(&fact);
+        }
+    }
+    fn pointerFact(self: *App, event: api.input.Event) !void {
+        if (try self.axes.observe(event)) |batch| {
+            if (batch.reset_before) self.wheel.reset();
+            for (batch.samples) |scroll| try self.wheelTerminal(scroll);
+            if (batch.reset_after) self.wheel.reset();
+        }
+        const mods = key.modifiers(event.pointer_modifiers);
+        switch (event.value) {
+            .pointer_enter => |e| {
+                self.hover_point = .{ .x = mouse.logical(e.at.x), .y = mouse.logical(e.at.y) };
+                self.consume_left_release = false;
+                if (self.display.input.cursorFocus()) |focus| try self.display.setCursor(focus, .default);
+            },
+            .pointer_leave => {
+                try self.finishPointer();
+                self.cancelPaneDrag();
+                self.wheel.reset();
+                self.hover_point = null;
+                self.chrome_pressed = .none;
+                self.window_grab = false;
+                self.consume_left_release = false;
+            },
+            .motion => |e| {
+                const x = mouse.logical(e.at.x);
+                const y = mouse.logical(e.at.y);
+                self.hover_point = .{ .x = x, .y = y };
+                if (self.window_grab or self.chrome_pressed != .none) return;
+                if (!try self.moveGesture(x, y, mods)) try self.terminalMotion(x, y, mods);
+            },
+            .button => |b| {
+                const button = mouse.button(b.code) orelse return;
+                const x = mouse.logical(b.at.x);
+                const y = mouse.logical(b.at.y);
+                if (self.window_grab) {
+                    if (!b.pressed and button == .left) self.window_grab = false;
+                    return;
+                }
+                if (b.pressed) {
+                    if (try self.continueCapture(x, y, button, mods)) return;
+                    if (button == .left and self.drag == .none) {
+                        const hit = chrome.hit(x, y, self.width, self.height, self.headerTabs(self.width), .{ .maximized = self.window.toplevel_state.maximized, .fullscreen = self.window.toplevel_state.fullscreen }, self.headerHeight() != 0);
+                        if (hit != .normal) {
+                            self.window_grab = true;
+                            const trigger = event.toplevelTrigger() orelse return error.StaleToplevelTrigger;
+                            if (hit == .move) try self.window.requestMove(trigger) else try self.window.requestResize(trigger, switch (hit) {
+                                .top_left => .top_left,
+                                .top_right => .top_right,
+                                .bottom_left => .bottom_left,
+                                .bottom_right => .bottom_right,
+                                .top => .top,
+                                .bottom => .bottom,
+                                .left => .left,
+                                .right => .right,
+                                else => return error.UnexpectedHostAction,
+                            });
+                            return;
+                        }
+                        if (self.headerHeight() != 0) {
+                            self.chrome_pressed = chrome.buttonAt(x, y, self.width);
+                            if (self.chrome_pressed != .none) return;
+                        }
+                    }
+                    if (self.chrome_pressed == .none) try self.pointerBodyDown(x, y, button, mods, 1);
+                } else {
+                    if (self.chrome_pressed != .none) {
+                        if (button == .left) {
+                            const pressed = self.chrome_pressed;
+                            self.chrome_pressed = .none;
+                            if (chrome.buttonAt(x, y, self.width) == pressed) switch (pressed) {
+                                .minimize => try self.window.minimize(),
+                                .maximize => if (!self.window.toplevel_state.fullscreen) try self.window.setMaximized(!self.window.toplevel_state.maximized),
+                                .close => self.workspace.running = false,
+                                .none => {},
+                            };
+                        }
+                        return;
+                    }
+                    try self.pointerBodyUp(x, y, button, mods);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn drain(self: *App) !void {
+        while (self.display.input.popFor(self.window.surface)) |event| {
+            if (!self.workspace.running) return;
+            // Non-owning pointer activity is not a keyboard fence.
+            if (self.adapter.needsFence()) switch (event.value) {
+                .key, .keyboard_enter, .keyboard_leave, .keyboard_map, .inherited_release, .button => try self.finishModifier(),
+                else => {},
+            };
+            switch (event.value) {
+                .keyboard_enter => {
+                    self.focused = true;
+                    try self.gainKeyboard();
+                },
+                .keyboard_leave => {
+                    try self.loseKeyboard();
+                    try self.adapter.retireOccurrence(&self.keyboard);
+                    self.focused = false;
+                },
+                .keyboard_map => |map| try self.adapter.replaceMap(&self.keyboard, map.modifiers),
+                .inherited_release => |m| {
+                    try self.adapter.inheritedRelease(m);
+                    self.keyboard.observeModifiers(self.adapter.modifierState());
+                },
+                .modifiers => |m| {
+                    if (try self.adapter.observe(m)) |fact| {
+                        self.sync_covers_modifier = false;
+                        // zig-audit: acknowledge discard
+                        // reason: Resolved modifiers are not repeat candidates.
+                        _ = try self.route(&fact);
+                    } else self.keyboard.observeModifiers(self.adapter.modifierState());
+                },
+                .key => |k| if (try self.adapter.key(&k)) |fact| {
+                    if (try self.route(&fact)) {
+                        // zig-audit: acknowledge discard
+                        // reason: False denotes an explicitly declined/stale repeat ticket.
+                        _ = try self.display.armRepeat(event, self.now, 60);
+                    }
+                },
+                else => self.pointerFact(event) catch |failure| self.report(failure),
+            }
+            self.window.invalidate();
+        }
+        if (self.pending_sync and self.display.sync == null) {
+            self.pending_sync = false;
+            if (self.sync_covers_modifier) try self.finishModifier();
+        }
+        if (self.adapter.needsFence() and !self.pending_sync) {
+            try self.display.barrier();
+            self.pending_sync = true;
+            self.sync_covers_modifier = true;
+        }
+    }
+    fn configure(self: *App) !void {
+        const logical = self.window.logical orelse return;
+        self.width = @floatFromInt(logical.width);
+        self.height = @floatFromInt(logical.height);
+        const next = @as(f32, @floatFromInt(self.window.scale)) / 120;
+        if (next == self.scale) return;
+        const replacement = try painter(self.init.io, self.renderer, self.fonts, next);
+        self.ui_painter.deinit();
+        self.ui_painter = replacement;
+        self.scale = next;
+        self.header.deinit();
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |maybe| if (maybe) |p| {
+            const status = p.snapshot();
+            if (p.owner == null or status.failure != null or status.closed) continue;
+            self.configureFont(p, p.font_size, true) catch |failure| self.report(failure);
+        };
+    }
+    fn prepare(self: *App) !void {
+        try self.configure();
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        for (places[0..result.panes]) |place| {
+            const p = self.tab().panes[place.pane].?;
+            if (p.graphics_failure == null) if (p.owner) |owner| {
+                p.canvas.update(owner) catch |failure| {
+                    p.graphics_failure = failure;
+                };
+                if (p.graphics_failure == null) p.canvas.prepare() catch |failure| {
+                    p.graphics_failure = failure;
+                };
+            };
+            if (self.selecting) |dragging| if (dragging.pane == p and dragging.edge != 0) try self.selectPoint(p, dragging.x, dragging.y, .extend, true);
+            if (p.owner) |owner| if (owner.takeInputActivity()) p.blink.reset();
+            const status = p.snapshot();
+            if (place.pane == self.tab().tree.active and status.selection_serial == p.selection_serial and status.selection_failure != null and p.selection_failure_reported != status.selection_serial) {
+                p.selection_failure_reported = status.selection_serial;
+                self.report(status.selection_failure.?);
+            }
+            if (p.canvas.frame()) |frame| try self.resizePane(p, gestures.terminalContent(place.rect, status.closed), frame, status);
+        }
+        try self.header.prepare(self);
+    }
+    fn paint(self: *App, frame: W.Frame) !void {
+        const colors = try self.uiPalette();
+        const drawing = try self.renderer.begin(try target(std.mem.sliceAsBytes(frame.pixels), frame.layout.extent.width, frame.layout.extent.height, frame.layout.stride), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact frame borrow ends at successful completion.
+        errdefer drawing.abort() catch unreachable;
+        try drawing.clear(rgb(colors.window));
+        const root = try drawing.canvas();
+        const sink = HeaderSink{ .canvas = root, .painter = self.ui_painter, .scale = self.scale };
+        try self.header.draw(self, sink);
+        self.cursor_deadline = null;
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        for (places[0..result.panes]) |place| {
+            const p = self.tab().panes[place.pane].?;
+            const status = p.snapshot();
+            const rect = gestures.terminalContent(place.rect, status.closed);
+            try sink.fill(place.rect, colors.panel);
+            if (p.canvas.frame()) |cut| {
+                const placed = pointer.placement(rect, cut.surface, self.scale);
+                const focused = self.focused and place.pane == self.tab().tree.active and !status.closed and p.graphics_failure == null;
+                const cfg = self.configuration.value;
+                const now = self.now / ms;
+                const show = p.blink.update(now, cut, focused, .{ .policy = cfg.cursor_blink, .interval_ms = cfg.cursor_blink_interval_ms, .idle_ms = cfg.cursor_blink_idle_ms });
+                const mode: policy.CursorDisplay = if (!focused) .outline else if (show) .shown else .hidden;
+                const visual = p.motion.update(now, cut, focused and show, .{ .enabled = cfg.cursor_motion, .duration_ms = cfg.cursor_motion_ms, .easing = cfg.cursor_easing, .effect = cfg.cursor_effect }, .{ placed.x, placed.y, placed.width, placed.height });
+                if (p.blink.deadline) |d| self.cursor_deadline = @min(self.cursor_deadline orelse d, d);
+                if (p.motion.deadline) |d| self.cursor_deadline = @min(self.cursor_deadline orelse d, d);
+                const bounds = render.Rect{ .x = @intFromFloat(@round(placed.x * self.scale)), .y = @intFromFloat(@round(placed.y * self.scale)), .width = @intFromFloat(@floor(placed.width * self.scale)), .height = @intFromFloat(@floor(placed.height * self.scale)) };
+                if (p.graphics_failure == null and bounds.width != 0 and bounds.height != 0)
+                    p.canvas.draw(root, bounds, mode, workspace.cursorStroke(@intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale)), cfg.cursor_outline_pixels), visual) catch |failure| {
+                        p.graphics_failure = failure;
+                    };
+                if (p.graphics_failure == null) if (scrollbar.Bar.fromFrame(placed, cut, self.scale)) |bar| {
+                    try sink.fill(bar.track, colors.idle);
+                    try sink.fill(bar.thumb, colors.border);
+                };
+            }
+            const failure = if (p.creation_failure) |f| @errorName(f) else if (p.graphics_failure) |f| @errorName(f) else if (status.failure) |f| @errorName(f) else if (status.presentation_failure) |f| @errorName(f) else if (p.font_failure) |f| @errorName(f) else null;
+            if (failure != null or status.closed) {
+                const banner = layout.Rect{ .x = place.rect.x, .y = place.rect.y, .width = place.rect.width, .height = @min(28, place.rect.height) };
+                if (failure != null) try sink.fill(banner, .{ .r = 96, .g = 35, .b = 43, .a = 255 });
+                try sink.label(failure orelse "Exited - Ctrl+Shift+R to restart", banner, banner.x + 8, colors.text, self.scale);
+            }
+            if (result.panes > 1 and place.pane == self.tab().tree.active) try root.roundedRect(physical(place.rect, self.scale), .{ .radius = 0, .stroke = @as(f64, self.scale), .color = rgb(colors.border) });
+        }
+        for (dividers[0..result.dividers]) |divider| {
+            const active = self.drag == .divider and self.drag.divider.contains(divider.node);
+            try sink.fill(divider.rect, if (active) colors.accent else colors.border);
+        }
+        if (self.toastState(self.now / ms)) |view| {
+            const width = try self.ui_painter.width(view.text()) / self.scale;
+            if (toast.geometry(self.width, self.height, self.headerHeight(), width, self.configuration.value.status_toast_position)) |rect| {
+                try sink.rounded(rect, colors.border, chrome.Geometry.chip_radius);
+                const inner = layout.Rect{ .x = rect.x + 1, .y = rect.y + 1, .width = @max(0, rect.width - 2), .height = @max(0, rect.height - 2) };
+                try sink.rounded(inner, colors.title, chrome.Geometry.chip_radius - 1);
+                try sink.label(view.text(), inner, inner.x + 12, colors.text, self.scale);
+            }
+        }
+        try drawing.end();
+    }
+    fn presented(self: *App) void {
+        for (self.tab().panes, 0..) |maybe, i| if (maybe) |p| {
+            if (self.panePotentiallyVisible(self.workspace.active, i) and p.graphics_failure == null) if (p.owner) |owner| owner.requestFrame();
+        };
+    }
+    fn consequences(self: *App) !void {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
+            if (try owner.takeClipboardSet(allocator)) |bytes| {
+                allocator.free(bytes);
+                self.report(error.ClipboardUnavailable);
+            }
+            if (owner.takeAttention() and !self.focused) self.report(error.AttentionUnavailable);
+        };
+    }
+    fn deadline(self: *const App) u64 {
+        var due = self.display.repeatDeadline() orelse std.math.maxInt(u64);
+        // A dirty surface already requests the next available draw.
+        // Do not spin on an expired paint clock behind a frame callback.
+        if (!self.window.dirty or self.window.canDraw()) {
+            if (self.cursor_deadline) |d| due = @min(due, d * ms);
+            if (self.notice_len != 0) due = @min(due, self.notice_until * ms);
+            if (self.toast_done_until != 0) due = @min(due, self.toast_done_until * ms);
+            if (self.toast_animated) due = @min(due, (self.now / ms / toast.frame_ms + 1) * toast.frame_ms * ms);
+        }
+        if (self.selecting) |dragging| if (dragging.edge != 0) {
+            due = @min(due, self.selection_tick + 50 * ms);
+        };
+        return due;
+    }
+    fn deinit(self: *App) void {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
+        self.header.deinit();
+        self.ui_painter.deinit();
+    }
+};
+
+const Wake = enum { transport, worker, timer, interrupted };
+// One exact connection interest at a time, plus the worker eventfd.
+fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64) !Wake {
+    if (try display.conn.dispatchPending() != 0) return .transport;
+    switch (try display.flushSome()) {
+        .idle, .transferred, .blocked, .interrupted => {},
+    }
+    var interest = display.interest() catch |failure| switch (failure) {
+        error.PendingEvents => return .transport,
+        else => return failure,
+    };
+    var admitted = true;
+    defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
+    var fds = [_]linux.pollfd{ interest.poll, .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 } };
+    var result = try api.wait.until(&fds, deadline);
+    if (result == .timeout) result = try api.wait.readyNow(&fds);
+    switch (result) {
+        .timeout => return .timer,
+        .interrupted => return .interrupted,
+        .ready => {
+            interest.poll.revents = fds[0].revents;
+            admitted = false;
+            try display.advance(interest);
+            if (fds[1].revents != 0) {
+                if (try wake.drain(fd) != 0) return .worker;
+            }
+            return .transport;
+        },
+    }
+}
+fn repeatAllowed(k: api.input.Key) bool {
+    return k.pressed and !k.compose_consumed;
+}
+
+/// Selected Local executable entrypoint.
+pub fn main(initial: std.process.Init) !void {
+    var init = initial;
+    const args = init.minimal.args.vector;
+    if (args.len == 2 and std.mem.eql(u8, std.mem.span(args[1]), "--version")) {
+        std.debug.print("Howl 0.1.9-dev (Zig Wattle CPU app, opt-in)\n", .{});
+        return;
+    }
+    if (args.len != 1) return error.InvalidArguments;
+    const inherited = try workspace.profileEnvironment(allocator, init.environ_map, &.{});
+    defer inherited.block.deinit(allocator);
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = inherited });
+    defer threaded.deinit();
+    init.minimal.environ = inherited;
+    init.io = threaded.io();
+    var configuration = try config.Config.load(allocator, init.io, init.environ_map);
+    defer configuration.deinit();
+    var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
+    defer fonts.deinit();
+    const fd = try wake.open();
+    defer wake.close(fd);
+    var domain = api.Domain.init(1);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Display retirement releases the only connection in the domain.
+    defer domain.deinit() catch unreachable;
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape });
+    defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
+    const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
+    while (!display.ready()) {
+        if (try waitFor(display, fd, startup_deadline) == .timer) return error.DisplayTimeout;
+    }
+    const surface = try W.Surface.create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
+    defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
+    const renderer = try render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{ .max_textures = 64 * 260 + 256, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 256 * 1024 * 1024 } });
+    defer renderer.deinit();
+    var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(init.io, renderer, &fonts, 1) };
+    defer app.deinit();
+    app.now = try api.wait.nowNs();
+    try app.createTab(try app.startup(), null);
+    while (app.workspace.running and !surface.closed) {
+        app.now = try api.wait.nowNs();
+        try app.drain();
+        if (!app.workspace.running or surface.closed) break;
+        if (app.visibility_retry_pending) app.syncVisible();
+        try app.consequences();
+        try app.selectionTick();
+        if (surface.canDraw() and surface.dirty) {
+            try app.prepare();
+            if (try surface.draw(&app, App.paint) == .presented) app.presented();
+        }
+        const reason = try waitFor(display, fd, app.deadline());
+        app.now = try api.wait.nowNs();
+        if (reason == .worker or reason == .timer) surface.invalidate();
+        if (!display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {
+            if (try display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
+        }
+    }
+}

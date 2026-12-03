@@ -1,6 +1,6 @@
 # howl-app
 
-Local-only Zig/SDL3 desktop terminal beside Odin. Each pane owns one canonical
+Local-only Zig desktop terminal beside Odin. SDL3 remains the default host; an opt-in Wattle CPU host composes the shared Local application. Each pane owns one canonical
 PTY/VT runtime and borrowed VT/Text output on an exclusive terminal worker.
 SDL consumes checked immutable direct-output cuts; presentation delay cannot
 throttle canonical PTY/VT progress. The app has no
@@ -320,6 +320,34 @@ zig build install check test -Doptimize=ReleaseSafe
 
 This is a qualification mode, not Home's accepted interactive dogfood mode.
 See the Home dogfood rule under desktop installation below.
+
+## Opt-in Wattle application
+
+From the repository root, build with:
+
+```sh
+zig build install -Dapp-host=wattle -Doptimize=ReleaseSafe
+```
+
+From this package use `-Dhost=wattle`. The default remains SDL. The
+selected artifact is `zig-out/bin/howl-app`; the option does not install
+a system binary or change Home's dogfood selection.
+
+The Wattle executable uses libwayland, retained CPU panes and header,
+the shared workspace lifecycle and actions, existing saved profiles,
+Fontconfig discovery, the actual VT/PTy worker, and eventfd readiness.
+The app build composes one Text, Editor and Render identity; it does not
+select the independent visual-line layout graph. Labels use Wattle's
+bounded retained text and icon painters. It supports the common
+tab/pane/focus/resize/scroll/selection actions and actual toplevel
+controls. This is a migration target, not a complete daily-driver
+replacement. Rename, Find editing, Settings, command/profile menus,
+clipboard copy/paste/consent, drops, hyperlink activation, additional
+windows and provider IME remain unavailable or unadmitted. Pointer
+click counting is currently single-click; minimize completion,
+fractional-density and GPU parity still require qualification.
+Unsupported dispatched effects report explicit notices. No synthetic
+SDL events or alternate terminal worker are used.
 
 The incumbent SDL host shares its keyboard and shortcut owner with the
 independently qualified Wattle adapter. Run `zig build test:wattle-input`

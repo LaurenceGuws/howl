@@ -1,7 +1,7 @@
 //! Desktop-only, presentation-owned Fontconfig discovery for uncached missing glyphs.
 //! The canonical VT and portable text engine never depend on Fontconfig.
 const std = @import("std");
-const c = @import("desktop");
+const c = @import("fontconfig");
 const output = @import("howl_vt_output");
 const text = @import("wattle_text");
 

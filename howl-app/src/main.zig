@@ -42,115 +42,29 @@ const drawing = @import("pixels.zig");
 const icons = @import("icons.zig");
 const allocator = std.heap.smp_allocator;
 const version = "0.1.9-dev";
-const tab_limit = 8;
-const GraphicsFailure = @typeInfo(@typeInfo(@TypeOf(canvas.Canvas.update)).@"fn".return_type.?).error_union.error_set ||
-    @typeInfo(@typeInfo(@TypeOf(canvas.Canvas.draw)).@"fn".return_type.?).error_union.error_set;
-
-const CreationError = @typeInfo(@typeInfo(@TypeOf(terminal.Terminal.create)).@"fn".return_type.?).error_union.error_set || error{ InvalidColor, InvalidTheme };
-const Pane = struct {
-    owner: ?*terminal.Terminal = null,
-    recipe: config.Recipe,
-    creation_failure: ?CreationError = null,
-    canvas: canvas.Canvas,
-    blink: terminal_cursor.Blink = .{},
-    motion: terminal_cursor.Motion = .{},
-    rows: u16 = 0,
-    columns: u16 = 0,
-    size_control: bool = true,
-    font_size: u16 = 15,
-    font_overridden: bool = false,
-    selection_serial: u64 = 0,
-    selection_failure_reported: u64 = 0,
-    selection_hit: ?SelectionHit = null,
-    finder: ?FindEditor = null,
-    cell_size: ?commands.Size = null,
-    font_failure: ?terminal.ConfigureError = null,
-    // A settings rollback may be rejected behind PTY input pressure. Until a
-    // later configuration reconciles it, the staged lattice remains canonical.
-    font_repair_pending: bool = false,
-    graphics_failure: ?GraphicsFailure = null,
-
-    fn requireOwner(self: *Pane) error{PaneUnavailable}!*terminal.Terminal {
-        return self.owner orelse error.PaneUnavailable;
-    }
-    fn snapshot(self: *Pane) terminal.Status {
-        return if (self.owner) |owner| owner.snapshot() else .{};
-    }
-    /// Submit through the pane's exact live worker.
-    pub fn submit(self: *Pane, task: terminal.Task) !void {
-        try (try self.requireOwner()).submit(task);
-    }
-};
-const Tab = struct {
-    recipe: config.Recipe,
-    title: tab_title.Title = .{},
-    tree: layout.Tree = layout.Tree.init(),
-    panes: [layout.pane_limit]?*Pane = @splat(null),
-};
-const RenameEditor = struct {
-    tab: *Tab,
-    edit: widgets.Text = .{},
-    bytes: [tab_title.limit]u8 = undefined,
-    len: usize = 0,
-};
+const tab_limit = workspace.tab_limit;
+const workspace = @import("workspace.zig");
+const Types = workspace.Types(canvas.Canvas);
+const GraphicsFailure = Types.GraphicsFailure;
+const CreationError = workspace.CreationError;
+const Pane = Types.Pane;
+const Tab = Types.Tab;
+const RenameEditor = Types.RenameEditor;
 const Palette = picker.Picker;
-const FindEditor = struct {
-    edit: widgets.Text = .{},
-    serial: u64 = 0,
-    bytes: [find.query_limit]u8 = undefined,
-    len: usize = 0,
-};
-const Drag = union(enum) { none, divider: layout.Drag, tab: chrome.Drag };
-const PointerCapture = pointer.Capture(Pane);
-const ScrollDrag = struct { pane: *Pane, bar: scrollbar.Bar, grab: f32, last: ?u32 = null };
-const SelectionDrag = struct { pane: *Pane, x: f32, y: f32, edge: i8 = 0 };
-const SelectionHit = struct { point: vt.Terminal.TextPoint, columns: u16, alternate: bool };
+const FindEditor = workspace.FindEditor;
+const Gestures = @import("workspace_pointer.zig").ForHost(App, Pane);
+const Drag = @import("workspace_pointer.zig").Drag;
+const PointerCapture = Gestures.PointerCapture;
+const ScrollDrag = Gestures.ScrollDrag;
+const SelectionDrag = Gestures.SelectionDrag;
+const SelectionHit = workspace.SelectionHit;
 const SettingsHeaderAction = pages.SettingsHeaderAction;
 const settings_header_height = pages.settings_header_height;
 const settings_nav_top = pages.settings_nav_top;
 const settings_card_padding = pages.settings_card_padding;
-const HeaderLabel = struct {
-    bytes: [1024]u8 = @splat(0),
-    len: usize = 0,
-
-    fn set(self: *HeaderLabel, title: []const u8) void {
-        std.debug.assert(title.len <= self.bytes.len);
-        self.len = title.len;
-        @memcpy(self.bytes[0..title.len], title);
-    }
-    fn text(self: *const HeaderLabel) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
-
-/// Exact current chrome paint inputs; terminal content changes are deliberately
-/// absent. The host can reuse this image even while panes publish new frames.
-const HeaderPicture = struct {
-    width: f32,
-    scale: f32,
-    count: u8,
-    active: u8,
-    fitted: bool,
-    hovered: chrome.HeaderTarget,
-    /// Action hover remains visible during tab drags, unlike tab-body hover.
-    action_hover: chrome.HeaderTarget = .none,
-    dragging_tab: bool,
-    drag_x: f32,
-    maximized: bool,
-    colors: appearance.Palette,
-    labels: [tab_limit]HeaderLabel = @splat(.{}),
-
-    fn eql(a: *const HeaderPicture, b: *const HeaderPicture) bool {
-        if (a.width != b.width or a.scale != b.scale or a.count != b.count or a.active != b.active or
-            a.fitted != b.fitted or !std.meta.eql(a.hovered, b.hovered) or !std.meta.eql(a.action_hover, b.action_hover) or a.dragging_tab != b.dragging_tab or
-            a.drag_x != b.drag_x or a.maximized != b.maximized or !std.meta.eql(a.colors, b.colors)) return false;
-        for (a.labels[0..a.count], b.labels[0..b.count]) |left, right| {
-            if (!std.mem.eql(u8, left.text(), right.text())) return false;
-        }
-        return true;
-    }
-};
-
+const Header = @import("header_paint.zig").ForColor(c.SDL_Color);
+const HeaderLabel = @import("header_paint.zig").HeaderLabel;
+const HeaderPicture = Header.Picture;
 test "top-right OSC 7501 toast leaves tab labels unchanged" {
     const plain: host_status.Summary = .{ .state = .working, .progress = 32, .count = 1 };
     var status = plain;
@@ -234,15 +148,13 @@ pub const App = struct {
     window: *c.SDL_Window,
     renderer: *c.SDL_Renderer,
     header_cache: HeaderCache = .{},
-    ui_fonts: *font_owner.TextFonts,
+    ui_fonts: *@import("sdl_fonts.zig").TextFonts,
     geometry: *canvas.Geometry,
     wake_event: u32,
     window_visibility: c.SDL_WindowFlags = 0,
     visibility_retry_pending: bool = false,
     scale: f32,
-    tabs: [tab_limit]?*Tab = @splat(null),
-    tab_count: u8 = 0,
-    active: u8 = 0,
+    workspace: Types.State = .{},
     keyboard: input.Keyboard(c.SDL_SCANCODE_COUNT) = .{},
     preedit: composition.Composition = .{},
     input_timestamp: u64 = 0,
@@ -277,7 +189,6 @@ pub const App = struct {
     clipboard_displayed_ns: u64 = 0,
     clipboard_press: ?ClipboardPress = null,
     clipboard_consume_release: bool = false,
-    running: bool = true,
     width: f32 = 1000,
     height: f32 = 650,
     notice: [256]u8 = @splat(0),
@@ -289,6 +200,62 @@ pub const App = struct {
     toast_done_until: u64 = 0,
     toast_animated: bool = false,
 
+    /// Read the incumbent host's monotonic gesture clock.
+    pub fn nowNs(_: *App) u64 {
+        return c.SDL_GetTicksNS();
+    }
+    /// Shared app gesture or accepted-lattice operation.
+    pub const continueCapture = Gestures.continueCapture;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerBodyDown = Gestures.pointerBodyDown;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerBodyUp = Gestures.pointerBodyUp;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const moveGesture = Gestures.moveGesture;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const terminalMotion = Gestures.terminalMotion;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const wheelTerminal = Gestures.wheelTerminal;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const cancelPaneDrag = Gestures.cancelPaneDrag;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const resizePane = Gestures.resizePane;
+    const Work = workspace.ForHost(@This(), Types);
+    /// Execute the shared workspace action; false delegates a host effect.
+    pub const dispatchCommon = Work.dispatchCommon;
+
+    /// Retiring backend-specific gesture state before pane destruction.
+    pub fn retirePane(self: *App, value: *Pane) void {
+        if (self.scrolling) |dragging| if (dragging.pane == value) self.cancelDrag();
+        if (self.selecting) |dragging| if (dragging.pane == value) self.cancelDrag();
+        if (self.capture) |held| if (held.target == value) {
+            self.finishPointer() catch |failure| self.report(failure);
+            self.capture = null;
+        };
+        if (self.wheel.target == value) self.wheel.reset();
+        if (value.owner) |owner| self.keyboard.forget(owner);
+    }
+
+    /// Select the incumbent canvas without changing workspace policy.
+    pub fn makeCanvas(_: *App) canvas.Canvas {
+        return canvas.Canvas.init(allocator);
+    }
+
+    /// Borrow the existing SDL event wake target.
+    pub fn notification(self: *App) @import("host_wake.zig").Notification {
+        return sdl_wake.notification(self.wake_event);
+    }
+
+    /// The selected clipboard broker, if admitted by the desktop host.
+    pub fn clipboardBroker(self: *App) ?*clipboard_broker.Broker {
+        return if (self.clipboard_host) |host| host.broker else null;
+    }
+
+    /// Observed incumbent visibility, not a predicted window state.
+    pub fn windowVisible(self: *const App) bool {
+        return self.window_visibility == 0;
+    }
+
     const InputUI = settings_input.ForHost(@This());
     const PaintUI = settings_paint.ForHost(@This());
 
@@ -299,36 +266,30 @@ pub const App = struct {
         for (self.cursors) |cursor| if (cursor) |owned| c.SDL_DestroyCursor(owned);
         if (self.chooser) |chooser| chooser.destroy(allocator);
         if (self.chooser_preview_base) |*original| original.deinit();
-        for (self.tabs[0..self.tab_count]) |value| self.destroyTab(value.?);
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
     }
-    fn tab(self: *App) *Tab {
-        return self.tabs[self.active].?;
-    }
-    fn pane(self: *App) *Pane {
-        return self.tab().panes[self.tab().tree.active].?;
-    }
+    /// Borrow the current active tab.
+    pub const tab = Work.tab;
+    /// Borrow the current active pane.
+    pub const pane = Work.pane;
     /// Check pointer hover against one exact painted control rectangle.
     pub fn isHovered(self: *const App, rect: layout.Rect) bool {
         return if (self.hover_point) |point| rect.contains(point.x, point.y) else false;
     }
-    fn headerTabs(self: *const App, width: f32) chrome.Tabs {
-        return chrome.Tabs.init(self.tab_count, width, self.configuration.value.tab_width == .fit);
-    }
+    /// Resolve the shared caption geometry.
+    pub const headerTabs = Work.headerTabs;
     /// Height of the visible or hidden native tab header.
-    pub fn headerHeight(self: *const App) f32 {
-        return if (self.configuration.value.hide_single_tab and self.tab_count <= 1) 0 else chrome.height;
-    }
-    fn terminalBody(self: *const App) layout.Rect {
-        const top = self.headerHeight();
-        return .{ .x = 0, .y = top, .width = @max(1, self.width), .height = @max(1, self.height - top) };
-    }
+    pub const headerHeight = Work.headerHeight;
+    /// Resolve the exact logical pane layout region.
+    pub const terminalBody = Work.terminalBody;
     /// Stage a bounded, transient notice for the host overlay.
     pub fn setNotice(self: *App, message: []const u8) void {
         self.notice_len = @min(message.len, self.notice.len);
         @memcpy(self.notice[0..self.notice_len], message[0..self.notice_len]);
         self.notice_until = c.SDL_GetTicks() +| 5000;
     }
-    fn expireNotice(self: *App, now: u64) void {
+    /// Expire the current notice on the host clock.
+    pub fn expireNotice(self: *App, now: u64) void {
         if (now >= self.notice_until) self.notice_len = 0;
     }
     fn waitTimeout(self: *const App, now: u64) ?c_int {
@@ -340,30 +301,7 @@ pub const App = struct {
         if (self.cursor_deadline) |deadline| timeout = @min(timeout orelse std.math.maxInt(c_int), @max(1, deadline -| now));
         return if (timeout) |value| @intCast(@min(value, std.math.maxInt(c_int))) else null;
     }
-    fn toastState(self: *App, now: u64) ?status_toast.View {
-        self.expireNotice(now);
-        self.toast_animated = false;
-        var status: terminal.Status = .{};
-        var owner: ?u16 = null;
-        if (self.tab_count != 0) {
-            const current_tab = self.tab();
-            owner = @as(u16, self.active) * layout.pane_limit + current_tab.tree.active;
-            if (current_tab.panes[current_tab.tree.active]) |owned_pane| status = owned_pane.snapshot();
-        }
-        // A completion is visible briefly. A blocked/failed job remains
-        // until the existing host program-status policy resolves/acknowledges it.
-        if (self.toast_owner != owner or !std.meta.eql(self.toast_last_summary, status.program_status)) {
-            self.toast_owner = owner;
-            self.toast_last_summary = status.program_status;
-            self.toast_done_until = if (status.program_status.state == .done) now +| 3000 else 0;
-        }
-        if (self.toast_done_until != 0 and now >= self.toast_done_until) self.toast_done_until = 0;
-        const notice = self.notice[0..self.notice_len];
-        if (status.program_status.state == .done and self.toast_done_until == 0 and notice.len == 0) return null;
-        const view = status_toast.fromStatus(status.program_status, status.task_progress, notice, now) orelse return null;
-        self.toast_animated = view.animated;
-        return view;
-    }
+    const toastState = Work.toastState;
 
     // One non-interactive overlay for user notices and program progress.
     // This draws after panes without reserving rows or touching the header
@@ -405,83 +343,36 @@ pub const App = struct {
             try self.clippedTextColor(view.text(), label, label.x, colors.text);
     }
 
+    /// Report a nonfatal application error as a visible notice.
     // zig-audit: acknowledge anytype
     // reason: The UI formats exact inferred error sets from distinct owned operations; it neither erases nor returns their error authority.
-    fn report(self: *App, failure: anytype) void {
+    pub fn report(self: *App, failure: anytype) void {
         self.setNotice(@errorName(failure));
     }
-    fn profileFont(self: *const App, recipe: config.Profile) u16 {
-        return @intCast(if (recipe.font_pixels != 0) recipe.font_pixels else self.configuration.value.terminal_font_pixels);
-    }
-    fn startup(self: *const App) !config.Profile {
-        return self.configuration.defaultProfile();
-    }
-    fn presentationConfig(self: *App, fonts: *font_owner.Fonts, pixels: u16, stroke: u8) !app_presentation.Config {
-        var result = try fonts.config(self.init.io, pixels);
-        result.cursor_stroke_pixels = drawing.cursorStroke(pixels, stroke);
-        return result;
-    }
-    fn launch(self: *App, recipe: config.Profile, font_size: u16) CreationError!*terminal.Terminal {
-        const inherited = if (recipe.environment.len != 0) try profileEnvironment(allocator, self.init.environ_map, recipe.environment) else self.init.minimal.environ;
-        defer if (recipe.environment.len != 0) inherited.block.deinit(allocator);
-        const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(font_size)) * self.scale));
-        const presentation = try self.presentationConfig(self.fonts, pixels, self.configuration.value.cursor_stroke_pixels);
-        errdefer self.fonts.collect();
-        return terminal.Terminal.createSelected(allocator, self.init.io, inherited, .{
-            .shell = if (recipe.shell.len != 0) recipe.shell else self.init.environ_map.get("SHELL") orelse "/bin/sh",
-            .command = if (recipe.command.len != 0) recipe.command else null,
-            .arguments = recipe.arguments,
-            .cwd = if (recipe.cwd.len != 0) recipe.cwd else null,
-            .color_defaults = try self.configuration.value.terminal_colors.resolve(self.configuration.value.terminal_theme),
-            .cursor_style = self.configuration.value.cursor_shape.style(),
-            .rows = 37,
-            .columns = 80,
-        }, presentation, sdl_wake.notification(self.wake_event), false, if (self.clipboard_host) |host| host.broker else null);
-    }
-    fn createPane(self: *App, supplied: config.Profile, font_size: ?u16) !*Pane {
-        const result = try allocator.create(Pane);
-        errdefer allocator.destroy(result);
-        result.* = .{
-            .recipe = try config.Recipe.copy(allocator, supplied),
-            .canvas = canvas.Canvas.init(allocator),
-            .font_size = font_size orelse self.profileFont(supplied),
-        };
-        result.owner = self.launch(result.recipe.value, result.font_size) catch |failure| blk: {
-            result.creation_failure = failure;
-            break :blk null;
-        };
-        return result;
-    }
-    fn destroyPane(self: *App, value: *Pane) void {
-        if (self.scrolling) |dragging| if (dragging.pane == value) self.cancelDrag();
-        if (self.selecting) |dragging| if (dragging.pane == value) self.cancelDrag();
-        if (self.capture) |held| if (held.target == value) {
-            self.finishPointer() catch |failure| self.report(failure);
-            self.capture = null;
-        };
-        if (self.wheel.target == value) self.wheel.reset();
-        if (value.owner) |owner| self.keyboard.forget(owner);
-        value.canvas.deinit();
-        if (value.owner) |owner| owner.destroy();
-        self.fonts.collect();
-        value.recipe.deinit();
-        allocator.destroy(value);
-    }
-    fn destroyTab(self: *App, value: *Tab) void {
-        if (self.rename_editor) |editor| if (editor.tab == value) self.clearRename();
-        for (value.panes) |maybe| if (maybe) |p| self.destroyPane(p);
-        value.recipe.deinit();
-        allocator.destroy(value);
-    }
+    /// Resolve a recipe font size against the saved default.
+    pub const profileFont = Work.profileFont;
+    /// Resolve the saved startup recipe.
+    pub const startup = Work.startup;
+    /// Borrow the existing shared Text store and cursor stroke policy.
+    pub const presentationConfig = Work.presentationConfig;
+    /// Create the complete selected terminal worker with the original profile policy.
+    pub const launch = Work.launch;
+    /// Create one owned pane or retain its explicit creation failure.
+    pub const createPane = Work.createPane;
+    /// Retire backend gestures, frame, worker, recipe and pane.
+    pub const destroyPane = Work.destroyPane;
+    /// Retire all owned panes and the tab recipe.
+    pub const destroyTab = Work.destroyTab;
     /// Discard text preedit before changing the active input owner.
     pub fn cancelComposition(self: *App) void {
         self.preedit.cancel(self.input_timestamp);
         if (!c.SDL_ClearComposition(self.window)) self.report(error.SDLComposition);
     }
-    fn loseKeyboard(self: *App) !void {
+    /// Retire the prior logical keyboard owner and its focus.
+    pub fn loseKeyboard(self: *App) !void {
         self.setClipboardFocus(null);
         self.cursor_deadline = null;
-        if (self.tab_count != 0) {
+        if (self.workspace.tab_count != 0) {
             self.pane().blink.reset();
             self.pane().motion.reset();
         }
@@ -492,123 +383,41 @@ pub const App = struct {
         try self.finishPointer();
         self.wheel.reset();
         try self.keyboard.releaseTerminal();
-        if (self.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
+        if (self.workspace.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
         if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .out } });
     }
-    fn gainKeyboard(self: *App) !void {
+    /// Publish focus to the newly active terminal owner.
+    pub fn gainKeyboard(self: *App) !void {
         self.syncClipboardFocus();
         self.cancelComposition();
-        if (self.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
+        if (self.workspace.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
         if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .in } });
     }
-    fn panePotentiallyVisible(self: *const App, tab_index: usize, slot: usize) bool {
-        const tree = &self.tabs[tab_index].?.tree;
-        return self.window_visibility == 0 and tab_index == self.active and (!tree.zoomed or slot == tree.active);
-    }
+    /// Observe tab, zoom and host visibility together.
+    pub const panePotentiallyVisible = Work.panePotentiallyVisible;
 
-    fn syncVisible(self: *App) void {
-        self.syncClipboardFocus();
-        self.visibility_retry_pending = false;
-        for (self.tabs[0..self.tab_count], 0..) |maybe, index| {
-            const t = maybe.?;
-            for (t.panes, 0..) |maybe_p, slot| if (maybe_p) |p| {
-                const visible = self.panePotentiallyVisible(index, slot);
-                if (!visible) {
-                    p.canvas.invalidateContent();
-                    p.motion.reset();
-                }
-                if (p.owner) |owner| owner.setVisible(visible) catch |failure| {
-                    self.visibility_retry_pending = true;
-                    self.report(failure);
-                };
-            };
-        }
-    }
-    fn selectTab(self: *App, index: u8) !void {
-        if (index >= self.tab_count or index == self.active) return;
-        try self.loseKeyboard();
-        self.clearRename();
-        self.active = index;
-        self.syncVisible();
-        try self.gainKeyboard();
-    }
-    fn createTab(self: *App, supplied: config.Profile, font_size: ?u16) !void {
-        if (self.tab_count == tab_limit) return error.TabLimit;
-        const value = try allocator.create(Tab);
-        errdefer allocator.destroy(value);
-        value.* = .{ .recipe = try config.Recipe.copy(allocator, supplied) };
-        errdefer value.recipe.deinit();
-        value.panes[0] = try self.createPane(value.recipe.value, font_size);
-        errdefer self.destroyPane(value.panes[0].?);
-        try self.loseKeyboard();
-        self.clearRename();
-        self.tabs[self.tab_count] = value;
-        self.active = self.tab_count;
-        self.tab_count += 1;
-        self.syncVisible();
-        self.gainKeyboard() catch |failure| self.report(failure);
-    }
-    fn closeTab(self: *App) !void {
-        try self.loseKeyboard();
-        const value = self.tab();
-        var i: usize = self.active;
-        while (i + 1 < self.tab_count) : (i += 1) self.tabs[i] = self.tabs[i + 1];
-        self.tab_count -= 1;
-        self.tabs[self.tab_count] = null;
-        self.destroyTab(value);
-        if (self.tab_count == 0) {
-            self.running = false;
-            return;
-        }
-        self.active = @min(self.active, self.tab_count - 1);
-        self.syncVisible();
-        try self.gainKeyboard();
-    }
-    fn split(self: *App, axis: layout.Axis) !void {
-        var candidate = self.tab().tree;
-        const slot = try candidate.split(axis);
-        const value = try self.createPane(try self.startup(), null);
-        errdefer self.destroyPane(value);
-        try self.loseKeyboard();
-        self.tab().panes[slot] = value;
-        self.tab().tree = candidate;
-        self.syncVisible();
-        self.gainKeyboard() catch |failure| self.report(failure);
-    }
-    fn closePane(self: *App) !void {
-        if (self.tab().tree.count == 1) return self.closeTab();
-        try self.loseKeyboard();
-        const retiring = try self.tab().tree.close();
-        self.destroyPane(self.tab().panes[retiring].?);
-        self.tab().panes[retiring] = null;
-        self.syncVisible();
-        try self.gainKeyboard();
-    }
-    fn focusPane(self: *App, slot: u8) !void {
-        if (slot == self.tab().tree.active or self.tab().panes[slot] == null) return;
-        try self.loseKeyboard();
-        self.tab().tree.active = slot;
-        self.syncVisible();
-        try self.gainKeyboard();
-    }
-    fn moveTab(self: *App, destination: u8) void {
-        if (destination >= self.tab_count or destination == self.active) return;
-        const value = self.tab();
-        if (destination < self.active) {
-            var i: usize = self.active;
-            while (i > destination) : (i -= 1) self.tabs[i] = self.tabs[i - 1];
-        } else {
-            var i: usize = self.active;
-            while (i < destination) : (i += 1) self.tabs[i] = self.tabs[i + 1];
-        }
-        self.tabs[destination] = value;
-        self.active = destination;
-    }
-    fn openPalette(self: *App, profile: bool) !void {
+    /// Apply existing visible-worker projection policy.
+    pub const syncVisible = Work.syncVisible;
+    /// Change tab with exact keyboard and visibility retirement.
+    pub const selectTab = Work.selectTab;
+    /// Admit a new tab and initial pane before changing active state.
+    pub const createTab = Work.createTab;
+    /// Retire the active tab; closing the last ends the app.
+    pub const closeTab = Work.closeTab;
+    /// Commit the candidate split only after its pane is admitted.
+    pub const split = Work.split;
+    /// Close one pane, or its entire final tab.
+    pub const closePane = Work.closePane;
+    /// Change active pane without retargeting a held key.
+    pub const focusPane = Work.focusPane;
+    /// Reorder the exact active tab identity.
+    pub const moveTab = Work.moveTab;
+    /// Open the selected incumbent command or profile menu.
+    pub fn openPalette(self: *App, profile: bool) !void {
         try self.finishRename(false);
         if (self.settings_editor != null) self.closeSettings();
         if (self.palette) |current| {
@@ -621,51 +430,12 @@ pub const App = struct {
         try self.loseKeyboard();
         self.palette = .{ .profile = profile };
     }
-    fn recover(self: *App) !void {
-        const previous = self.pane();
-        const status = previous.snapshot();
-        if (previous.owner != null and status.failure == null and !status.closed) {
-            if (previous.font_failure != null or previous.graphics_failure != null)
-                try self.configureFont(previous, previous.font_size, false);
-            try previous.submit(.retry_projection);
-            return;
-        }
-        const next = try self.createPane(try savedRecipe(self.configuration, previous.recipe.value), previous.font_size);
-        next.font_overridden = previous.font_overridden;
-        errdefer self.destroyPane(next);
-        try self.loseKeyboard();
-        self.tab().panes[self.tab().tree.active] = next;
-        self.destroyPane(previous);
-        self.syncVisible();
-        self.gainKeyboard() catch |failure| self.report(failure);
-    }
-    fn actionEnabled(self: *App, action: keybindings.Action) bool {
-        var panes: usize = 0;
-        for (self.tab().panes) |p| if (p != null) {
-            panes += 1;
-        };
-        return switch (action) {
-            .new_tab, .duplicate_tab, .open_local => self.tab_count < tab_limit,
-            .split_right, .split_down => panes < layout.pane_limit,
-            .toggle_pane_zoom, .next_pane, .previous_pane, .balance_panes => panes > 1,
-            .next_tab, .previous_tab => self.tab_count > 1,
-            .move_tab_left => self.active > 0,
-            .move_tab_right => self.active + 1 < self.tab_count,
-            .reset_tab_title => self.tab().title.len != 0,
-            .take_size_control => !self.pane().size_control,
-            .stop_resizing => self.pane().size_control,
-            else => true,
-        };
-    }
-    fn targetEnabled(self: *App, target: keybindings.Target) bool {
-        return switch (target) {
-            .action => |action| self.actionEnabled(action),
-            .select_tab => |index| index < self.tab_count,
-            .pane_focus, .pane_swap => |direction| self.tab().tree.neighbor(self.terminalBody(), direction) != null,
-            .pane_resize => self.tab().tree.count > 1 and !self.tab().tree.zoomed,
-            else => true,
-        };
-    }
+    /// Recover the actual worker or its presentation from the saved recipe.
+    pub const recover = Work.recover;
+    /// Check contextual availability of an application action.
+    pub const actionEnabled = Work.actionEnabled;
+    /// Check contextual availability of a typed shortcut target.
+    pub const targetEnabled = Work.targetEnabled;
     fn dispatch(self: *App, target: keybindings.Target) !void {
         if (!self.targetEnabled(target)) return;
         self.notice_len = 0;
@@ -680,107 +450,37 @@ pub const App = struct {
             self.palette = null;
             try self.gainKeyboard();
         }
+        if (try self.dispatchCommon(target)) return;
         switch (target) {
             .action => |action| switch (action) {
-                .new_tab => try self.createTab(try self.startup(), null),
-                .open_local => try self.createTab(try self.configuration.profile(0), null),
-                .duplicate_tab => try self.createTab(try savedRecipe(self.configuration, self.tab().recipe.value), null),
                 .rename_tab => try self.beginRename(),
-                .reset_tab_title => self.tab().title.clear(),
                 .new_window => try self.newWindow(),
-                .split_right => try self.split(.horizontal),
-                .split_down => try self.split(.vertical),
-                .toggle_pane_zoom => {
-                    self.tab().tree.zoomed = !self.tab().tree.zoomed;
-                    self.syncVisible();
-                },
-                .next_pane, .previous_pane => try self.focusPane(self.tab().tree.cycle(action == .previous_pane)),
-                .balance_panes => self.tab().tree.balance(),
-                .close_pane => try self.closePane(),
-                .close_tab => try self.closeTab(),
-                .next_tab => try self.selectTab((self.active + 1) % self.tab_count),
-                .previous_tab => try self.selectTab(if (self.active == 0) self.tab_count - 1 else self.active - 1),
-                .move_tab_left => if (self.active > 0) self.moveTab(self.active - 1),
-                .move_tab_right => self.moveTab(self.active + 1),
                 .toggle_fullscreen => {
                     if (!c.SDL_SetWindowFullscreen(self.window, c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_FULLSCREEN == 0)) return error.SDL;
                 },
-                .recover_instance => try self.recover(),
-                .take_size_control => self.pane().size_control = true,
-                .stop_resizing => self.pane().size_control = false,
                 .open_command_palette => try self.openPalette(false),
                 .open_profile_menu => try self.openPalette(true),
                 .open_settings => try self.toggleSettings(),
+                else => return error.UnexpectedHostAction,
             },
-            .select_tab => |index| try self.selectTab(index),
             .paste_clipboard => {
                 const text = c.SDL_GetClipboardText() orelse return error.SDL;
                 defer c.SDL_free(text);
                 if (self.pane().finder != null) try self.findAppend(std.mem.span(text)) else try self.pane().submit(.{ .input = .{ .paste = std.mem.span(text) } });
             },
-            .history_oldest => try self.pane().submit(.{ .seek = std.math.maxInt(u32) }),
-            .history_live => try self.pane().submit(.{ .seek = 0 }),
-            .history_page => |direction| try self.pane().submit(.{ .scroll = @as(i32, @intCast(@max(1, self.pane().rows))) * direction }),
-            .pane_focus => |direction| if (self.tab().tree.neighbor(self.terminalBody(), direction)) |slot| try self.focusPane(slot),
-            .pane_swap => |direction| {
-                if (self.tab().tree.neighbor(self.terminalBody(), direction)) |slot| {
-                    const changed = self.tab().tree.swap(slot);
-                    std.debug.assert(changed);
-                }
-            },
-            .pane_resize => |direction| {
-                const changed = self.tab().tree.resize(self.terminalBody(), direction);
-                if (!changed) self.setNotice("No divider in that direction");
-            },
             .toggle_find => try self.toggleFind(),
-            .adjust_font => |delta| {
-                const p = self.pane();
-                const next: u16 = @intCast(std.math.clamp(@as(i32, p.font_size) + delta, 8, 48));
-                if (next != p.font_size) {
-                    try self.configureFont(p, next, true);
-                    p.font_overridden = true;
-                }
-            },
             .copy_selection => {
                 const bytes = try (try self.pane().requireOwner()).copySelection(allocator, 1024 * 1024);
                 defer allocator.free(bytes);
                 try self.copyClipboard(bytes);
             },
+            else => return error.UnexpectedHostAction,
         }
     }
-    fn surfaceFor(self: *App, value: *Pane) ?commands.Size {
-        if (!value.size_control) return null;
-        var places: [layout.pane_limit]layout.Placement = undefined;
-        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-        const visible = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-        for (places[0..visible.panes]) |place| if (self.tab().panes[place.pane] == value)
-            return physicalSurface(place.rect, self.scale);
-        return null;
-    }
-    fn configureFont(self: *App, value: *Pane, logical_size: u16, resize: bool) terminal.ConfigureError!void {
-        const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(logical_size)) * self.scale));
-        const owner = value.owner orelse {
-            value.font_size = logical_size;
-            return;
-        };
-        defer self.fonts.collect();
-        const geometry = owner.reconfigure(try self.presentationConfig(self.fonts, pixels, self.configuration.value.cursor_stroke_pixels), if (resize) self.surfaceFor(value) else null) catch |failure| {
-            value.font_failure = failure;
-            return failure;
-        };
-        if (value.graphics_failure != null) {
-            // The new generation ignores retired GPU residency and supplies complete resources.
-            value.canvas.deinit();
-            value.canvas = canvas.Canvas.init(allocator);
-            value.graphics_failure = null;
-        }
-        value.font_size = logical_size;
-        value.cell_size = geometry.cell_size;
-        value.rows = geometry.rows;
-        value.columns = geometry.columns;
-        value.font_failure = null;
-        value.font_repair_pending = false;
-    }
+    /// Resolve the physical resize extent of a controlled visible pane.
+    pub const surfaceFor = Work.surfaceFor;
+    /// Apply one transactional worker font reconfiguration.
+    pub const configureFont = Work.configureFont;
     fn displayScale(self: *App) void {
         const next = c.SDL_GetWindowDisplayScale(self.window);
         if (next == self.scale) return;
@@ -790,7 +490,7 @@ pub const App = struct {
         }
         self.scale = next;
         self.ui_fonts.setSize(15 * next) catch |failure| self.report(failure);
-        for (self.tabs[0..self.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |value| {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |value| {
             const status = value.snapshot();
             if (value.owner == null or status.failure != null or status.closed) continue;
             self.configureFont(value, value.font_size, true) catch |failure| self.report(failure);
@@ -822,18 +522,18 @@ pub const App = struct {
         }
         var next_fonts: ?font_owner.Fonts = null;
         defer if (next_fonts) |*owned| owned.deinit();
-        var next_ui: ?font_owner.TextFonts = null;
+        var next_ui: ?@import("sdl_fonts.zig").TextFonts = null;
         defer if (next_ui) |*owned| owned.deinit();
         if (paths_changed) {
             next_fonts = try font_owner.Fonts.discover(allocator, self.init.environ_map, candidate.value.font.paths());
             next_fonts.?.atlas_height_limit = self.fonts.atlas_height_limit;
-            next_ui = try font_owner.TextFonts.open(allocator, &next_fonts.?, 15 * self.scale);
+            next_ui = try @import("sdl_fonts.zig").TextFonts.open(allocator, &next_fonts.?, 15 * self.scale);
         }
         const fonts = if (next_fonts) |*value| value else self.fonts;
         var changes: [tab_limit * layout.pane_limit]FontChange = undefined;
         var count: usize = 0;
         errdefer self.rollbackFonts(changes[0..count]);
-        for (self.tabs[0..self.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |p| {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |p| {
             const old = try savedRecipe(self.configuration, p.recipe.value);
             const new = try savedRecipe(candidate, p.recipe.value);
             const reset = old.font_pixels != new.font_pixels;
@@ -875,12 +575,12 @@ pub const App = struct {
         std.mem.swap(config.Config, self.configuration, candidate);
         self.bindings = bindings;
         if (colors_changed) {
-            for (self.tabs[0..self.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
+            for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
                 if (target_pane.owner) |owner| owner.setColorDefaults(next_colors);
             };
         }
         if (cursor_changed) {
-            for (self.tabs[0..self.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
+            for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |target_pane| {
                 if (target_pane.owner) |owner| owner.setDefaultCursorStyle(self.configuration.value.cursor_shape.style());
             };
         }
@@ -988,7 +688,7 @@ pub const App = struct {
     /// Guard profile retirement while any live terminal still borrows its recipe.
     pub fn profileInUse(self: *App, index: u8) !bool {
         const id = (try self.settingsConfiguration().profile(index)).id;
-        for (self.tabs[0..self.tab_count]) |value| {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| {
             const t = value.?;
             if (std.mem.eql(u8, t.recipe.value.id, id)) return true;
             for (t.panes) |maybe| if (maybe) |p| {
@@ -1167,7 +867,8 @@ pub const App = struct {
             try self.clippedText(label, button, button.x + 6);
         }
     }
-    fn beginRename(self: *App) !void {
+    /// Open the incumbent tab-title editor.
+    pub fn beginRename(self: *App) !void {
         if (self.rename_editor != null) return;
         var editor: RenameEditor = .{ .tab = self.tab() };
         const status = self.pane().snapshot();
@@ -1183,7 +884,8 @@ pub const App = struct {
         self.rename_editor = editor;
         self.setNotice("Rename tab: Enter saves · Esc cancels · empty restores automatic title");
     }
-    fn clearRename(self: *App) void {
+    /// Retire the current tab-title editor.
+    pub fn clearRename(self: *App) void {
         if (self.rename_editor == null) return;
         self.rename_editor = null;
         self.keyboard.retireOverlay();
@@ -1194,7 +896,7 @@ pub const App = struct {
         const editor = self.rename_editor orelse return;
         if (commit) {
             var owned = false;
-            for (self.tabs[0..self.tab_count]) |value| if (value == editor.tab) {
+            for (self.workspace.tabs[0..self.workspace.tab_count]) |value| if (value == editor.tab) {
                 owned = true;
                 break;
             };
@@ -1206,7 +908,7 @@ pub const App = struct {
     }
     fn renameField(self: *const App) !layout.Rect {
         const editor = self.rename_editor orelse return error.TabClosed;
-        for (self.tabs[0..self.tab_count], 0..) |value, index| if (value == editor.tab) {
+        for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |value, index| if (value == editor.tab) {
             // A hidden one-tab header stays hidden: editing floats above the pane
             // rather than resizing the canonical terminal for a transient field.
             if (self.headerHeight() == 0) return .{
@@ -1355,17 +1057,7 @@ pub const App = struct {
             self.settings_scroll_grab = null;
             self.consume_left_release = true;
         }
-        if (self.scrolling != null) {
-            self.scrolling = null;
-            self.consume_left_release = true;
-        }
-        if (self.selecting != null) {
-            self.selecting = null;
-            self.consume_left_release = true;
-        }
-        if (self.drag == .none) return;
-        self.drag = .none;
-        self.consume_left_release = true;
+        self.cancelPaneDrag();
     }
     fn menuProfileCount(self: *const App) usize {
         return @as(usize, self.configuration.profileCount()) + self.configuration.value.scanned_profiles.len;
@@ -1483,7 +1175,7 @@ pub const App = struct {
         }
     }
     fn findField(rect: c.SDL_FRect) layout.Rect {
-        return .{ .x = rect.x, .y = rect.y + @max(0, rect.h - 28), .width = rect.w, .height = @min(28, rect.h) };
+        return @import("workspace_pointer.zig").findField(.{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h });
     }
     fn drawFind(self: *App, p: *Pane, rect: c.SDL_FRect, status: terminal.Status) !void {
         const editor = if (p.finder) |*value| value else return;
@@ -1556,13 +1248,13 @@ pub const App = struct {
         if (self.visibility_retry_pending and value.type == self.wake_event) self.syncVisible();
         switch (value.type) {
             c.SDL_EVENT_RENDER_TARGETS_RESET => {
-                for (self.tabs[0..self.tab_count]) |tab_value| {
+                for (self.workspace.tabs[0..self.workspace.tab_count]) |tab_value| {
                     for (tab_value.?.panes) |maybe_pane| {
                         if (maybe_pane) |p| p.canvas.invalidateContent();
                     }
                 }
             },
-            c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => self.running = false,
+            c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => self.workspace.running = false,
             c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                 const press = value.type == c.SDL_EVENT_KEY_DOWN;
                 if (press) self.cancelDrag();
@@ -1656,23 +1348,7 @@ pub const App = struct {
             try InputUI.colorPoint(self, channel, x);
             return;
         }
-        if (button == .left and self.scrolling != null) {
-            defer self.scrolling = null;
-            try self.scrollPoint(y);
-            return;
-        }
-        if (button == .left and self.consume_left_release) {
-            self.consume_left_release = false;
-            return;
-        }
-        if (button == .left and self.selecting != null) {
-            const p = self.selecting.?.pane;
-            self.selecting = null;
-            try self.selectPoint(p, x, y, .extend, true);
-            return;
-        }
-        if (self.capture != null) try self.pointerRelease(button, x, y, mods);
-        if (button == .left) self.drag = .none;
+        try self.pointerBodyUp(x, y, button, mods);
     }
 
     fn pointerMotion(self: *App, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
@@ -1680,31 +1356,12 @@ pub const App = struct {
             InputUI.settingsScrollbarMove(self, y);
         } else if (self.color_drag) |channel| {
             try InputUI.colorPoint(self, channel, x);
-        } else if (self.scrolling != null) {
-            try self.scrollPoint(y);
-        } else if (self.selecting) |*dragging| {
-            dragging.x = x;
-            dragging.y = y;
-            try self.selectPoint(dragging.pane, dragging.x, dragging.y, .extend, true);
-            self.selectionEdge();
-        } else if (self.capture) |held| {
-            try PointerCapture.motion(&self.capture, self.pointerLocation(held.target, x, y, true), mods);
-        } else if (self.drag == .divider) {
-            self.tab().tree.drag(self.drag.divider, x, y);
-        } else if (self.drag == .tab) {
-            self.moveTab(self.drag.tab.move(x, self.headerTabs(self.width)));
+        } else if (try self.moveGesture(x, y, mods)) {
+            return;
         } else if (self.palette != null) {
             try self.paletteHover(x, y);
         } else if (self.settings_editor == null and self.rename_editor == null) {
-            if (self.pointerPane(x, y)) |slot| {
-                const p = self.tab().panes[slot].?;
-                const state = p.snapshot().interaction orelse return;
-                if (state.mouse_tracking != .any_event) return;
-                const frame = p.canvas.frame() orelse return;
-                if (frame.history_offset != 0) return;
-                const point = self.pointerLocation(p, x, y, false) orelse return;
-                try p.submit(.{ .input = point.event(.move, .none, mods, 0) });
-            }
+            try self.terminalMotion(x, y, mods);
         }
     }
 
@@ -1719,11 +1376,7 @@ pub const App = struct {
                 return;
             }
         }
-        if (self.selecting != null or self.scrolling != null) return;
-        if (self.capture) |held| {
-            const point = self.pointerLocation(held.target, x, y, true) orelse held.last;
-            return self.pointerPress(held.target, point, button, mods);
-        }
+        if (try self.continueCapture(x, y, button, mods)) return;
         if (self.chooser != null) {
             if (button == .left) try self.chooserClick(x, y);
             return;
@@ -1758,77 +1411,10 @@ pub const App = struct {
             }
             return;
         }
-        if (y < self.headerHeight()) {
-            if (button != .left) return;
-            const tabs = self.headerTabs(self.width);
-            switch (chrome.headerAt(tabs, x, y)) {
-                .tab_close => |index| {
-                    // Keep the original selected-tab handoff before retirement.
-                    try self.selectTab(index);
-                    try self.closeTab();
-                    self.consume_left_release = true;
-                    return;
-                },
-                .tab => |index| {
-                    try self.selectTab(index);
-                    if (clicks >= 2) {
-                        try self.beginRename();
-                        self.consume_left_release = true;
-                    } else self.drag = .{ .tab = chrome.Drag.begin(tabs.tab(index), x) };
-                    return;
-                },
-                .plus => try self.createTab(try self.startup(), null),
-                .profiles => try self.openPalette(true),
-                .settings => try self.toggleSettings(),
-                // Native caption controls are handled earlier by chromeEvent.
-                else => {},
-            }
-            self.consume_left_release = true;
-            return;
-        }
-        var places: [layout.pane_limit]layout.Placement = undefined;
-        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-        if (button == .left) if (self.tab().tree.grab(self.terminalBody(), x, y)) |held| {
-            self.drag = .{ .divider = held };
-            return;
-        };
-        for (places[0..result.panes]) |place| if (place.rect.contains(x, y)) {
-            try self.focusPane(place.pane);
-            const p = self.pane();
-            if (p.finder != null and findField(terminalContent(place.rect, p.snapshot().closed)).contains(x, y)) {
-                if (button == .left) self.consume_left_release = true;
-                return;
-            }
-            const frame = p.canvas.frame() orelse return;
-            const content = terminalPlacement(terminalContent(place.rect, p.snapshot().closed), frame.surface, self.scale);
-            if (scrollbar.Bar.fromFrame(.{ .x = content.x, .y = content.y, .width = content.w, .height = content.h }, frame, self.scale)) |bar| {
-                if (button == .left and bar.track.contains(x, y)) {
-                    self.scrolling = .{ .pane = p, .bar = bar, .grab = if (bar.thumb.contains(x, y)) y - bar.thumb.y else bar.thumb.height / 2 };
-                    try self.scrollPoint(y);
-                    return;
-                }
-            }
-            if (button == .left and mods.control) {
-                self.consume_left_release = true;
-                try self.openHyperlink(p, x, y);
-                return;
-            }
-            const state = p.snapshot().interaction orelse return;
-            if (!mods.shift and frame.history_offset == 0 and state.mouse_tracking != .off) {
-                const point = self.pointerLocation(p, x, y, false) orelse return;
-                try self.pointerPress(p, point, button, mods);
-            } else if (button == .left) {
-                const kind: terminal.SelectKind = if (clicks >= 3) .row else if (clicks == 2) .word else .start;
-                try self.selectPoint(p, x, y, kind, false);
-                self.selecting = .{ .pane = p, .x = x, .y = y };
-                self.selectionEdge();
-                self.selection_tick = c.SDL_GetTicksNS();
-            }
-            return;
-        };
+        try self.pointerBodyDown(x, y, button, mods, clicks);
     }
-    fn openHyperlink(self: *App, p: *Pane, x: f32, y: f32) !void {
+    /// Dispatch a resolved hyperlink through the incumbent platform.
+    pub fn openHyperlink(self: *App, p: *Pane, x: f32, y: f32) !void {
         const frame = p.canvas.frame() orelse return;
         const location = self.pointerLocation(p, x, y, false) orelse return;
         const context = try selection.Context.fromFrame(frame);
@@ -1857,7 +1443,7 @@ pub const App = struct {
     // Main owns pane lifetimes. Waking existing descriptors never exposes
     // a worker's canonical VT or retains a pointer beyond this turn.
     fn wakeClipboardWorkers(self: *App) void {
-        for (self.tabs[0..self.tab_count]) |maybe| {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe| {
             for (maybe.?.panes) |pane_value| {
                 if (pane_value) |p| if (p.owner) |owner| owner.wakeClipboard();
             }
@@ -1890,10 +1476,11 @@ pub const App = struct {
         try setClipboard(bytes);
     }
 
-    fn syncClipboardFocus(self: *App) void {
+    /// Reconcile the incumbent clipboard broker with current focus.
+    pub fn syncClipboardFocus(self: *App) void {
         if (self.clipboard_host == null) return;
         const owner: ?u64 = blk: {
-            if (!self.running or !self.focused or self.window_visibility != 0 or self.tab_count == 0 or
+            if (!self.workspace.running or !self.focused or self.window_visibility != 0 or self.workspace.tab_count == 0 or
                 self.rename_editor != null or self.palette != null or self.settings_editor != null or
                 self.chooser != null or self.pane().finder != null) break :blk null;
             const worker = self.pane().owner orelse break :blk null;
@@ -2030,7 +1617,7 @@ pub const App = struct {
         const host = self.clipboard_host orelse return null;
         const prompt_value = host.broker.prompt(self.clipboardNow()) orelse return null;
         // No invisible or too-small affirmative control.
-        if (self.width < 300 or self.height < 188 or self.tab_count == 0) {
+        if (self.width < 300 or self.height < 188 or self.workspace.tab_count == 0) {
             if (host.broker.decide(prompt_value.ticket, false, self.clipboardNow())) self.wakeClipboardWorkers();
             return null;
         }
@@ -2043,7 +1630,7 @@ pub const App = struct {
         const line_width = box.width - 28;
         try self.clippedText("Allow one clipboard write?", .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
         var identity: [96]u8 = undefined;
-        const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · ordinary clipboard", .{ self.active + 1, self.tab().tree.active + 1 });
+        const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · ordinary clipboard", .{ self.workspace.active + 1, self.tab().tree.active + 1 });
         try self.clippedTextColor(label, .{ .x = inner, .y = box.y + 38, .width = line_width, .height = 24 }, inner, colors.muted);
         try self.clippedTextColor("This terminal may replace the clipboard once.", .{ .x = inner, .y = box.y + 65, .width = line_width, .height = 24 }, inner, colors.text);
         try fill(self.renderer, buttons.allow, colors.active);
@@ -2057,7 +1644,7 @@ pub const App = struct {
 
     fn desktopHost(self: *App) !void {
         var attention = false;
-        for (self.tabs[0..self.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
             if (try owner.takeClipboardSet(allocator)) |bytes| {
                 defer allocator.free(bytes);
                 try self.copyClipboard(bytes);
@@ -2068,13 +1655,8 @@ pub const App = struct {
             if (!c.SDL_FlashWindow(self.window, c.SDL_FLASH_BRIEFLY)) return error.SDLAttention;
     }
 
-    fn scrollPoint(self: *App, y: f32) !void {
-        const dragging = if (self.scrolling) |*value| value else return;
-        const offset = dragging.bar.seek(y, dragging.grab) orelse return;
-        if (dragging.last == offset) return;
-        try dragging.pane.submit(.{ .seek = offset });
-        dragging.last = offset;
-    }
+    /// Shared app gesture or accepted-lattice operation.
+    pub const scrollPoint = Gestures.scrollPoint;
     fn drawScrollbar(self: *App, p: *Pane, rect: c.SDL_FRect, frame: @import("frame_info.zig").Info) !void {
         const bar = scrollbar.Bar.fromFrame(.{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h }, frame, self.scale) orelse return;
         const colors = try self.uiPalette();
@@ -2083,72 +1665,24 @@ pub const App = struct {
         try fill(self.renderer, bar.thumb, if (self.isHovered(bar.thumb) or dragging) appearance.hover(colors.border) else colors.border);
     }
 
-    fn selectPoint(self: *App, p: *Pane, x: f32, y: f32, kind: terminal.SelectKind, captured: bool) !void {
-        const frame = p.canvas.frame() orelse return;
-        const location = self.pointerLocation(p, x, y, captured) orelse return;
-        const context = try selection.Context.fromFrame(frame);
-        const hit: SelectionHit = .{ .point = .{ .row = try context.row(@intCast(location.row)), .col = location.col }, .columns = context.columns, .alternate = context.alternate };
-        if (kind == .extend and p.selection_hit != null and std.meta.eql(p.selection_hit.?, hit)) return;
-        if (p.selection_serial == std.math.maxInt(u64)) return error.SelectionSerialLimit;
-        const serial = p.selection_serial + 1;
-        try p.submit(.{ .select = .{ .serial = serial, .kind = kind, .context = context, .point = hit.point } });
-        p.selection_serial = serial;
-        p.selection_hit = hit;
-    }
-    fn selectionEdge(self: *App) void {
-        const dragging = if (self.selecting) |*value| value else return;
-        dragging.edge = 0;
-        const frame = dragging.pane.canvas.frame() orelse return;
-        if (frame.alternate_screen) return;
-        var places: [layout.pane_limit]layout.Placement = undefined;
-        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-        for (places[0..result.panes]) |place| if (self.tab().panes[place.pane] == dragging.pane) {
-            const rect = terminalPlacement(terminalContent(place.rect, dragging.pane.snapshot().closed), frame.surface, self.scale);
-            const bottom = rect.y + @min(rect.h, @as(f32, @floatFromInt(frame.surface.height)) / self.scale);
-            const band = @min(@as(f32, @floatFromInt(frame.cell_size.height)) / self.scale * 2, (bottom - rect.y) / 2);
-            if (dragging.y < rect.y + band and frame.history_offset < frame.history_count) dragging.edge = 1 else if (dragging.y >= bottom - band and frame.history_offset != 0) dragging.edge = -1;
-        };
-    }
-    fn selectionTick(self: *App) !void {
-        self.selectionEdge();
-        const dragging = self.selecting orelse return;
-        if (dragging.edge == 0) return;
-        const now = c.SDL_GetTicksNS();
-        if (now - self.selection_tick < 50 * std.time.ns_per_ms) return;
-        self.selection_tick = now;
-        try dragging.pane.submit(.{ .scroll = dragging.edge });
-    }
-    fn pointerPane(self: *App, x: f32, y: f32) ?u8 {
-        var places: [layout.pane_limit]layout.Placement = undefined;
-        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-        for (places[0..result.panes]) |place| if (place.rect.contains(x, y)) return place.pane;
-        return null;
-    }
-    fn pointerLocation(self: *App, p: *Pane, x: f32, y: f32, captured: bool) ?pointer.Location {
-        const frame = p.canvas.frame() orelse return null;
-        var places: [layout.pane_limit]layout.Placement = undefined;
-        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-        for (places[0..result.panes]) |place| if (self.tab().panes[place.pane] == p) {
-            const rect = terminalPlacement(terminalContent(place.rect, p.snapshot().closed), frame.surface, self.scale);
-            return pointer.locate(.{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h }, self.scale, frame.cell_size, frame.surface, x, y, captured);
-        };
-        return null;
-    }
+    /// Shared app gesture or accepted-lattice operation.
+    pub const selectPoint = Gestures.selectPoint;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const selectionEdge = Gestures.selectionEdge;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const selectionTick = Gestures.selectionTick;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerPane = Gestures.pointerPane;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerLocation = Gestures.pointerLocation;
     // Host retains the implicit physical grab; shared capture binds
     // the original terminal owner and immutable frame coordinate facts.
-    fn pointerPress(self: *App, p: *Pane, point: pointer.Location, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !void {
-        try PointerCapture.press(&self.capture, p, point, button, mods);
-    }
-    fn pointerRelease(self: *App, button: vt.Terminal.MouseButton, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
-        const held = self.capture orelse return;
-        try PointerCapture.release(&self.capture, self.pointerLocation(held.target, x, y, true), button, mods);
-    }
-    fn finishPointer(self: *App) !void {
-        try PointerCapture.finish(&self.capture);
-    }
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerPress = Gestures.pointerPress;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const pointerRelease = Gestures.pointerRelease;
+    /// Shared app gesture or accepted-lattice operation.
+    pub const finishPointer = Gestures.finishPointer;
     /// Route wheel input to the current modal, page or terminal owner.
     pub fn pointerWheel(self: *App, wheel: pointer.Scroll) !void {
         if (!std.math.isFinite(wheel.units) or !std.math.isFinite(wheel.x) or !std.math.isFinite(wheel.y)) return;
@@ -2196,22 +1730,7 @@ pub const App = struct {
             palette.list.scroll(amount, count, self.paletteRows());
             return;
         }
-        if (self.pane().finder != null) {
-            self.wheel.reset();
-            return;
-        }
-        const slot = self.pointerPane(wheel.x, wheel.y) orelse {
-            self.wheel.reset();
-            return;
-        };
-        const p = self.tab().panes[slot].?;
-        const frame = p.canvas.frame() orelse {
-            self.wheel.reset();
-            return;
-        };
-        const route = pointer.wheelRoute(frame.history_offset != 0, wheel.mods.shift, p.snapshot().interaction, frame.alternate_screen);
-        const point = if (route == .terminal) self.pointerLocation(p, wheel.x, wheel.y, false) else null;
-        try self.wheel.deliver(p, wheel.units, route, point, wheel.mods, if (self.capture) |held| if (held.target == p) held.buttons else 0 else 0);
+        try self.wheelTerminal(wheel);
     }
     fn paletteRows(self: *const App) usize {
         if (self.palette.?.profile) return @min(self.menuProfileCount() + 2, @max(1, @as(usize, @intFromFloat(@floor(@max(0, self.height - self.headerHeight() - 148) / 44)))));
@@ -2548,7 +2067,7 @@ pub const App = struct {
                             } else if (!c.SDL_MaximizeWindow(self.window)) return error.SDL;
                         }
                     },
-                    .close => self.running = false,
+                    .close => self.workspace.running = false,
                 };
                 return true;
             }
@@ -2559,97 +2078,41 @@ pub const App = struct {
         }
         return false;
     }
-    fn drawTab(self: *App, picture: *const HeaderPicture, tabs: chrome.Tabs, index: u8, rect: layout.Rect) !void {
-        const colors = picture.colors;
-        const target = picture.hovered;
-        const base = if (index == picture.active) colors.active else colors.idle;
-        const body_hovered = target == .tab and target.tab == index;
-        try drawing.fillRounded(self.renderer, rect, if (body_hovered) appearance.hover(base) else base, chrome.Geometry.chip_radius);
-        const close_width: f32 = if (tabs.close(index) != null) chrome.Geometry.close_width else 0;
-        if (target == .tab_close and target.tab_close == index) {
-            const close_rect: layout.Rect = .{ .x = rect.x + rect.width - close_width, .y = rect.y, .width = close_width, .height = rect.height };
-            try drawing.fillRounded(self.renderer, chrome.closeSurface(close_rect), appearance.closeHover(base), chrome.Geometry.hover_radius);
-        }
-        if (index == picture.active) try fill(self.renderer, .{ .x = rect.x + chrome.Geometry.chip_radius, .y = rect.y + rect.height - chrome.Geometry.accent_bottom, .width = @max(0, rect.width - chrome.Geometry.chip_radius * 2), .height = chrome.Geometry.accent_height }, colors.accent);
-        const title = chrome.titleArea(rect, close_width != 0);
-        if (title.width > 0) try self.clippedTextColorAtScale(picture.labels[index].text(), title, title.x, colors.text, picture.scale);
-        if (close_width != 0) try icons.draw(self.renderer, .x, .{ .x = rect.x + rect.width - close_width + 7, .y = rect.y + 7, .width = 16, .height = 16 }, colors.text);
-    }
-    fn drawWindowControls(self: *App, picture: *const HeaderPicture) !void {
-        const colors = picture.colors;
-        for ([_]chrome.Button{ .minimize, .maximize, .close }) |button| {
-            const rect = chrome.control(button, picture.width);
-            const target = picture.hovered;
-            const hovered = target == .window and target.window == button;
-            if (hovered) try drawing.fillRounded(self.renderer, rect, if (button == .close) appearance.closeHover(colors.title) else appearance.hover(colors.title), chrome.Geometry.chip_radius);
-            const color = if (hovered) colors.text else colors.muted;
-            const icon_rect: layout.Rect = .{ .x = rect.x + (rect.width - 20) / 2, .y = rect.y + (rect.height - 20) / 2, .width = 20, .height = 20 };
-            // Retain the native maximize/restore geometry until an equivalent
-            // rounded Lucide pair is present in our small icon vocabulary.
-            const y = rect.y + (rect.height - 26) / 2;
-            switch (button) {
-                .minimize => try icons.draw(self.renderer, .minus, icon_rect, color),
-                .maximize => {
-                    const glyph = if (picture.maximized) chrome.restore_icon else chrome.maximize_icon;
-                    for (glyph) |part| try fill(self.renderer, .{ .x = rect.x + part.x, .y = y + part.y, .width = part.width, .height = part.height }, color);
-                },
-                .close => try icons.draw(self.renderer, .x, icon_rect, color),
-                .none => {},
-            }
-        }
+    /// Observed maximize state, never a requested state.
+    pub fn windowMaximized(self: *App) bool {
+        return c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_MAXIMIZED != 0;
     }
     fn headerPicture(self: *App) !HeaderPicture {
-        const hit: chrome.HeaderTarget = if (self.hover_point) |point| chrome.headerAt(self.headerTabs(self.width), point.x, point.y) else .none;
-        var picture: HeaderPicture = .{
-            .width = self.width,
-            .scale = self.scale,
-            .count = self.tab_count,
-            .active = self.active,
-            .fitted = self.configuration.value.tab_width == .fit,
-            .hovered = if (self.drag == .none) hit else .none,
-            .action_hover = switch (hit) {
-                .plus, .profiles, .settings => hit,
-                else => .none,
-            },
-            .dragging_tab = self.drag == .tab,
-            .drag_x = if (self.drag == .tab) self.drag.tab.x else 0,
-            .maximized = c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_MAXIMIZED != 0,
-            .colors = try self.uiPalette(),
-        };
-        for (0..self.tab_count) |index| {
-            const value = self.tabs[index].?;
-            // A tab with a manually supplied display name need not yet
-            // have an attached pane (e.g. during initial UI construction).
-            const status = if (value.panes[value.tree.active]) |owned_pane| owned_pane.snapshot() else terminal.Status{};
-            // Tab labels retain their original semantics; OSC 7501 and
-            // OSC 9;4 now render only in the independent top-edge toast.
-            picture.labels[index].set(value.title.resolve(status.title[0..status.title_len]));
-        }
-        return picture;
+        return Header.capture(self);
     }
+    const HeaderSink = struct {
+        app: *App,
+
+        /// Existing SDL rounded chrome fill.
+        pub fn rounded(self: HeaderSink, rect: layout.Rect, color: c.SDL_Color, radius: f32) !void {
+            try drawing.fillRounded(self.app.renderer, rect, color, radius);
+        }
+        /// Existing SDL solid chrome fill.
+        pub fn fill(self: HeaderSink, rect: layout.Rect, color: c.SDL_Color) !void {
+            try drawing.fill(self.app.renderer, rect, color);
+        }
+        /// Existing bounded SDL label paint.
+        pub fn label(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color, density: f32) !void {
+            try self.app.clippedTextColorAtScale(bytes, rect, x, color, density);
+        }
+        /// Map the exact shared icon to the incumbent catalog.
+        pub fn icon(self: HeaderSink, name: @import("header_paint.zig").Icon, rect: layout.Rect, color: c.SDL_Color) !void {
+            try icons.draw(self.app.renderer, switch (name) {
+                .x => .x,
+                .minus => .minus,
+                .plus => .plus,
+                .chevron_right => .chevron_right,
+                .ellipsis => .ellipsis,
+            }, rect, color);
+        }
+    };
     fn drawHeader(self: *App, picture: *const HeaderPicture) !void {
-        const colors = picture.colors;
-        const tabs = chrome.Tabs.init(picture.count, picture.width, picture.fitted);
-        try fill(self.renderer, .{ .x = 0, .y = 0, .width = picture.width, .height = chrome.height }, colors.title);
-        for (0..picture.count) |number| {
-            const index: u8 = @intCast(number);
-            const rect = tabs.tab(index);
-            if (picture.dragging_tab and index == picture.active) {
-                try drawing.fillRounded(self.renderer, rect, colors.border, chrome.Geometry.chip_radius);
-                try drawing.fillRounded(self.renderer, chrome.dragInterior(rect), colors.title, chrome.Geometry.hover_radius);
-            } else try self.drawTab(picture, tabs, index, rect);
-        }
-        if (picture.dragging_tab) {
-            var rect = tabs.tab(picture.active);
-            rect.x = picture.drag_x;
-            try drawing.fillRounded(self.renderer, rect, colors.accent, chrome.Geometry.chip_radius);
-            try self.drawTab(picture, tabs, picture.active, chrome.dragInterior(rect));
-        }
-        for ([_]layout.Rect{ tabs.plus(), tabs.profiles(), chrome.settings(picture.width) }, [_]icons.Name{ .plus, .chevron_right, .ellipsis }, [_]chrome.HeaderTarget{ .plus, .profiles, .settings }) |rect, glyph, hit| {
-            if (std.meta.eql(picture.action_hover, hit)) try drawing.fillRounded(self.renderer, rect, appearance.hover(colors.idle), chrome.Geometry.chip_radius);
-            try icons.draw(self.renderer, glyph, .{ .x = rect.x + 6, .y = rect.y + 5, .width = 20, .height = 20 }, colors.text);
-        }
-        try self.drawWindowControls(picture);
+        try Header.draw(HeaderSink{ .app = self }, picture);
     }
     fn drawRetainedHeader(self: *App) !void {
         if (self.headerHeight() == 0) {
@@ -2731,16 +2194,7 @@ pub const App = struct {
                 self.report(status.selection_failure.?);
             }
             if (p.canvas.frame()) |frame| {
-                // A completed font transaction supplies the new lattice before its frame arrives.
-                // An older accepted lease must not resize canonical geometry back to its old font.
-                const cell = p.cell_size orelse frame.cell_size;
-                const rows: u16 = @intFromFloat(std.math.clamp(@floor(rect.h * self.scale / @as(f32, @floatFromInt(cell.height))), 1, @as(f32, @floatFromInt(limits.maximum_rows))));
-                const columns: u16 = @intFromFloat(std.math.clamp(@floor(rect.w * self.scale / @as(f32, @floatFromInt(cell.width))), 1, @as(f32, @floatFromInt(limits.maximum_columns))));
-                if (p.size_control and status.failure == null and !status.closed and (rows != p.rows or columns != p.columns)) {
-                    try p.submit(.{ .resize = .{ .rows = rows, .columns = columns } });
-                    p.rows = rows;
-                    p.columns = columns;
-                }
+                try self.resizePane(p, .{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h }, frame, status);
                 const placed = terminalPlacement(rect, frame.surface, self.scale);
                 const cursor_focused = self.focused and active and !status.closed and p.graphics_failure == null and
                     self.rename_editor == null and self.palette == null and self.settings_editor == null and self.chooser == null and p.finder == null and
@@ -2838,7 +2292,7 @@ pub fn main(initial: std.process.Init) !void {
     defer c.SDL_DestroyWindow(window);
     const scale = c.SDL_GetWindowDisplayScale(window);
     if (!std.math.isFinite(scale) or scale <= 0 or scale > 8) return error.DisplayScale;
-    var ui_fonts = try font_owner.TextFonts.open(allocator, &fonts, 15 * scale);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(allocator, &fonts, 15 * scale);
     defer ui_fonts.deinit();
     const renderer = c.SDL_CreateRenderer(window, null) orelse return error.SDL;
     defer c.SDL_DestroyRenderer(renderer);
@@ -2876,7 +2330,7 @@ pub fn main(initial: std.process.Init) !void {
     defer _ = c.SDL_SetWindowHitTest(window, null, null);
     try app.createTab(try app.startup(), null);
     var redraw = true;
-    while (app.running) {
+    while (app.workspace.running) {
         // Process older copied legacy sets before admitting a new offer.
         // Desktop service must not depend on a rendered frame.
         try app.desktopHost();
@@ -2893,9 +2347,9 @@ pub fn main(initial: std.process.Init) !void {
         } else if (!c.SDL_WaitEvent(&event)) return error.SDL;
         while (true) {
             if (app.processEvent(event)) redraw = true;
-            if (!app.running or !c.SDL_PollEvent(&event)) break;
+            if (!app.workspace.running or !c.SDL_PollEvent(&event)) break;
         }
-        if (app.running) app.keyboard.flushPending() catch |failure| {
+        if (app.workspace.running) app.keyboard.flushPending() catch |failure| {
             app.report(failure);
             redraw = true;
         };
@@ -2926,32 +2380,9 @@ fn preserveStagedFont(change: FontChange, failure: terminal.ConfigureError) void
     pane.font_failure = failure;
     pane.font_repair_pending = true;
 }
-fn profileEnvironment(gpa: std.mem.Allocator, parent: *const std.process.Environ.Map, entries: []const config.Environment) std.mem.Allocator.Error!std.process.Environ {
-    var child = try parent.clone(gpa);
-    defer child.deinit();
-    for (entries) |entry| try child.put(entry.name, entry.value);
-    const block = try gpa.allocSentinel(?[*:0]const u8, child.count(), null);
-    var initialized: usize = 0;
-    errdefer {
-        for (block[0..initialized]) |entry| gpa.free(std.mem.span(entry.?));
-        gpa.free(block);
-    }
-    var entries_iter = child.iterator();
-    while (entries_iter.next()) |entry| {
-        const bytes = try std.fmt.allocPrintSentinel(gpa, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }, 0);
-        block[initialized] = bytes.ptr;
-        initialized += 1;
-    }
-    return .{ .block = .{ .slice = block } };
-}
+const profileEnvironment = workspace.profileEnvironment;
 
-fn savedRecipe(current: *const config.Config, owned: config.Profile) !config.Profile {
-    for (0..current.profileCount()) |index| {
-        const value = try current.profile(@intCast(index));
-        if (std.mem.eql(u8, value.id, owned.id)) return value;
-    }
-    return owned;
-}
+const savedRecipe = workspace.savedRecipe;
 // zig-audit: acknowledge anyopaque
 // reason: SDL callback userdata is the stable application owner; never retained by a terminal worker.
 fn windowHitTest(window: ?*c.SDL_Window, point: [*c]const c.SDL_Point, data: ?*anyopaque) callconv(.c) c.SDL_HitTestResult {
@@ -2964,7 +2395,22 @@ fn windowHitTest(window: ?*c.SDL_Window, point: [*c]const c.SDL_Point, data: ?*a
     var width: c_int = 0;
     var height: c_int = 0;
     if (!c.SDL_GetWindowSize(window, &width, &height)) return c.SDL_HITTEST_NORMAL;
-    return chrome.hit(@floatFromInt(point.*.x), @floatFromInt(point.*.y), @floatFromInt(width), @floatFromInt(height), app.headerTabs(@floatFromInt(width)), c.SDL_GetWindowFlags(window), app.headerHeight() != 0);
+    const flags = c.SDL_GetWindowFlags(window);
+    return switch (chrome.hit(@floatFromInt(point.*.x), @floatFromInt(point.*.y), @floatFromInt(width), @floatFromInt(height), app.headerTabs(@floatFromInt(width)), .{
+        .maximized = flags & c.SDL_WINDOW_MAXIMIZED != 0,
+        .fullscreen = flags & c.SDL_WINDOW_FULLSCREEN != 0,
+    }, app.headerHeight() != 0)) {
+        .normal => c.SDL_HITTEST_NORMAL,
+        .move => c.SDL_HITTEST_DRAGGABLE,
+        .top_left => c.SDL_HITTEST_RESIZE_TOPLEFT,
+        .top_right => c.SDL_HITTEST_RESIZE_TOPRIGHT,
+        .bottom_left => c.SDL_HITTEST_RESIZE_BOTTOMLEFT,
+        .bottom_right => c.SDL_HITTEST_RESIZE_BOTTOMRIGHT,
+        .top => c.SDL_HITTEST_RESIZE_TOP,
+        .bottom => c.SDL_HITTEST_RESIZE_BOTTOM,
+        .left => c.SDL_HITTEST_RESIZE_LEFT,
+        .right => c.SDL_HITTEST_RESIZE_RIGHT,
+    };
 }
 const outline = drawing.outline;
 const fill = drawing.fill;
@@ -2982,27 +2428,14 @@ fn paneContent(rect: layout.Rect) c.SDL_FRect {
     return .{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height };
 }
 fn terminalContent(rect: layout.Rect, closed: bool) c.SDL_FRect {
-    var content = paneContent(rect);
-    if (closed) {
-        // A dead PTY keeps its final frame, with a separate restart banner above it.
-        const banner = @min(28, @max(0, content.h - 1));
-        content.y += banner;
-        content.h -= banner;
-    }
-    return content;
+    return paneContent(@import("workspace_pointer.zig").terminalContent(rect, closed));
 }
 // Incumbent SDL rectangle vocabulary stops at this conversion.
 fn terminalPlacement(available: c.SDL_FRect, surface: commands.Size, scale: f32) c.SDL_FRect {
     const placed = pointer.placement(.{ .x = available.x, .y = available.y, .width = available.w, .height = available.h }, surface, scale);
     return .{ .x = placed.x, .y = placed.y, .w = placed.width, .h = placed.height };
 }
-fn physicalSurface(rect: layout.Rect, scale: f32) commands.Size {
-    const content = paneContent(rect);
-    return .{
-        .width = @intFromFloat(std.math.clamp(@round(@as(f64, content.w) * scale), 1, @as(f64, @floatFromInt(std.math.maxInt(u32))))),
-        .height = @intFromFloat(std.math.clamp(@round(@as(f64, content.h) * scale), 1, @as(f64, @floatFromInt(std.math.maxInt(u32))))),
-    };
-}
+const physicalSurface = workspace.physicalSurface;
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len > haystack.len) return false;
     for (0..haystack.len - needle.len + 1) |i| if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
@@ -3104,7 +2537,7 @@ test "retained and direct header pixels agree across hover, drag, fitted widths 
     try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -3125,10 +2558,10 @@ test "retained and direct header pixels agree across hover, drag, fitted widths 
         .width = 1000,
         .height = 650,
         .bindings = try keybindings.Bindings.init(),
-        .tab_count = 2,
+        .workspace = .{ .tab_count = 2 },
     };
-    app.tabs[0] = &first;
-    app.tabs[1] = &second;
+    app.workspace.tabs[0] = &first;
+    app.workspace.tabs[1] = &second;
     defer app.header_cache.deinit();
     const expected = try a.alloc(c.SDL_Color, 1050 * 72);
     defer a.free(expected);
@@ -3136,7 +2569,7 @@ test "retained and direct header pixels agree across hover, drag, fitted widths 
     for (0..13) |step| {
         app.hover_point = null;
         app.drag = .none;
-        app.active = if (step >= 8) 1 else 0;
+        app.workspace.active = if (step >= 8) 1 else 0;
         configuration.value.tab_width = if (step >= 9) .fit else .fixed;
         configuration.value.app_theme = if (step >= 10) "slate" else "howl_dark";
         app.width = if (step >= 11) 760 else 1000;
@@ -3219,7 +2652,7 @@ test "retained and direct header pixels agree across hover, drag, fitted widths 
         for (0..width) |x| expected[y * width + x] = try testPixel(surface, @intCast(x), @intCast(y));
     }
     app.hover_point = .{ .x = 15, .y = 15 };
-    app.active = 0;
+    app.workspace.active = 0;
     app.width = 1000;
     app.scale = 1;
     configuration.value.tab_width = .fixed;
@@ -3290,31 +2723,31 @@ test "header pointer dispatch matches chrome targets and preserves close, drag a
         defer app.deinit();
         try app.createTab(try configuration.profile(0), null);
         try app.createTab(try configuration.profile(0), null);
-        try std.testing.expect(app.tabs[0].?.panes[0].?.owner == null);
-        try std.testing.expect(app.tabs[1].?.panes[0].?.owner == null);
-        const survivor = app.tabs[1].?;
+        try std.testing.expect(app.workspace.tabs[0].?.panes[0].?.owner == null);
+        try std.testing.expect(app.workspace.tabs[1].?.panes[0].?.owner == null);
+        const survivor = app.workspace.tabs[1].?;
         const tabs = app.headerTabs(app.width);
         const close = tabs.close(0).?;
         const close_x = close.x + close.width / 2;
         const y = close.y + close.height / 2;
         try std.testing.expectEqualDeep(chrome.HeaderTarget{ .tab_close = 0 }, chrome.headerAt(tabs, close_x, y));
         try app.pointerDown(close_x, y, .left, .{}, 1);
-        try std.testing.expectEqual(@as(u8, 1), app.tab_count);
-        try std.testing.expectEqual(@as(u8, 0), app.active);
-        try std.testing.expectEqual(survivor, app.tabs[0].?);
-        try std.testing.expect(app.consume_left_release and app.running);
+        try std.testing.expectEqual(@as(u8, 1), app.workspace.tab_count);
+        try std.testing.expectEqual(@as(u8, 0), app.workspace.active);
+        try std.testing.expectEqual(survivor, app.workspace.tabs[0].?);
+        try std.testing.expect(app.consume_left_release and app.workspace.running);
         app.consume_left_release = false;
 
         const plus = app.headerTabs(app.width).plus();
         try app.pointerDown(plus.x + 10, plus.y + 15, .left, .{}, 1);
-        try std.testing.expectEqual(@as(u8, 2), app.tab_count);
-        try std.testing.expectEqual(@as(u8, 1), app.active);
+        try std.testing.expectEqual(@as(u8, 2), app.workspace.tab_count);
+        try std.testing.expectEqual(@as(u8, 1), app.workspace.active);
         try std.testing.expect(app.consume_left_release);
         app.consume_left_release = false;
 
         const body = app.headerTabs(app.width).body(0);
         try app.pointerDown(body.x + 12, body.y + 12, .left, .{}, 1);
-        try std.testing.expectEqual(@as(u8, 0), app.active);
+        try std.testing.expectEqual(@as(u8, 0), app.workspace.active);
         try std.testing.expect(app.drag == .tab);
         try std.testing.expectEqual(app.headerTabs(app.width).tab(0).x, app.drag.tab.x);
         app.cancelDrag();
@@ -3344,7 +2777,7 @@ test "header pointer dispatch matches chrome targets and preserves close, drag a
         event_value.button.x = app.headerTabs(app.width).caption().x;
         try app.event(event_value);
         try std.testing.expectEqual(chrome.Button.none, app.chrome_pressed);
-        try std.testing.expect(app.running);
+        try std.testing.expect(app.workspace.running);
         const caption = app.headerTabs(app.width).caption();
         if (caption.width > 0) {
             try std.testing.expectEqualDeep(chrome.HeaderTarget.caption, chrome.headerAt(app.headerTabs(app.width), caption.x + caption.width / 2, caption.y + 15));
@@ -3440,7 +2873,7 @@ test "SDL composition stays local, uses its caret area and clears before pane in
     geometry.* = .{};
     var fonts = try testFonts(test_allocator);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(test_allocator, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(test_allocator, &fonts, 15);
     defer ui_fonts.deinit();
     var threaded = std.Io.Threaded.init(test_allocator, .{});
     defer threaded.deinit();
@@ -3472,9 +2905,9 @@ test "SDL composition stays local, uses its caret area and clears before pane in
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
         .focused = true,
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
     };
-    app.tabs[0] = &t;
+    app.workspace.tabs[0] = &t;
     var attempts: u16 = 0;
     while (p.canvas.frame() == null and attempts < 5000) : (attempts += 1) {
         try p.canvas.update(renderer, owner);
@@ -3528,7 +2961,7 @@ test "SDL composition stays local, uses its caret area and clears before pane in
     try std.testing.expect(app.palette.?.profile);
     try app.openPalette(true);
     try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    const profile_button = chrome.profiles(app.tab_count, app.width);
+    const profile_button = chrome.profiles(app.workspace.tab_count, app.width);
     try app.pointerDown(profile_button.x + 16, profile_button.y + 15, .left, .{}, 1);
     try std.testing.expect(app.palette.?.profile);
     try app.openPalette(true);
@@ -3653,7 +3086,7 @@ test "failed settings save restores fonts without changing canonical history or 
     defer c.SDL_DestroyRenderer(renderer);
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -3694,9 +3127,9 @@ test "failed settings save restores fonts without changing canonical history or 
     const second = try t.tree.split(.horizontal);
     t.panes[0] = &panes[0];
     t.panes[second] = &panes[1];
-    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .window = window, .renderer = renderer, .ui_fonts = &ui_fonts, .geometry = undefined, .wake_event = 0, .scale = 1, .bindings = try keybindings.Bindings.init(), .tab_count = 1 };
+    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .window = window, .renderer = renderer, .ui_fonts = &ui_fonts, .geometry = undefined, .wake_event = 0, .scale = 1, .bindings = try keybindings.Bindings.init(), .workspace = .{ .tab_count = 1 } };
     app.init.io = threaded.io();
-    app.tabs[0] = &t;
+    app.workspace.tabs[0] = &t;
     proof_stage = "initial empty publication";
     var attempts: u16 = 0;
     while (attempts < 5000) : (attempts += 1) {
@@ -3873,9 +3306,9 @@ test "SDL drop events keep modal input owners isolated and copy event bytes befo
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
         .focused = true,
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
     };
-    app.tabs[0] = &t;
+    app.workspace.tabs[0] = &t;
     var attempts: u16 = 0;
     while (attempts < 5000) : (attempts += 1) {
         const status = owner.snapshot();
@@ -4038,7 +3471,7 @@ test "top-right toast paints only a compact corner and reuses the notice surface
     try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -4159,7 +3592,7 @@ test "single-tab header gives all space and former caption hits back to the term
         .wake_event = 0,
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
     };
     const shown = app.terminalBody();
     try std.testing.expectEqual(chrome.height, shown.y);
@@ -4182,10 +3615,10 @@ test "single-tab header gives all space and former caption hits back to the term
     };
     try std.testing.expect(!try app.chromeEvent(event_value));
     try std.testing.expectEqual(chrome.Button.none, app.chrome_pressed);
-    try std.testing.expect(app.running);
-    app.tab_count = 2;
+    try std.testing.expect(app.workspace.running);
+    app.workspace.tab_count = 2;
     try std.testing.expectEqualDeep(shown, app.terminalBody());
-    app.tab_count = 1;
+    app.workspace.tab_count = 1;
     try std.testing.expectEqual(@as(f32, 0), app.terminalBody().y);
     app.palette = .{ .profile = true };
     try std.testing.expectEqual(@as(f32, 0), app.paletteRect().y);
@@ -4214,7 +3647,7 @@ test "large discovered menus filter and page independently of saved settings" {
         .wake_event = 0,
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
         .palette = .{ .profile = true },
     };
     var indices: [palette_limit]usize = undefined;
@@ -4269,7 +3702,7 @@ test "Gruvbox selected text stays inside even a short scrolled text field" {
     defer c.SDL_DestroyRenderer(renderer);
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -4386,7 +3819,7 @@ test "tab rename owns text, follows its tab, resets and never leaks a commit to 
     geometry.* = .{};
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -4425,11 +3858,11 @@ test "tab rename owns text, follows its tab, resets and never leaks a commit to 
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
         .focused = true,
-        .tab_count = 2,
+        .workspace = .{ .tab_count = 2 },
         .input_timestamp = 100,
     };
-    app.tabs[0] = &tab_a;
-    app.tabs[1] = &tab_b;
+    app.workspace.tabs[0] = &tab_a;
+    app.workspace.tabs[1] = &tab_b;
     var attempts: u16 = 0;
     while (attempts < 5000) : (attempts += 1) {
         const status = owner.snapshot();
@@ -4494,8 +3927,8 @@ test "tab rename owns text, follows its tab, resets and never leaks a commit to 
     try app.dispatch(.{ .action = .reset_tab_title });
     try std.testing.expectEqualStrings("new automatic", tab_a.title.resolve("new automatic"));
     app.moveTab(0);
-    app.tab_count = 1;
-    app.tabs[1] = null;
+    app.workspace.tab_count = 1;
+    app.workspace.tabs[1] = null;
     configuration.value.hide_single_tab = true;
     const terminal_body = app.terminalBody();
     try app.beginRename();
@@ -4566,7 +3999,7 @@ test "SDL single double and triple clicks retain selection through motion and re
     geometry.* = .{};
     var fonts = try testFonts(test_allocator);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(test_allocator, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(test_allocator, &fonts, 15);
     defer ui_fonts.deinit();
     var threaded = std.Io.Threaded.init(test_allocator, .{});
     defer threaded.deinit();
@@ -4598,9 +4031,9 @@ test "SDL single double and triple clicks retain selection through motion and re
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
         .focused = true,
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
     };
-    app.tabs[0] = &t;
+    app.workspace.tabs[0] = &t;
     var attempts: u16 = 0;
     while (attempts < 5000) : (attempts += 1) {
         try p.canvas.update(renderer, owner);
@@ -4667,10 +4100,10 @@ test "session visibility follows tab zoom and explicit window state not focus" {
         .wake_event = 0,
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
-        .tab_count = 2,
+        .workspace = .{ .tab_count = 2 },
     };
-    app.tabs[0] = &first;
-    app.tabs[1] = &second;
+    app.workspace.tabs[0] = &first;
+    app.workspace.tabs[1] = &second;
     try std.testing.expect(app.panePotentiallyVisible(0, 0));
     try std.testing.expect(app.panePotentiallyVisible(0, split_slot));
     try std.testing.expect(!app.panePotentiallyVisible(1, 0));
@@ -4680,7 +4113,7 @@ test "session visibility follows tab zoom and explicit window state not focus" {
     first.tree.active = split_slot;
     try std.testing.expect(!app.panePotentiallyVisible(0, 0));
     try std.testing.expect(app.panePotentiallyVisible(0, split_slot));
-    app.active = 1;
+    app.workspace.active = 1;
     try std.testing.expect(!app.panePotentiallyVisible(0, split_slot));
     try std.testing.expect(app.panePotentiallyVisible(1, 0));
     const Check = struct {
@@ -4729,7 +4162,7 @@ test "selected clipboard main consent drives a real worker and synthetic provide
     geometry.* = .{};
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     const wake_event = c.SDL_RegisterEvents(1);
     try std.testing.expect(wake_event != std.math.maxInt(u32));
@@ -4778,11 +4211,11 @@ test "selected clipboard main consent drives a real worker and synthetic provide
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
         .focused = true,
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
         .clipboard_host = .{ .broker = &broker, .provider = .{ .synthetic = Synthetic.publish } },
     };
     app.init.io = threaded.io();
-    app.tabs[0] = &tab_value;
+    app.workspace.tabs[0] = &tab_value;
     defer app.header_cache.deinit();
     app.syncClipboardFocus();
     // The hidden projection owns no frame credit requirement for the prompt.

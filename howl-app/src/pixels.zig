@@ -51,10 +51,7 @@ test "clip bounds cover fractional and negative SDL edges without stroke roundin
 
 /// Settings name stroke width at a 15-pixel font. Direct output accepts 1–16
 /// physical pixels; apply font/display scaling here, outside terminal semantics.
-pub fn cursorStroke(font_pixels: u16, reference: u8) u8 {
-    std.debug.assert(reference >= 1 and reference <= 16);
-    return @intCast(std.math.clamp((@as(u32, font_pixels) * reference + 7) / 15, 1, 16));
-}
+pub const cursorStroke = @import("workspace.zig").cursorStroke;
 
 fn scale(renderer: *c.SDL_Renderer) error{SDL}![2]f32 {
     var x: f32 = 0;

@@ -50,11 +50,11 @@ experimental:
     RIS share one raw transition
     and each advances canonical identity exactly once.
   howl-app: >-
-    experimental Local-only Zig/SDL3 daily-shell. Each
+    Local-only Zig daily-shell with an incumbent SDL3 host and opt-in Wattle CPU host. Each
     pane owns one app-local PTY and canonical VT on an exclusive terminal worker;
     The terminal worker is GUI-independent: host_wake.zig owns
     nonblocking eventfd primitives and the selected notification contract.
-    The incumbent SDL host selects sdl_wake.zig; a Wattle host can select
+    The incumbent SDL host selects sdl_wake.zig; wattle_main.zig selects
     an app-owned eventfd without an SDL import or relay thread.
     input.zig owns backend-independent held-key routing and text
     association; keybindings.zig owns the persisted typed shortcut
@@ -66,27 +66,32 @@ experimental:
     and caller-owned routing. wattle_ime.zig admits exact field-bound
     provider transactions through the existing editor or terminal.
     Neither adapter constructs synthetic SDL events or a second router.
-    The Wattle adapter is independently qualified, not yet the installed
-    desktop host. Separate modifier components, inherited release and
-    map/keyboard-leave retirement are qualified in private composition.
-    Arbitrary depressed-source attribution and actual product focus
-    dispatch remain host-integration boundaries.
+    The Wattle adapter feeds the opt-in actual Local host. Separate
+    modifier components, inherited release and map/keyboard-leave
+    retirement are qualified in private composition. Arbitrary
+    depressed-source attribution remains an explicit input limitation.
     pointer.zig owns shared capture, wheel units/policy and immutable
     lattice placement; SDL application press/motion/release and wheel
     dispatch use those mechanisms. wattle_pointer.zig normalizes
     vertical framed axes with copied reception coordinates/modifiers.
-    Actual private two-pane composition qualifies capture and wheel
-    ownership and CPU rendering of accepted cuts; complete application
-    chrome and overlay dispatch still belong to the incumbent host.
+    workspace_pointer.zig owns common app gesture routing, including
+    pane/selection/scrollbar/caption actions and accepted-lattice resize.
+    workspace.zig owns pane/tab lifecycle, profiles, font transactions,
+    visibility and common actions. Both actual hosts call these owners.
+    header_paint.zig and app_palette.zig share chrome ordering and palette.
+    SDL still owns its existing modal and editable-field presentation.
     pane_paint.zig owns shared content damage decisions, immutable
     command ordering and selection/cursor composition. The incumbent
     canvas.zig uses this policy with SDL residency and submission;
     wattle_canvas.zig provides the actual retained CPU pane backend
     over the same accepted worker cuts, with independent resource and
-    content budgets. The Wattle pane backend is qualified separately,
-    not yet the installed complete app host. No old scratch painter
-    becomes a maintained product owner.
-    SDL currently consumes immutable VT-owned direct-output leases and copied facts,
+    content budgets. wattle_main.zig composes this backend into a real
+    single-window Local app using libwayland, retained CPU panes and
+    header, Wattle labels/icons, and eventfd readiness. The root app-host
+    and child host options default to SDL; Wattle is opt-in and not yet
+    installed. Missing modal/IME/clipboard/drop/platform actions refuse
+    or remain unadmitted; no complete daily-driver parity claim.
+    Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,
     HWLS, Server/Session, endpoint, attachment/detach lane, listener, internal

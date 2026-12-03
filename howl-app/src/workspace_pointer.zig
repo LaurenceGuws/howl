@@ -1,0 +1,319 @@
+//! Shared actual terminal gesture policy. Hosts supply only facts and platform effects.
+const std = @import("std");
+const vt = @import("howl_vt");
+const terminal = @import("terminal.zig");
+const commands = @import("howl_vt_output_commands");
+const limits = @import("howl_vt_output_limits");
+const FrameInfo = @import("frame_info.zig").Info;
+const chrome = @import("chrome.zig");
+const layout = @import("layout.zig");
+const pointer = @import("pointer.zig");
+const scrollbar = @import("scrollbar.zig");
+const selection = @import("selection.zig");
+const SelectionHit = @import("workspace.zig").SelectionHit;
+
+/// Active logical chrome or divider gesture.
+pub const Drag = union(enum) { none, divider: layout.Drag, tab: chrome.Drag };
+
+/// Preserve the accepted final cut below an exited-pane banner.
+pub fn terminalContent(rect: layout.Rect, closed: bool) layout.Rect {
+    var content = rect;
+    if (closed) {
+        const banner = @min(28, @max(0, content.height - 1));
+        content.y += banner;
+        content.height -= banner;
+    }
+    return content;
+}
+
+/// Existing Find field geometry.
+pub fn findField(rect: layout.Rect) layout.Rect {
+    return .{ .x = rect.x, .y = rect.y + @max(0, rect.height - 28), .width = rect.width, .height = @min(28, rect.height) };
+}
+
+/// Bind the singular gesture implementation to the selected pane storage.
+pub fn ForHost(comptime Host: type, comptime Pane: type) type {
+    return struct {
+        /// Exact captured pane and mouse-button lifetime.
+        pub const PointerCapture = pointer.Capture(Pane);
+        /// Scrollbar drag over the accepted frame geometry.
+        pub const ScrollDrag = struct { pane: *Pane, bar: scrollbar.Bar, grab: f32, last: ?u32 = null };
+        /// Selection endpoint and edge-scroll state for one pane.
+        pub const SelectionDrag = struct { pane: *Pane, x: f32, y: f32, edge: i8 = 0 };
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn scrollPoint(self: *Host, y: f32) !void {
+            const dragging = if (self.scrolling) |*value| value else return;
+            const offset = dragging.bar.seek(y, dragging.grab) orelse return;
+            if (dragging.last == offset) return;
+            try dragging.pane.submit(.{ .seek = offset });
+            dragging.last = offset;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn selectPoint(self: *Host, p: *Pane, x: f32, y: f32, kind: terminal.SelectKind, captured: bool) !void {
+            const frame = p.canvas.frame() orelse return;
+            const location = self.pointerLocation(p, x, y, captured) orelse return;
+            const context = try selection.Context.fromFrame(frame);
+            const hit: SelectionHit = .{ .point = .{ .row = try context.row(@intCast(location.row)), .col = location.col }, .columns = context.columns, .alternate = context.alternate };
+            if (kind == .extend and p.selection_hit != null and std.meta.eql(p.selection_hit.?, hit)) return;
+            if (p.selection_serial == std.math.maxInt(u64)) return error.SelectionSerialLimit;
+            const serial = p.selection_serial + 1;
+            try p.submit(.{ .select = .{ .serial = serial, .kind = kind, .context = context, .point = hit.point } });
+            p.selection_serial = serial;
+            p.selection_hit = hit;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn selectionEdge(self: *Host) void {
+            const dragging = if (self.selecting) |*value| value else return;
+            dragging.edge = 0;
+            const frame = dragging.pane.canvas.frame() orelse return;
+            if (frame.alternate_screen) return;
+            var places: [layout.pane_limit]layout.Placement = undefined;
+            var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+            const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+            for (places[0..result.panes]) |place| if (self.tab().panes[place.pane] == dragging.pane) {
+                const rect = pointer.placement(terminalContent(place.rect, dragging.pane.snapshot().closed), frame.surface, self.scale);
+                const bottom = rect.y + @min(rect.height, @as(f32, @floatFromInt(frame.surface.height)) / self.scale);
+                const band = @min(@as(f32, @floatFromInt(frame.cell_size.height)) / self.scale * 2, (bottom - rect.y) / 2);
+                if (dragging.y < rect.y + band and frame.history_offset < frame.history_count) dragging.edge = 1 else if (dragging.y >= bottom - band and frame.history_offset != 0) dragging.edge = -1;
+            };
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn selectionTick(self: *Host) !void {
+            self.selectionEdge();
+            const dragging = self.selecting orelse return;
+            if (dragging.edge == 0) return;
+            const now = self.nowNs();
+            if (now - self.selection_tick < 50 * std.time.ns_per_ms) return;
+            self.selection_tick = now;
+            try dragging.pane.submit(.{ .scroll = dragging.edge });
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn pointerPane(self: *Host, x: f32, y: f32) ?u8 {
+            var places: [layout.pane_limit]layout.Placement = undefined;
+            var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+            const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+            for (places[0..result.panes]) |place| if (place.rect.contains(x, y)) return place.pane;
+            return null;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn pointerLocation(self: *Host, p: *Pane, x: f32, y: f32, captured: bool) ?pointer.Location {
+            const frame = p.canvas.frame() orelse return null;
+            var places: [layout.pane_limit]layout.Placement = undefined;
+            var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+            const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+            for (places[0..result.panes]) |place| if (self.tab().panes[place.pane] == p) {
+                const rect = pointer.placement(terminalContent(place.rect, p.snapshot().closed), frame.surface, self.scale);
+                return pointer.locate(rect, self.scale, frame.cell_size, frame.surface, x, y, captured);
+            };
+            return null;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn pointerPress(self: *Host, p: *Pane, point: pointer.Location, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !void {
+            try PointerCapture.press(&self.capture, p, point, button, mods);
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn pointerRelease(self: *Host, button: vt.Terminal.MouseButton, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
+            const held = self.capture orelse return;
+            try PointerCapture.release(&self.capture, self.pointerLocation(held.target, x, y, true), button, mods);
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn finishPointer(self: *Host) !void {
+            try PointerCapture.finish(&self.capture);
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn continueCapture(self: *Host, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !bool {
+            if (self.selecting != null or self.scrolling != null) return true;
+            if (self.capture) |held| {
+                const point = self.pointerLocation(held.target, x, y, true) orelse held.last;
+                try self.pointerPress(held.target, point, button, mods);
+                return true;
+            }
+            return false;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn pointerBodyDown(self: *Host, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier, clicks: u8) !void {
+            if (y < self.headerHeight()) {
+                if (button != .left) return;
+                const tabs = self.headerTabs(self.width);
+                switch (chrome.headerAt(tabs, x, y)) {
+                    .tab_close => |index| {
+                        // Keep the original selected-tab handoff before retirement.
+                        try self.selectTab(index);
+                        try self.closeTab();
+                        self.consume_left_release = true;
+                        return;
+                    },
+                    .tab => |index| {
+                        try self.selectTab(index);
+                        if (clicks >= 2) {
+                            try self.beginRename();
+                            self.consume_left_release = true;
+                        } else self.drag = .{ .tab = chrome.Drag.begin(tabs.tab(index), x) };
+                        return;
+                    },
+                    .plus => try self.createTab(try self.startup(), null),
+                    .profiles => try self.openPalette(true),
+                    .settings => try self.toggleSettings(),
+                    // Native caption controls are handled earlier by chromeEvent.
+                    else => {},
+                }
+                self.consume_left_release = true;
+                return;
+            }
+            var places: [layout.pane_limit]layout.Placement = undefined;
+            var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+            const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+            if (button == .left) if (self.tab().tree.grab(self.terminalBody(), x, y)) |held| {
+                self.drag = .{ .divider = held };
+                return;
+            };
+            for (places[0..result.panes]) |place| if (place.rect.contains(x, y)) {
+                try self.focusPane(place.pane);
+                const p = self.pane();
+                if (p.finder != null and findField(terminalContent(place.rect, p.snapshot().closed)).contains(x, y)) {
+                    if (button == .left) self.consume_left_release = true;
+                    return;
+                }
+                const frame = p.canvas.frame() orelse return;
+                const content = pointer.placement(terminalContent(place.rect, p.snapshot().closed), frame.surface, self.scale);
+                if (scrollbar.Bar.fromFrame(content, frame, self.scale)) |bar| {
+                    if (button == .left and bar.track.contains(x, y)) {
+                        self.scrolling = .{ .pane = p, .bar = bar, .grab = if (bar.thumb.contains(x, y)) y - bar.thumb.y else bar.thumb.height / 2 };
+                        try self.scrollPoint(y);
+                        return;
+                    }
+                }
+                if (button == .left and mods.control) {
+                    self.consume_left_release = true;
+                    try self.openHyperlink(p, x, y);
+                    return;
+                }
+                const state = p.snapshot().interaction orelse return;
+                if (!mods.shift and frame.history_offset == 0 and state.mouse_tracking != .off) {
+                    const point = self.pointerLocation(p, x, y, false) orelse return;
+                    try self.pointerPress(p, point, button, mods);
+                } else if (button == .left) {
+                    const kind: terminal.SelectKind = if (clicks >= 3) .row else if (clicks == 2) .word else .start;
+                    try self.selectPoint(p, x, y, kind, false);
+                    self.selecting = .{ .pane = p, .x = x, .y = y };
+                    self.selectionEdge();
+                    self.selection_tick = self.nowNs();
+                }
+                return;
+            };
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn pointerBodyUp(self: *Host, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !void {
+            if (button == .left and self.scrolling != null) {
+                defer self.scrolling = null;
+                try self.scrollPoint(y);
+                return;
+            }
+            if (button == .left and self.consume_left_release) {
+                self.consume_left_release = false;
+                return;
+            }
+            if (button == .left and self.selecting != null) {
+                const p = self.selecting.?.pane;
+                self.selecting = null;
+                try self.selectPoint(p, x, y, .extend, true);
+                return;
+            }
+            if (self.capture != null) try self.pointerRelease(button, x, y, mods);
+            if (button == .left) self.drag = .none;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn moveGesture(self: *Host, x: f32, y: f32, mods: vt.Terminal.InputModifier) !bool {
+            if (self.scrolling != null) {
+                try self.scrollPoint(y);
+            } else if (self.selecting) |*dragging| {
+                dragging.x = x;
+                dragging.y = y;
+                try self.selectPoint(dragging.pane, dragging.x, dragging.y, .extend, true);
+                self.selectionEdge();
+            } else if (self.capture) |held| {
+                try PointerCapture.motion(&self.capture, self.pointerLocation(held.target, x, y, true), mods);
+            } else if (self.drag == .divider) {
+                self.tab().tree.drag(self.drag.divider, x, y);
+            } else if (self.drag == .tab) {
+                self.moveTab(self.drag.tab.move(x, self.headerTabs(self.width)));
+            } else return false;
+            return true;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn terminalMotion(self: *Host, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
+            if (self.pointerPane(x, y)) |slot| {
+                const p = self.tab().panes[slot].?;
+                const state = p.snapshot().interaction orelse return;
+                if (state.mouse_tracking != .any_event) return;
+                const frame = p.canvas.frame() orelse return;
+                if (frame.history_offset != 0) return;
+                const point = self.pointerLocation(p, x, y, false) orelse return;
+                try p.submit(.{ .input = point.event(.move, .none, mods, 0) });
+            }
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn wheelTerminal(self: *Host, wheel: pointer.Scroll) !void {
+            if (self.pane().finder != null) {
+                self.wheel.reset();
+                return;
+            }
+            const slot = self.pointerPane(wheel.x, wheel.y) orelse {
+                self.wheel.reset();
+                return;
+            };
+            const p = self.tab().panes[slot].?;
+            const frame = p.canvas.frame() orelse {
+                self.wheel.reset();
+                return;
+            };
+            const route = pointer.wheelRoute(frame.history_offset != 0, wheel.mods.shift, p.snapshot().interaction, frame.alternate_screen);
+            const point = if (route == .terminal) self.pointerLocation(p, wheel.x, wheel.y, false) else null;
+            try self.wheel.deliver(p, wheel.units, route, point, wheel.mods, if (self.capture) |held| if (held.target == p) held.buttons else 0 else 0);
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn cancelPaneDrag(self: *Host) void {
+            if (self.scrolling != null) {
+                self.scrolling = null;
+                self.consume_left_release = true;
+            }
+            if (self.selecting != null) {
+                self.selecting = null;
+                self.consume_left_release = true;
+            }
+            if (self.drag == .none) return;
+            self.drag = .none;
+            self.consume_left_release = true;
+        }
+
+        /// Shared app gesture or accepted-lattice operation.
+        pub fn resizePane(self: *Host, p: *Pane, rect: layout.Rect, frame: FrameInfo, status: terminal.Status) !void {
+            // A completed font transaction supplies the new lattice before its frame arrives.
+            // An older accepted lease must not resize canonical geometry back to its old font.
+            const cell = p.cell_size orelse frame.cell_size;
+            const rows: u16 = @intFromFloat(std.math.clamp(@floor(rect.height * self.scale / @as(f32, @floatFromInt(cell.height))), 1, @as(f32, @floatFromInt(limits.maximum_rows))));
+            const columns: u16 = @intFromFloat(std.math.clamp(@floor(rect.width * self.scale / @as(f32, @floatFromInt(cell.width))), 1, @as(f32, @floatFromInt(limits.maximum_columns))));
+            if (p.size_control and status.failure == null and !status.closed and (rows != p.rows or columns != p.columns)) {
+                try p.submit(.{ .resize = .{ .rows = rows, .columns = columns } });
+                p.rows = rows;
+                p.columns = columns;
+            }
+        }
+    };
+}

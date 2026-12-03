@@ -4,6 +4,7 @@ const wattle_build = @import("wattle");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
+    const host = b.option(enum { sdl, wattle }, "host", "Select the graphical host (Wattle is opt-in during migration)") orelse .sdl;
     const optimize = b.standardOptimizeOption(.{});
     const static_gui = b.option(bool, "static-gui", "Build pinned SDL3/SDL3_ttf and FreeType/HarfBuzz statically (native Linux)") orelse false;
     const bundled_sdl = if (static_gui) b.dependency("sdl3", .{}) else null;
@@ -25,13 +26,12 @@ pub fn build(b: *std.Build) void {
     if (bundled_ttf) |ttf| translation.addIncludePath(ttf.path("include"));
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{ "text", "ui" }), .@"ui-editor-only" = true, .@"text-line-layout" = false, .@"text-bundled" = static_gui });
+    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = .cpu, .@"text-bundled" = static_gui });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
     const scalar_editor = text.module("wattle_ui_editor");
     std.debug.assert(!text.builder.modules.contains("wattle_unicode"));
-    std.debug.assert(!text.builder.modules.contains("wattle_ui"));
     std.debug.assert(!text.builder.modules.contains("wattle_text_line"));
     const editing = wattle_build.ui_build.addGraphemeEditing(b, text.path("wattle-ui"), target, optimize, scalar_editor, unicode, test_step);
     std.debug.assert(editing.grapheme.import_table.get("wattle_unicode").? == unicode);
@@ -45,6 +45,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const font_header = headers.add("fontconfig.h", "#include <fontconfig/fontconfig.h>\n");
+    const font_translation = b.addTranslateC(.{ .root_source_file = font_header, .target = target, .optimize = optimize });
+    const font_module = font_translation.createModule();
+    font_module.linkSystemLibrary("fontconfig", .{});
+    root.addImport("fontconfig", font_module);
     root.addImport("desktop", translation.createModule());
     root.addImport("howl_pty", pty.module("howl_pty"));
     root.addImport("howl_vt", vt.module("howl_vt"));
@@ -79,7 +84,7 @@ pub fn build(b: *std.Build) void {
     // Zig 0.17.0-dev.1980+e78ea8f2c: selfhost codegen inflated publication CPU.
     // Use LLVM for this desktop artifact and its proofs; keep the selfhost linker.
     const app = b.addExecutable(.{ .name = "howl-app", .root_module = root, .use_llvm = true, .use_lld = false });
-    b.installArtifact(app);
+
     const tests = b.addTest(.{ .name = "howl-app", .root_module = root, .use_llvm = true, .use_lld = false });
     // Independent PTY/VT + Text output proof uses the same module identities
     // as the terminal worker, without creating an SDL app or second owner.
@@ -119,7 +124,7 @@ pub fn build(b: *std.Build) void {
     const wattle_input_run = b.addRunArtifact(wattle_input_tests);
     b.step("test:wattle-input", "Prove actual Wattle facts at the shared keyboard boundary").dependOn(&wattle_input_run.step);
     test_step.dependOn(&wattle_input_run.step);
-    const render = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"render"}), .@"renderer-backends" = .cpu });
+    const render = text;
     const pane_proof = b.createModule(.{ .root_source_file = b.path("src/wattle_canvas.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text" }) |name|
         pane_proof.addImport(name, root.import_table.get(name).?);
@@ -128,8 +133,23 @@ pub fn build(b: *std.Build) void {
     const pane_run = b.addRunArtifact(pane_tests);
     b.step("test:wattle-pane", "Prove the retained Wattle pane backend over actual VT cuts").dependOn(&pane_run.step);
     test_step.dependOn(&pane_run.step);
-    const check = b.step("check", "Compile the direct Zig SDL app and its proofs");
+    // Select UI once: the same Text, Editor and Render identities reach
+    // the canonical projection, pane backend and retained chrome painter.
+    const ui = text;
+    const wattle_root = b.createModule(.{ .root_source_file = b.path("src/wattle_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    for ([_][]const u8{ "fontconfig", "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text", "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition" }) |name|
+        wattle_root.addImport(name, root.import_table.get(name).?);
+    wattle_root.addImport("wattle_window", window.module("wattle_window_libwayland"));
+    wattle_root.addImport("wattle_render", render.module("wattle_render"));
+    wattle_root.addImport("wattle_ui", ui.module("wattle_ui"));
+    wattle_root.addImport("wattle_icons", ui.module("wattle_icons"));
+    const wattle_app = b.addExecutable(.{ .name = "howl-app", .root_module = wattle_root, .use_llvm = true, .use_lld = false });
+    const selected_app = if (host == .wattle) wattle_app else app;
+    b.installArtifact(selected_app);
+    b.step("build:wattle", "Compile the opt-in Wattle Local host").dependOn(&wattle_app.step);
+    const check = b.step("check", "Compile both graphical hosts and the shared proofs");
     check.dependOn(&app.step);
+    check.dependOn(&wattle_app.step);
     check.dependOn(&tests.step);
     check.dependOn(&output_tests.step);
     check.dependOn(&worker_tests.step);
@@ -146,7 +166,7 @@ pub fn build(b: *std.Build) void {
     const output_run = b.addRunArtifact(output_tests);
     test_step.dependOn(&output_run.step);
     b.step("test:terminal-output", "Prove one PTY/VT with independently borrowed Text output").dependOn(&output_run.step);
-    const run = b.addRunArtifact(app);
+    const run = b.addRunArtifact(selected_app);
     run.addPassthruArgs();
     b.step("run", "Run howl-app").dependOn(&run.step);
     b.default_step = check;

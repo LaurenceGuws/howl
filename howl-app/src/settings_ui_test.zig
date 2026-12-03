@@ -635,7 +635,7 @@ test "Profiles cards paint inside the shared page viewport with an outer scrollb
     defer c.SDL_DestroyRenderer(renderer);
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var configuration = try config.Config.parse(a, std.testing.io,
         \\{"schema":1,"terminal_font_pixels":15,"profiles":[{"id":"build","name":"Build"}],"scanned_profiles":[{"kind":"ssh","recipe":{"id":"auto.ssh.a","name":"Host A","shell":"/usr/bin/ssh"}},{"kind":"ssh","recipe":{"id":"auto.ssh.b","name":"Host B","shell":"/usr/bin/ssh"}},{"kind":"ssh","recipe":{"id":"auto.ssh.c","name":"Host C","shell":"/usr/bin/ssh"}}]}
@@ -700,7 +700,7 @@ test "one Settings document paints adjacent sections and tracks the sidebar on s
     defer c.SDL_DestroyRenderer(renderer);
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -756,7 +756,7 @@ test "shortcut cards paint separately from the page and retain the outer scrollb
     defer c.SDL_DestroyRenderer(renderer);
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try font_owner.TextFonts.open(a, &fonts, 15);
+    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
     defer ui_fonts.deinit();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -916,7 +916,7 @@ test "settings cards share symmetric painted and pointer geometry" {
         .wake_event = 0,
         .scale = 1,
         .bindings = try keybindings.Bindings.init(),
-        .tab_count = 1,
+        .workspace = .{ .tab_count = 1 },
         .settings_editor = .{ .page = .appearance, .content_focus = true },
     };
     for ([_]struct { width: f32, height: f32 }{
