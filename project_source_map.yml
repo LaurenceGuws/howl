@@ -52,7 +52,11 @@ experimental:
   howl-app: >-
     experimental Local-only Zig/SDL3 daily-shell. Each
     pane owns one app-local PTY and canonical VT on an exclusive terminal worker;
-    SDL consumes immutable VT-owned direct-output leases and copied facts,
+    The terminal worker is GUI-independent: host_wake.zig owns
+    nonblocking eventfd primitives and the selected notification contract.
+    The incumbent SDL host selects sdl_wake.zig; a Wattle host can select
+    an app-owned eventfd without an SDL import or relay thread.
+    SDL currently consumes immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,
     HWLS, Server/Session, endpoint, attachment/detach lane, listener, internal

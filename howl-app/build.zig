@@ -90,10 +90,20 @@ pub fn build(b: *std.Build) void {
     output_proof.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     output_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = true, .use_lld = false });
+    // Compile and execute the entire worker's owned proofs independently
+    // of the incumbent SDL host, with the same VT/Text module objects.
+    const worker_proof = b.createModule(.{ .root_source_file = b.path("src/terminal.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
+        worker_proof.addImport(name, root.import_table.get(name).?);
+    const worker_tests = b.addTest(.{ .name = "howl-worker", .root_module = worker_proof, .use_llvm = true, .use_lld = false });
+    const worker_run = b.addRunArtifact(worker_tests);
+    b.step("test:worker", "Prove the exact terminal worker without a GUI library").dependOn(&worker_run.step);
+    test_step.dependOn(&worker_run.step);
     const check = b.step("check", "Compile the direct Zig SDL app and its proofs");
     check.dependOn(&app.step);
     check.dependOn(&tests.step);
     check.dependOn(&output_tests.step);
+    check.dependOn(&worker_tests.step);
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));

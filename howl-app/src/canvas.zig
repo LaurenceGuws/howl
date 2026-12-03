@@ -5,6 +5,7 @@ const appearance = @import("appearance.zig");
 const Rgb = @import("howl_vt").Terminal.Rgb;
 const app_presentation = @import("presentation.zig");
 const terminal = @import("terminal.zig");
+const sdl_wake = @import("sdl_wake.zig");
 const selection = @import("selection.zig");
 const cursor_effects = @import("cursor.zig");
 const output_commands = @import("howl_vt_output_commands");
@@ -953,7 +954,7 @@ test "failed backend allocation retires its candidate; a fresh presentation gene
         .command = "stty -echo; printf 'HELLO\\033]0;READY\\007'; read line; printf '\\033]0;CONTINUED\\007'; sleep 30",
         .rows = 4,
         .columns = 20,
-    }, presentation, c.SDL_RegisterEvents(1), true);
+    }, presentation, sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
     defer owner.destroy();
     var stage: []const u8 = "canonical READY";
     var accepted_generation: u64 = 0;
@@ -1041,7 +1042,7 @@ test "repeated alternate-screen blank and text cuts retain exact backend residen
         .command = "stty -echo; printf 'HELLO\\033]0;WARM\\007'; read line; printf '\\033[1;1H\\033]0;READY\\007'; i=0; while [ \"$i\" -lt 4 ]; do read line; printf '\\033[?1049h\\033[2J\\033[H\\033]0;BLANK\\007'; read line; printf 'HELLO\\033]0;TEXT\\007'; read line; printf '\\033[2J\\033[H\\033]0;EXIT-BLANK\\007'; read line; printf '\\033[?1049l\\033]0;MAIN\\007'; i=$((i+1)); done; read line",
         .rows = 4,
         .columns = 20,
-    }, presentation, 0, true);
+    }, presentation, null, true);
     defer owner.destroy();
     const surface = c.SDL_CreateSurface(250, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
     defer c.SDL_DestroySurface(surface);
@@ -1113,7 +1114,7 @@ test "fractional SDL projection preserves every pixel of joined generated blocks
         .command = "printf '\\033[?25l\\033[38;2;255;255;255m████\\r\\n████\\r\\n││││\\r\\n││││\\r\\n────\\r\\n────\\033]0;BLOCKS-READY\\007'; read line",
         .rows = 6,
         .columns = 4,
-    }, presentation, 0, true);
+    }, presentation, null, true);
     defer owner.destroy();
     const surface = c.SDL_CreateSurface(160, 160, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
     defer c.SDL_DestroySurface(surface);
@@ -1250,7 +1251,7 @@ test "cursor shapes blink and outline above selection at fractional scales witho
             .cursor = .{ .r = 240, .g = 20, .b = 30 },
             .cursor_text = .{ .r = 20, .g = 240, .b = 30 },
         },
-    }, presentation, 0, true);
+    }, presentation, null, true);
     defer owner.destroy();
     const surface = c.SDL_CreateSurface(160, 160, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
     defer c.SDL_DestroySurface(surface);
@@ -2134,7 +2135,7 @@ test "direct worker retained Canvas matches its complete direct cut" {
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, presentation, c.SDL_RegisterEvents(1), true);
+    }, presentation, sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
     defer owner.destroy();
     const first_surface = c.SDL_CreateSurface(250, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
     defer c.SDL_DestroySurface(first_surface);

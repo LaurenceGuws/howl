@@ -27,6 +27,7 @@ composition:
   - optional Server and Sessions orchestration belongs to the separate howl-sessions product, which depends downward on these terminal primitives
   - Session identity/lifetime never belongs to the terminal family
   - each host owns explicit terminal geometry, ordered service, consequences and the GPU/UI/window lifecycle; a host may compose multiple terminals on one surface
+  - the app terminal worker owns no GUI event types; its host supplies an optional nonblocking wake notification and retains its lifetime until every selected worker joins
   - obsolete Flutter bring-up source is retired; new Flutter product work belongs to howl-sessions
   - direct-local howl-app composition belongs here; historical Instance and Render APIs remain available only through their prior Git releases
 

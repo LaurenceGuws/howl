@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("desktop");
 const VT = @import("howl_vt").Terminal;
 const terminal = @import("terminal.zig");
+const sdl_wake = @import("sdl_wake.zig");
 const mappings = @import("keybindings.zig");
 
 const Kind = enum { none, application, overlay, terminal, text };
@@ -502,7 +503,7 @@ test "report-all alphabet keys carry committed text repeat release and focus cle
         .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
         .shaped_capacity = 128,
         .raster_bytes = 256 * 256,
-    }, c.SDL_RegisterEvents(1), false);
+    }, sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
     defer owner.destroy();
     var attempt: u16 = 0;
     while (attempt < 5000) : (attempt += 1) {
@@ -675,7 +676,7 @@ test "Kitty live modifier lifecycle preserves both sides and does not acknowledg
         .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
         .shaped_capacity = 128,
         .raster_bytes = 256 * 256,
-    }, c.SDL_RegisterEvents(1), false);
+    }, sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
     defer owner.destroy();
     const Check = struct {
         fn wait(t: *terminal.Terminal, io: std.Io, title: []const u8) !void {
@@ -892,7 +893,7 @@ test "pending platform keys follow live negotiation and close at the SDL batch b
         .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
         .shaped_capacity = 128,
         .raster_bytes = 256 * 256,
-    }, c.SDL_RegisterEvents(1), false);
+    }, sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
     defer owner.destroy();
     const Check = struct {
         fn wait(t: *terminal.Terminal, io: std.Io, title: []const u8, flags: u8) !void {

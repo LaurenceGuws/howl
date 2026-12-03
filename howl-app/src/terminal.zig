@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("desktop");
+const host_wake = @import("host_wake.zig");
 const app_presentation = @import("presentation.zig");
 const pty_vt = @import("pty_vt.zig");
 const projection = @import("projection.zig");
@@ -59,7 +59,7 @@ pub const Failure = pty_vt.InputError || pty_vt.ResizeError ||
     pty_vt.ServiceError || std.posix.PollError || consequences.Error;
 
 /// Projection failure stays separate from canonical I/O and never stops PTY/VT service.
-pub const PresentationFailure = @import("output_state").State(false).FlushError || error{SDLNotification};
+pub const PresentationFailure = @import("output_state").State(false).FlushError || error{HostNotification};
 
 /// Immutable cut transfer or lease validation failure.
 pub const Frame = projection.Frame;
@@ -121,10 +121,10 @@ pub const Terminal = opaque {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        event_type: u32,
+        notification: ?host_wake.Notification,
         initially_visible: bool,
     ) !*Terminal {
-        return createSelected(allocator, io, environ, launch, presentation, event_type, initially_visible, null);
+        return createSelected(allocator, io, environ, launch, presentation, notification, initially_visible, null);
     }
 
     /// The main owner may explicitly select one shared host clipboard service.
@@ -135,13 +135,13 @@ pub const Terminal = opaque {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        event_type: u32,
+        notification: ?host_wake.Notification,
         initially_visible: bool,
         broker: ?*clipboard_broker.Broker,
     ) !*Terminal {
         // zig-audit: acknowledge ptr_cast
         // reason: State owns this allocation behind the same opaque worker boundary.
-        return @ptrCast(try State.create(allocator, io, environ, launch, presentation, event_type, initially_visible, broker));
+        return @ptrCast(try State.create(allocator, io, environ, launch, presentation, notification, initially_visible, broker));
     }
 
     /// Immutable occurrence identity, copied before the worker starts.
@@ -330,7 +330,7 @@ const State = struct {
     projection: *projection.Projection,
     history_capacity: u16,
     wake_fd: posix.fd_t,
-    event_type: u32,
+    notification: ?host_wake.Notification,
     thread: ?std.Thread = null,
     mutex: std.Io.Mutex = .init,
     request_completed: std.Io.Condition = .init,
@@ -393,7 +393,7 @@ const State = struct {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        event_type: u32,
+        notification: ?host_wake.Notification,
         initially_visible: bool,
         broker: ?*clipboard_broker.Broker,
     ) !*State {
@@ -420,9 +420,8 @@ const State = struct {
         std.debug.assert(visibility_changed == !initially_visible);
         const output_owner = try projection.Projection.create(allocator, &core.terminal, store, sharedConfig(presentation, launch.history_rows));
         errdefer output_owner.destroy();
-        const fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-        if (fd < 0) return error.WakeFailed;
-        errdefer closeWake(fd);
+        const fd = try host_wake.open();
+        errdefer host_wake.close(fd);
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -434,7 +433,7 @@ const State = struct {
             .program_status_index = host_status.Index.init(allocator),
             .color_preference = desktop.colorPreference(launch.color_defaults.background),
             .wake_fd = fd,
-            .event_type = event_type,
+            .notification = notification,
             .visible = .init(initially_visible),
             .visibility_admitted = initially_visible,
         };
@@ -452,7 +451,7 @@ const State = struct {
         if (self.thread) |thread| thread.join();
         self.cancelPending();
         self.program_status_index.deinit();
-        closeWake(self.wake_fd);
+        host_wake.close(self.wake_fd);
         if (self.clipboard) |bytes| self.allocator.free(bytes);
         self.projection.destroy();
         self.core.deinit();
@@ -1231,41 +1230,30 @@ const State = struct {
     }
 
     fn notify(self: *State) void {
-        var event: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-        event.type = self.event_type;
-        if (!c.SDL_PushEvent(&event)) {
+        const notification = self.notification orelse return;
+        if (!notification.signal()) {
             self.mutex.lockUncancelable(self.io);
-            if (self.status.presentation_failure == null) self.status.presentation_failure = error.SDLNotification;
+            if (self.status.presentation_failure == null) self.status.presentation_failure = error.HostNotification;
             self.mutex.unlock(self.io);
         }
     }
 
     fn wake(self: *State) void {
-        const one: u64 = 1;
-        while (true) {
-            const result = posix.system.write(self.wake_fd, std.mem.asBytes(&one).ptr, 8);
-            switch (posix.errno(result)) {
-                .INTR => continue,
-                .SUCCESS, .AGAIN => return,
-                // zig-audit: acknowledge panic
-                // reason: The eventfd belongs to this live State until its worker joins; EBADF or any non-EINTR/non-saturation failure is an impossible ownership violation.
-                else => @panic("terminal wake descriptor failed"),
-            }
+        if (!host_wake.signal(self.wake_fd)) {
+            // zig-audit: acknowledge panic
+            // reason: This live State exclusively owns the eventfd until join; unexpected failure violates descriptor ownership.
+            @panic("terminal wake descriptor failed");
         }
     }
 
     fn drainWake(self: *State) void {
-        var value: u64 = undefined;
-        while (true) {
-            const result = posix.system.read(self.wake_fd, std.mem.asBytes(&value).ptr, 8);
-            switch (posix.errno(result)) {
-                .INTR => continue,
-                .SUCCESS, .AGAIN => return,
-                // zig-audit: acknowledge panic
-                // reason: The worker exclusively reads its live eventfd, whose lifetime ends only after join; unexpected descriptor errors violate construction/cleanup ownership.
-                else => @panic("terminal wake drain failed"),
-            }
-        }
+        // zig-audit: acknowledge discard
+        // reason: Readiness is coalesced; the accumulated counter value carries no semantic work.
+        _ = host_wake.drain(self.wake_fd) catch {
+            // zig-audit: acknowledge panic
+            // reason: The worker exclusively reads its live eventfd until join.
+            @panic("terminal wake drain failed");
+        };
     }
 };
 
@@ -1314,8 +1302,6 @@ fn waitTitle(owner: *Terminal, title: []const u8) !void {
 }
 
 test "OSC 52 sets become coalesced copied desktop facts without pacing canonical service" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1324,7 +1310,7 @@ test "OSC 52 sets become coalesced copied desktop facts without pacing canonical
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
 
@@ -1343,8 +1329,6 @@ test "OSC 52 sets become coalesced copied desktop facts without pacing canonical
 }
 
 test "hidden presentation still drains one MiB and semantic input to the sole canonical owner" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1353,7 +1337,7 @@ test "hidden presentation still drains one MiB and semantic input to the sole ca
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const submitted = try std.testing.allocator.dupe(u8, "DONE\n");
@@ -1378,9 +1362,8 @@ test "projection retry clears only worker output blockage and restores a credit"
     core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
     try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 20, 8);
     defer core.terminal.deinit();
-    const fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (fd < 0) return error.WakeFailed;
-    defer closeWake(fd);
+    const fd = try host_wake.open();
+    defer host_wake.close(fd);
     const before = core.terminal.observation().semanticSequence();
     var state: State = .{
         .allocator = std.testing.allocator,
@@ -1390,8 +1373,8 @@ test "projection retry clears only worker output blockage and restores a credit"
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = fd,
-        .event_type = 0,
-        .status = .{ .presentation_failure = error.SDLNotification },
+        .notification = null,
+        .status = .{ .presentation_failure = error.HostNotification },
         .blocked_presentation = .{ .content_sequence = 9, .history_offset = 2 },
         .output_gate = .{ .pending = false },
         .credit = .init(false),
@@ -1424,7 +1407,7 @@ test "selected terminal text survives ordinary output but not admitted CSI line 
         .projection = undefined,
         .history_capacity = 0,
         .wake_fd = -1,
-        .event_type = 0,
+        .notification = null,
     };
     defer state.program_status_index.deinit();
     try std.testing.expect((try core.terminal.feed("alpha")).stateChanged());
@@ -1491,7 +1474,7 @@ test "selected terminal text invalidates only when selected rows are rewritten" 
         .projection = undefined,
         .history_capacity = 4,
         .wake_fd = -1,
-        .event_type = 0,
+        .notification = null,
     };
     defer state.program_status_index.deinit();
     try std.testing.expect((try core.terminal.feed("alpha\x1b[2;1Hbeta")).stateChanged());
@@ -1521,8 +1504,6 @@ test "selected terminal text invalidates only when selected rows are rewritten" 
 }
 
 test "oversized paste fails at admission and leaves the terminal worker alive" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1531,7 +1512,7 @@ test "oversized paste fails at admission and leaves the terminal worker alive" {
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
 
@@ -1557,9 +1538,8 @@ test "full PTY outbox retains accepted input in FIFO order until capacity return
     const room_before = core.writeRoom();
     try std.testing.expectEqual(@as(usize, 12), room_before);
 
-    const wake_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (wake_fd < 0) return error.WakeFailed;
-    defer closeWake(wake_fd);
+    const wake_fd = try host_wake.open();
+    defer host_wake.close(wake_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
@@ -1568,7 +1548,7 @@ test "full PTY outbox retains accepted input in FIFO order until capacity return
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
-        .event_type = 0,
+        .notification = null,
     };
     defer state.program_status_index.deinit();
     defer state.cancelPending();
@@ -1602,9 +1582,8 @@ test "borrowed-control rejection compacts a wrapped queue without retiring later
     core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
     try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 20, 8);
     defer core.terminal.deinit();
-    const wake_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (wake_fd < 0) return error.WakeFailed;
-    defer closeWake(wake_fd);
+    const wake_fd = try host_wake.open();
+    defer host_wake.close(wake_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
@@ -1613,7 +1592,7 @@ test "borrowed-control rejection compacts a wrapped queue without retiring later
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
-        .event_type = 0,
+        .notification = null,
         .head = queue_limit - 2,
     };
     defer state.program_status_index.deinit();
@@ -1646,9 +1625,8 @@ test "late accepted input after PTY write closure retires without killing read-s
     defer core.terminal.deinit();
     core.write_closed = true;
 
-    const wake_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (wake_fd < 0) return error.WakeFailed;
-    defer closeWake(wake_fd);
+    const wake_fd = try host_wake.open();
+    defer host_wake.close(wake_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
@@ -1657,7 +1635,7 @@ test "late accepted input after PTY write closure retires without killing read-s
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
-        .event_type = 0,
+        .notification = null,
     };
     defer state.program_status_index.deinit();
     defer state.cancelPending();
@@ -1685,8 +1663,6 @@ test "late accepted input after PTY write closure retires without killing read-s
 }
 
 test "paused PTY reader eventually consumes every accepted input chunk" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1695,7 +1671,7 @@ test "paused PTY reader eventually consumes every accepted input chunk" {
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
 
@@ -1706,8 +1682,6 @@ test "paused PTY reader eventually consumes every accepted input chunk" {
 }
 
 test "actual PTY child program status advances through live pane UI and user acknowledgment" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1716,7 +1690,7 @@ test "actual PTY child program status advances through live pane UI and user ack
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
 
     const Check = struct {
@@ -1754,8 +1728,6 @@ test "actual PTY child program status advances through live pane UI and user ack
 }
 
 test "sustained PTY write pressure cannot hide a fresh child output marker" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1764,7 +1736,7 @@ test "sustained PTY write pressure cannot hide a fresh child output marker" {
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
 
@@ -1792,8 +1764,6 @@ test "sustained PTY write pressure cannot hide a fresh child output marker" {
 }
 
 test "permanently unread PTY rejects borrowed GUI controls promptly without worker failure" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1802,7 +1772,7 @@ test "permanently unread PTY rejects borrowed GUI controls promptly without work
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
 
@@ -1844,8 +1814,6 @@ fn waitFrame(owner: *Terminal, previous: ?*Frame, paint: ?*selection.Paint) !Fra
 }
 
 test "synchronized hold releases a new frame after one second without further child output" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1854,7 +1822,7 @@ test "synchronized hold releases a new frame after one second without further ch
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var initial = try waitFrame(owner, null, null);
@@ -1891,20 +1859,11 @@ test "failed font construction frees the unobservable terminal owner" {
         .shell = "/bin/sh",
         .rows = 4,
         .columns = 20,
-    }, presentation, 0, false);
+    }, presentation, null, false);
     try std.testing.expectError(error.FontOpen, owner);
 }
 
-fn closeWake(fd: posix.fd_t) void {
-    const result = posix.system.close(fd);
-    const status = posix.errno(result);
-    // Linux consumes the descriptor even when close reports EINTR.
-    std.debug.assert(status == .SUCCESS or status == .INTR);
-}
-
 test "visibility affirmation cannot manufacture presentation credits; reveal can" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1913,7 +1872,7 @@ test "visibility affirmation cannot manufacture presentation credits; reveal can
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const initial = try waitFrame(owner, null, null);
@@ -1934,8 +1893,6 @@ test "visibility affirmation cannot manufacture presentation credits; reveal can
 }
 
 test "font configuration rolls back failure and replaces geometry while an older immutable lease stays held" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1944,7 +1901,7 @@ test "font configuration rolls back failure and replaces geometry while an older
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var held = try waitFrame(owner, null, null);
@@ -1975,8 +1932,6 @@ test "font configuration rolls back failure and replaces geometry while an older
 }
 
 test "canonical failure rejects or releases borrowed configuration before its caller retires" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -1984,7 +1939,7 @@ test "canonical failure rejects or releases borrowed configuration before its ca
         .command = "sleep 30",
         .rows = 4,
         .columns = 20,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try owner.submit(.{ .resize = .{ .rows = 0, .columns = 0 } });
     try std.testing.expectError(error.TerminalStopped, owner.reconfigure(testPresentation(), null));
@@ -1992,8 +1947,6 @@ test "canonical failure rejects or releases borrowed configuration before its ca
 }
 
 test "releasing a held cut wakes an idle producer that skipped the transfer mutex" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2001,7 +1954,7 @@ test "releasing a held cut wakes an idle producer that skipped the transfer mute
         .command = "stty -echo; printf 'A\\033]0;READY\\007'; read line; printf 'B\\033]0;DONE\\007'; sleep 30",
         .rows = 4,
         .columns = 20,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const held = try waitFrame(owner, null, null);
@@ -2029,8 +1982,6 @@ test "releasing a held cut wakes an idle producer that skipped the transfer mute
 }
 
 test "a stalled backend lease transfer cannot pace canonical output; no-frame preserves the accepted lease" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2039,7 +1990,7 @@ test "a stalled backend lease transfer cannot pace canonical output; no-frame pr
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var held = try waitFrame(owner, null, null);
@@ -2065,7 +2016,7 @@ test "a stalled backend lease transfer cannot pace canonical output; no-frame pr
         .command = "sleep 30",
         .rows = 4,
         .columns = 20,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer other.destroy();
     const foreign = try waitFrame(other, null, null);
     // zig-audit: acknowledge catch_unreachable
@@ -2085,8 +2036,6 @@ test "a stalled backend lease transfer cannot pace canonical output; no-frame pr
 }
 
 test "semantic mouse reports and copied caret facts survive without a graphical observer" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2095,7 +2044,7 @@ test "semantic mouse reports and copied caret facts survive without a graphical 
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const before = owner.snapshot();
@@ -2110,8 +2059,6 @@ test "semantic mouse reports and copied caret facts survive without a graphical 
 }
 
 test "completed reconfiguration fences unread frames from the previous presentation" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2120,7 +2067,7 @@ test "completed reconfiguration fences unread frames from the previous presentat
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var attempts: u16 = 0;
@@ -2157,8 +2104,6 @@ fn waitCopy(owner: *Terminal, request: *Copy) void {
 }
 
 test "hidden canonical selection copies Unicode in FIFO order without presentation authority" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2167,7 +2112,7 @@ test "hidden canonical selection copies Unicode in FIFO order without presentati
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const context: selection.Context = .{ .rows = 4, .columns = 20, .history_count = 0, .history_row_base = 0, .history_offset = 0, .alternate = false };
@@ -2198,8 +2143,6 @@ test "hidden canonical selection copies Unicode in FIFO order without presentati
 }
 
 test "selection paint travels with its immutable lease and a stalled transfer cannot pace canonical progress" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2208,7 +2151,7 @@ test "selection paint travels with its immutable lease and a stalled transfer ca
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const context: selection.Context = .{ .rows = 4, .columns = 20, .history_count = 0, .history_row_base = 0, .history_offset = 0, .alternate = false };
@@ -2257,8 +2200,6 @@ test "selection paint travels with its immutable lease and a stalled transfer ca
 }
 
 test "canonical failure cancels or rejects borrowed copy requests before caller retirement" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2266,7 +2207,7 @@ test "canonical failure cancels or rejects borrowed copy requests before caller 
         .command = "sleep 30",
         .rows = 4,
         .columns = 20,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try owner.submit(.{ .resize = .{ .rows = 0, .columns = 0 } });
     try std.testing.expectError(error.TerminalStopped, owner.copySelection(std.testing.allocator, 128));
@@ -2286,8 +2227,6 @@ fn waitSearch(owner: *Terminal, serial: u64, phase: find.Phase) !Status {
     return error.Timeout;
 }
 test "hidden retained-history find refreshes stale cuts and never steals a later pointer selection" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2296,7 +2235,7 @@ test "hidden retained-history find refreshes stale cuts and never steals a later
         .rows = 4,
         .columns = 20,
         .history_rows = 128,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     try owner.submit(.{ .find = try find.Request.query(1, "needle") });
@@ -2339,8 +2278,6 @@ test "hidden retained-history find refreshes stale cuts and never steals a later
 }
 
 test "incremental hidden find cannot fence canonical input and one MiB output behind observer progress" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2349,7 +2286,7 @@ test "incremental hidden find cannot fence canonical input and one MiB output be
         .rows = 4,
         .columns = 20,
         .history_rows = 2048,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     try owner.submit(.{ .find = try find.Request.query(1, "never") });
@@ -2362,8 +2299,6 @@ test "incremental hidden find cannot fence canonical input and one MiB output be
 }
 
 test "retained desktop replies flush in exact FIFO while hidden and attention never paces canonical service" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2372,7 +2307,7 @@ test "retained desktop replies flush in exact FIFO while hidden and attention ne
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     // The child emits only the queries before blocking on all exact replies.
     // No observer credit or later child output can flush them on our behalf.
@@ -2394,8 +2329,6 @@ test "retained desktop replies flush in exact FIFO while hidden and attention ne
 }
 
 test "canonical hyperlink copy owns UTF8 and resolves retained rows while refusing bank columns and eviction" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2404,7 +2337,7 @@ test "canonical hyperlink copy owns UTF8 and resolves retained rows while refusi
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const context: selection.Context = .{ .rows = 4, .columns = 20, .history_count = 0, .history_row_base = 0, .history_offset = 0, .alternate = false };
@@ -2440,8 +2373,6 @@ test "canonical hyperlink copy owns UTF8 and resolves retained rows while refusi
 }
 
 test "owned file and text drops preserve exact canonical bracketed paste after caller buffers retire" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2450,7 +2381,7 @@ test "owned file and text drops preserve exact canonical bracketed paste after c
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var output: [desktop.quoted_limit]u8 = undefined;
@@ -2467,8 +2398,6 @@ test "owned file and text drops preserve exact canonical bracketed paste after c
 }
 
 test "shared text serves concurrent workers while one observer stalls and native ownership retires" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -2497,7 +2426,7 @@ test "shared text serves concurrent workers while one observer stalls and native
             .rows = 4,
             .columns = 20,
             .history_rows = 8,
-        }, config, c.SDL_RegisterEvents(1), true);
+        }, config, null, true);
         count += 1;
     }
     for (owners) |owner| try waitTitle(owner, "READY");
@@ -2534,8 +2463,6 @@ test "shared text serves concurrent workers while one observer stalls and native
 }
 
 test "cursor activity coalesces accepted typing and paste without echo; releases modifiers and rejected work stay quiet" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2543,7 +2470,7 @@ test "cursor activity coalesces accepted typing and paste without echo; releases
         .command = "stty -echo; printf '\\033]0;READY\\007'; sleep 30",
         .rows = 2,
         .columns = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const revision = owner.snapshot().revision;
@@ -2585,8 +2512,6 @@ test "cursor activity coalesces accepted typing and paste without echo; releases
 }
 
 test "direct worker publishes the sole VT while a previous cut is held" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2595,7 +2520,7 @@ test "direct worker publishes the sole VT while a previous cut is held" {
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var first: ?Frame = null;
@@ -2691,8 +2616,6 @@ const SizePressureAllocator = struct {
 };
 
 test "direct worker backs off scalar pressure and applies queued resize after recovery" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var pressure = SizePressureAllocator{ .child = std.testing.allocator };
@@ -2702,7 +2625,7 @@ test "direct worker backs off scalar pressure and applies queued resize after re
         .rows = 1,
         .columns = 512,
         .history_rows = 0,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     pressure.armed.store(true, .release);
@@ -2733,8 +2656,6 @@ test "direct worker backs off scalar pressure and applies queued resize after re
 }
 
 test "direct worker recovers on a clean alternate screen with primary image retained" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2743,7 +2664,7 @@ test "direct worker recovers on a clean alternate screen with primary image reta
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var first: ?Frame = null;
@@ -2800,8 +2721,6 @@ test "direct worker recovers on a clean alternate screen with primary image reta
 }
 
 test "direct worker draws a multi-row continuation after history scroll" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -2810,7 +2729,7 @@ test "direct worker draws a multi-row continuation after history scroll" {
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), true);
+    }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     var first: ?Frame = null;
@@ -2873,8 +2792,6 @@ test "history anchor follows output, clamps eviction and resets alternate screen
 }
 
 test "Rex actual PTY exit clears transient work and retains final results" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     for ([_]vt.Terminal.ProgramStatus.State{ .done, .@"error" }) |wanted| {
@@ -2889,7 +2806,7 @@ test "Rex actual PTY exit clears transient work and retains final results" {
             .rows = 4,
             .columns = 20,
             .history_rows = 8,
-        }, testPresentation(), c.SDL_RegisterEvents(1), false);
+        }, testPresentation(), null, false);
         defer owner.destroy();
         var completed = false;
         for (0..5000) |_| {
@@ -2909,8 +2826,6 @@ test "Rex actual PTY exit clears transient work and retains final results" {
 }
 
 test "Rex live worker backs off host text allocation pressure and resumes ordered PTY output" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var pressure = SizePressureAllocator{ .child = std.testing.allocator, .fail_size = 17 };
@@ -2920,7 +2835,7 @@ test "Rex live worker backs off host text allocation pressure and resumes ordere
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     try std.testing.expect(owner.snapshot().program_status.state.? == .working);
@@ -2947,8 +2862,6 @@ test "Rex live worker backs off host text allocation pressure and resumes ordere
 }
 
 test "Rex host service preserves all five states across monotonic time without heartbeats" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     const allocator = std.testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
@@ -2971,7 +2884,7 @@ test "Rex host service preserves all five states across monotonic time without h
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = -1,
-        .event_type = c.SDL_RegisterEvents(1),
+        .notification = null,
         .visible = .init(false),
     };
     defer state.program_status_index.deinit();
@@ -3004,8 +2917,6 @@ test "Rex host service preserves all five states across monotonic time without h
 }
 
 test "Rex child exit during retained status allocation pressure preserves final results" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var pressure = SizePressureAllocator{ .child = std.testing.allocator, .fail_size = 17 };
@@ -3015,7 +2926,7 @@ test "Rex child exit during retained status allocation pressure preserves final 
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     try std.testing.expectEqual(@as(?vt.Terminal.ProgramStatus.State, .blocked), owner.snapshot().program_status.state);
@@ -3056,8 +2967,6 @@ test "Rex child exit during retained status allocation pressure preserves final 
 }
 
 test "OSC 9 live worker publishes nullable progress independently of Rex records" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -3066,7 +2975,7 @@ test "OSC 9 live worker publishes nullable progress independently of Rex records
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     const cases = [_]struct { title: []const u8, progress: vt.Terminal.Progress, rex: bool }{
         .{ .title = "READY", .progress = .{ .kind = .paused }, .rex = true },
@@ -3087,8 +2996,6 @@ test "OSC 9 live worker publishes nullable progress independently of Rex records
 }
 
 test "live maximum Kitty text commit reaches child intact before later input" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const n = pty_vt.input_event_limit;
@@ -3100,7 +3007,7 @@ test "live maximum Kitty text commit reaches child intact before later input" {
         .rows = 2,
         .columns = 8,
         .history_rows = 0,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const text = try std.testing.allocator.alloc(u8, n);
@@ -3128,8 +3035,6 @@ test "live maximum Kitty text commit reaches child intact before later input" {
 }
 
 test "live in-band resize reports follow committed grid and font geometry before later input" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const command = "stty raw -echo; printf '\\033[?2048$p\\033[?2048;2048h\\033[?2048$p\\033]0;READY\\007'; " ++
@@ -3141,7 +3046,7 @@ test "live in-band resize reports follow committed grid and font geometry before
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     const Check = struct {
         fn report(t: *Terminal, rows: u16, cols: u16, cell: commands.Size, initial: bool) !void {
@@ -3200,8 +3105,6 @@ test "live in-band resize reports follow committed grid and font geometry before
 }
 
 test "visibility reports retain ordered pane transitions while hidden child execution continues" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const command = "stty raw -echo; printf '\\033[?2033$p\\033[?998n\\033[?2033h\\033[?2033h\\033[?1004h\\033]0;READY\\007'; " ++
@@ -3215,7 +3118,7 @@ test "visibility reports retain ordered pane transitions while hidden child exec
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     const Check = struct {
         fn report(t: *Terminal, comptime stage: []const u8, comptime bytes: []const u8) !void {
@@ -3257,13 +3160,12 @@ test "visibility reports retain ordered pane transitions while hidden child exec
 }
 
 test "visibility FIFO rejects overflow explicitly and resumes the latest rejected fact" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const wake_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (wake_fd < 0) return error.WakeFailed;
-    defer closeWake(wake_fd);
+    const wake_fd = try host_wake.open();
+    defer host_wake.close(wake_fd);
+    const host_fd = try host_wake.open();
+    defer host_wake.close(host_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
@@ -3272,7 +3174,7 @@ test "visibility FIFO rejects overflow explicitly and resumes the latest rejecte
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
-        .event_type = c.SDL_RegisterEvents(1),
+        .notification = host_wake.Notification.eventFd(host_fd),
     };
     defer state.program_status_index.deinit();
     defer state.cancelPending();
@@ -3283,9 +3185,9 @@ test "visibility FIFO rejects overflow explicitly and resumes the latest rejecte
     try std.testing.expect(state.visibility_retry);
     try std.testing.expect(state.pop().? == .intent);
     try std.testing.expect(!state.visibility_retry);
-    var wake: c.SDL_Event = undefined;
-    try std.testing.expect(c.SDL_PollEvent(&wake));
-    try std.testing.expectEqual(state.event_type, wake.type);
+    var fds = [_]posix.pollfd{.{ .fd = host_fd, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 0));
+    try std.testing.expectEqual(@as(u64, 1), try host_wake.drain(host_fd));
     try state.setVisible(false);
     try state.setVisible(false);
     try std.testing.expect(!state.visibility_admitted);
@@ -3306,9 +3208,8 @@ test "visibility FIFO retains a transition under reply pressure before later inp
     try std.testing.expect((try core.terminal.feed("\x1b[?2033h")).stateChanged());
     try core.terminal.consumeReplyBytes(core.terminal.replyBytes().len);
     for (0..16384) |_| try std.testing.expect((try core.terminal.feed("\x1b[5n")).stateChanged());
-    const wake_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (wake_fd < 0) return error.WakeFailed;
-    defer closeWake(wake_fd);
+    const wake_fd = try host_wake.open();
+    defer host_wake.close(wake_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
@@ -3317,7 +3218,7 @@ test "visibility FIFO retains a transition under reply pressure before later inp
         .projection = undefined,
         .history_capacity = 0,
         .wake_fd = wake_fd,
-        .event_type = 0,
+        .notification = null,
     };
     defer state.program_status_index.deinit();
     defer state.cancelPending();
@@ -3334,8 +3235,6 @@ test "visibility FIFO retains a transition under reply pressure before later inp
 }
 
 test "Contour reports configured palette changes even within the same color preference" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const command = "stty raw -echo; " ++
@@ -3351,7 +3250,7 @@ test "Contour reports configured palette changes even within the same color pref
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false);
+    }, testPresentation(), null, false);
     defer owner.destroy();
     const dark = "\x1b[?997;1n";
     const light = "\x1b[?997;2n";
@@ -3391,8 +3290,6 @@ test "Contour reports configured palette changes even within the same color pref
 }
 
 test "Contour holds immutable text palette and cursor while servicing queries then publishes exact release cuts" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     const allocator = std.testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
@@ -3416,9 +3313,8 @@ test "Contour holds immutable text palette and cursor while servicing queries th
     defer core.deinit();
     const output_owner = try projection.Projection.create(allocator, &core.terminal, store, sharedConfig(presentation, 8));
     defer output_owner.destroy();
-    const fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
-    if (fd < 0) return error.WakeFailed;
-    defer closeWake(fd);
+    const fd = try host_wake.open();
+    defer host_wake.close(fd);
     var state: State = .{
         .allocator = allocator,
         .program_status_index = host_status.Index.init(allocator),
@@ -3427,7 +3323,7 @@ test "Contour holds immutable text palette and cursor while servicing queries th
         .projection = output_owner,
         .history_capacity = 8,
         .wake_fd = fd,
-        .event_type = c.SDL_RegisterEvents(1),
+        .notification = null,
     };
     defer state.program_status_index.deinit();
     const Check = struct {
@@ -3514,7 +3410,7 @@ test "legacy and DEC synchronized begins refresh the bounded host deadline witho
         .projection = undefined,
         .history_capacity = 0,
         .wake_fd = -1,
-        .event_type = 0,
+        .notification = null,
         .visible = .init(false),
     };
     defer state.program_status_index.deinit();
@@ -3559,8 +3455,6 @@ test "legacy and DEC synchronized begins refresh the bounded host deadline witho
 }
 
 test "selected clipboard worker observes PTY hangup while consent blocks further reads" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var broker = clipboard_broker.Broker.init(threaded.io());
@@ -3571,7 +3465,7 @@ test "selected clipboard worker observes PTY hangup while consent blocks further
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), c.SDL_RegisterEvents(1), false, &broker);
+    }, testPresentation(), null, false, &broker);
     defer owner.destroy();
     const now: u64 = @intCast(std.Io.Clock.awake.now(threaded.io()).toNanoseconds());
     broker.setFocus(owner.occurrenceIdentity(), now);
@@ -3604,4 +3498,81 @@ test "selected clipboard worker observes PTY hangup while consent blocks further
     try std.testing.expect(broker.deadlineFor(owner.occurrenceIdentity()) == null);
     try std.testing.expect(!broker.decide(ticket, true, timestamp));
     try std.testing.expect(broker.takePublication(ticket, timestamp) == null);
+}
+
+test "real eventfd host wakes consume copied facts and canonical service survives a held frame" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const fd = try host_wake.open();
+    defer host_wake.close(fd);
+    const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command = "stty -echo; printf 'A\\033]0;FIRST\\007'; read line; printf 'B\\033]0;%s\\007' \"$line\"; sleep 30",
+        .rows = 4,
+        .columns = 20,
+        .history_rows = 8,
+    }, testPresentation(), host_wake.Notification.eventFd(fd), true);
+    defer owner.destroy();
+    const Wait = struct {
+        fn title(t: *Terminal, descriptor: posix.fd_t, expected: []const u8) !void {
+            const end = std.Io.Clock.awake.now(t.state().io).toNanoseconds() + 5 * std.time.ns_per_s;
+            while (true) {
+                const status = t.snapshot();
+                if (status.failure) |failure| return failure;
+                if (status.presentation_failure) |failure| return failure;
+                if (std.mem.eql(u8, status.title[0..status.title_len], expected)) return;
+                const remaining = end - std.Io.Clock.awake.now(t.state().io).toNanoseconds();
+                if (remaining <= 0) return error.Timeout;
+                var fds = [_]posix.pollfd{.{ .fd = descriptor, .events = posix.POLL.IN, .revents = 0 }};
+                if (try posix.poll(&fds, @intCast(@divFloor(remaining + 999999, 1000000))) == 0) return error.Timeout;
+                try std.testing.expect(fds[0].revents & posix.POLL.IN != 0);
+                try std.testing.expect(try host_wake.drain(descriptor) > 0);
+            }
+        }
+    };
+    try Wait.title(owner, fd, "FIRST");
+    var held = try waitFrame(owner, null, null);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: The exact currently held frame retires before the worker.
+    defer owner.releaseFrame(held) catch unreachable;
+    const old = held.snapshot.terminal_revision;
+    // Consume outstanding readiness, then leave the old projection
+    // pinned and grant no additional frame credit.
+    // zig-audit: acknowledge discard
+    // reason: Clear any previous coalesced wake before the next transaction.
+    _ = try host_wake.drain(fd);
+    try owner.submit(.{ .input = .{ .bytes = "SECOND\n" } });
+    try Wait.title(owner, fd, "SECOND");
+    try std.testing.expect(owner.snapshot().revision > old);
+    try std.testing.expectEqual(old, held.snapshot.terminal_revision);
+    owner.requestFrame();
+    held = try waitFrame(owner, &held, null);
+    try std.testing.expect(held.snapshot.terminal_revision > old);
+}
+
+test "host notification refusal does not terminate canonical PTY service" {
+    const Reject = struct {
+        fn send(_: u32) bool {
+            return false;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command = "printf '\\033]0;READY\\007'; read line; printf '\\033]0;%s\\007' \"$line\"; sleep 30",
+        .rows = 4,
+        .columns = 20,
+    }, testPresentation(), .{ .cookie = 0, .send = Reject.send }, false);
+    defer owner.destroy();
+    try waitTitle(owner, "READY");
+    // The copied status may become visible immediately before notify.
+    for (0..5000) |_| {
+        if (owner.snapshot().presentation_failure != null) break;
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(error.HostNotification, owner.snapshot().presentation_failure.?);
+    try owner.submit(.{ .input = .{ .bytes = "STILL-RUNNING\n" } });
+    try waitTitle(owner, "STILL-RUNNING");
+    try std.testing.expect(owner.snapshot().failure == null);
 }

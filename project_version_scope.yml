@@ -25,7 +25,7 @@ invariants:
 
 active:
   - keep the basic native cursor path independently qualified: content reuse, clipped glyph recoloring, complete immutable publications and visible-pane pixel composition, with CPU and memory tradeoffs measured separately
-  - qualify the smallest direct Zig SDL howl-app without Server, endpoint, transport or attachment/detach machinery
+  - replace the incumbent SDL/SDL_ttf host with a qualified Wattle host, preserving the exact app terminal worker and existing product behavior; retain the incumbent until the replacement passes its acceptance gates
   - retain historical ABI and Flutter products only in Git history and immutable published releases
 
 deferred:

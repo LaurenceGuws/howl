@@ -7,6 +7,7 @@ const limits = @import("howl_vt_output_limits");
 const app_presentation = @import("presentation.zig");
 const font_owner = @import("fonts.zig");
 const terminal = @import("terminal.zig");
+const sdl_wake = @import("sdl_wake.zig");
 const canvas = @import("canvas.zig");
 const terminal_cursor = @import("cursor.zig");
 const chrome = @import("chrome.zig");
@@ -433,7 +434,7 @@ pub const App = struct {
             .cursor_style = self.configuration.value.cursor_shape.style(),
             .rows = 37,
             .columns = 80,
-        }, presentation, self.wake_event, false, if (self.clipboard_host) |host| host.broker else null);
+        }, presentation, sdl_wake.notification(self.wake_event), false, if (self.clipboard_host) |host| host.broker else null);
     }
     fn createPane(self: *App, supplied: config.Profile, font_size: ?u16) !*Pane {
         const result = try allocator.create(Pane);
@@ -3461,7 +3462,7 @@ test "SDL composition stays local, uses its caret area and clears before pane in
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), c.SDL_RegisterEvents(1), true);
+    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
     defer owner.destroy();
     var configuration = config.Config.defaults(test_allocator);
     defer configuration.deinit();
@@ -3696,7 +3697,7 @@ test "failed settings save restores fonts without changing canonical history or 
             .rows = 4,
             .columns = 20,
             .history_rows = 64,
-        }, try fonts.config(threaded.io(), size), c.SDL_RegisterEvents(1), true);
+        }, try fonts.config(threaded.io(), size), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
         p.* = .{ .owner = owner, .recipe = recipe, .canvas = canvas.Canvas.init(a), .font_size = size, .font_overridden = index != 0, .rows = 4, .columns = 20 };
         count += 1;
     }
@@ -3862,7 +3863,7 @@ test "SDL drop events keep modal input owners isolated and copy event bytes befo
         .command = "stty -echo; printf '\\033]0;READY\\007'; read line; printf '\\033]0;%s\\007' \"$line\"; sleep 30",
         .rows = 4,
         .columns = 20,
-    }, try fonts.config(threaded.io(), 15), c.SDL_RegisterEvents(1), false);
+    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
     defer owner.destroy();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -3987,7 +3988,7 @@ test "Local child keeps copied profile environment after caller retirement and t
         .command = "stty -echo; read line; printf '\\033]0;%s|%s|%s|%s\\007' \"$HOWL_BASE\" \"$HOWL_OVERRIDE\" \"$HOWL_EMPTY\" \"$TERM\"; sleep 30",
         .rows = 4,
         .columns = 20,
-    }, try fonts.config(threaded.io(), 15), c.SDL_RegisterEvents(1), false);
+    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
     defer owner.destroy();
     provided.block.deinit(a);
     provided_live = false;
@@ -4407,7 +4408,7 @@ test "tab rename owns text, follows its tab, resets and never leaks a commit to 
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), c.SDL_RegisterEvents(1), true);
+    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
     defer owner.destroy();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();
@@ -4587,7 +4588,7 @@ test "SDL single double and triple clicks retain selection through motion and re
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), c.SDL_RegisterEvents(1), true);
+    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
     defer owner.destroy();
     var configuration = config.Config.defaults(test_allocator);
     defer configuration.deinit();
@@ -4757,7 +4758,7 @@ test "selected clipboard main consent drives a real worker and synthetic provide
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), wake_event, false, &broker);
+    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(wake_event), false, &broker);
     defer owner.destroy();
     var configuration = config.Config.defaults(a);
     defer configuration.deinit();

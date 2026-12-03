@@ -1711,3 +1711,19 @@ changing the committed bytes or expanding the deletion. Ordinary deletion
 refuses an interior grapheme endpoint. Explicit platform byte transactions
 remain scalar replacements; SDL field visual/IME presentation still needs
 its own retained-geometry migration. No new dependency in plain VT.
+
+## Wattle host migration (3 December 2026)
+
+> jesus this is going to be a big undertaking, but if you feel ready we can start comrade!
+
+Replace the graphical host rather than extend the temporary SDL painting
+bridge rejected in R36. The app's existing terminal worker, PTY/VT,
+consequences, selection, Find, geometry and immutable output remain the
+singular implementation. Worker notifications are caller-selected and
+nonblocking; the incumbent uses its existing SDL event and the Wattle
+host uses a borrowed eventfd. A missing observer or failed notification
+does not terminate canonical service. Independently qualify the full
+worker without SDL. Use the private Wattle challenger to establish
+composition against the complete worker, not a reduced copy. Qualify
+window/input authority, retained rendering and application behavior
+before retiring the incumbent. No installed cutover without admission.
