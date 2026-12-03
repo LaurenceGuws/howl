@@ -108,12 +108,24 @@ pub fn build(b: *std.Build) void {
     const input_run = b.addRunArtifact(input_tests);
     b.step("test:input", "Prove shared key routing and shortcut ownership without a GUI library").dependOn(&input_run.step);
     test_step.dependOn(&input_run.step);
+    // Select the Wattle input adapter only in its independent proof graph.
+    // The installed incumbent SDL executable acquires no Window dependency.
+    const window = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"window"}), .@"window-backends" = .libwayland, .@"window-input" = true });
+    const wattle_input_proof = b.createModule(.{ .root_source_file = b.path("src/wattle_input.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_ui_editor", "wattle_ui_grapheme_editor" }) |name|
+        wattle_input_proof.addImport(name, root.import_table.get(name).?);
+    wattle_input_proof.addImport("wattle_window", window.module("wattle_window_libwayland"));
+    const wattle_input_tests = b.addTest(.{ .name = "howl-wattle-input", .root_module = wattle_input_proof, .use_llvm = true, .use_lld = false });
+    const wattle_input_run = b.addRunArtifact(wattle_input_tests);
+    b.step("test:wattle-input", "Prove actual Wattle facts at the shared keyboard boundary").dependOn(&wattle_input_run.step);
+    test_step.dependOn(&wattle_input_run.step);
     const check = b.step("check", "Compile the direct Zig SDL app and its proofs");
     check.dependOn(&app.step);
     check.dependOn(&tests.step);
     check.dependOn(&output_tests.step);
     check.dependOn(&worker_tests.step);
     check.dependOn(&input_tests.step);
+    check.dependOn(&wattle_input_tests.step);
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));

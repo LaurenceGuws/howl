@@ -61,8 +61,14 @@ experimental:
     vocabulary. sdl_input.zig translates the incumbent's reported facts
     and retains its integration witnesses. Retired terminal/overlay holds
     remain consumed until physical release, without retaining a worker
-    pointer. The Wattle host will supply its own admitted key facts to
-    this same owner; no synthetic SDL events or second router.
+    pointer. wattle_input.zig translates selected Window XKB facts into
+    this same owner, with explicit ordered mask/fence reconciliation
+    and caller-owned routing. wattle_ime.zig admits exact field-bound
+    provider transactions through the existing editor or terminal.
+    Neither adapter constructs synthetic SDL events or a second router.
+    The Wattle adapter is independently qualified, not yet the installed
+    desktop host. Actual focus/capability and inherited/latched modifier
+    attribution remain host-integration boundaries.
     SDL currently consumes immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,
@@ -90,5 +96,8 @@ experimental:
     field syntax and scroll policy. SDL field painting remains incumbent.
     Local child-only environment overlays preserve parent state and canonical
     terminal identity. Frame stalls and projection failures cannot stop canonical
-    service. SDL preedit/caret/commit is proved; external native IME remains.
+    service. SDL preedit/caret/commit is proved; independent Wattle
+    provider transaction admission is qualified. Actual Wattle app
+    field presentation, surrounding-context lifecycle and candidate
+    popup observation remain open.
     Its package check includes the complete ruleset-3 source audit.

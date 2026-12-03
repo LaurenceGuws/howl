@@ -284,6 +284,31 @@ zig build install check test -Doptimize=ReleaseSafe
 This is a qualification mode, not Home's accepted interactive dogfood mode.
 See the Home dogfood rule under desktop installation below.
 
+The incumbent SDL host shares its keyboard and shortcut owner with the
+independently qualified Wattle adapter. Run `zig build test:wattle-input`
+to exercise the exact Window input facts and provider edit admission
+without SDL. The adapter uses XKB named keys and explicit PC-101
+alternate/shortcut policy; French number-row inversion and non-ASCII
+scalars on standard letter positions follow the selected incumbent
+shortcut convention, separately from actual layout identity and text.
+No general arbitrary custom-keymap normalization equivalence is claimed.
+Pending physical modifier transitions require an ordered mask update
+or a real no-change fence, never just a currently empty receive queue.
+Known side counts and effective masks are distinct; observed
+unattributed effective bits are retained conservatively until cleared.
+Exact inherited and overlapping latched contribution attribution is
+not supplied by the current Window facts.
+
+Provider transaction admission checks the exact current field occurrence.
+Serial mismatch alone does not discard a current-field edit; Window
+owns the matching-done context-publication gate. Editor deletions are
+scalar byte edits excluding selection, and commits use existing field
+constraints. Preedit remains separate, bounded to the current 1024-byte
+app capacity. A terminal has no editable surrounding buffer: provider
+deletion refuses rather than synthesizing Backspace. The accepted
+commit uses the canonical text-only event. Full Wattle application
+focus and field presentation are not yet installed or qualified.
+
 For a native Linux build with pinned, statically linked SDL3 (3.4.20),
 SDL3_ttf (3.2.2), and the Wattle Text-owned FreeType/HarfBuzz engines:
 

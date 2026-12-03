@@ -38,18 +38,29 @@ pub const Text = struct {
     /// values. An insertion can join a following grapheme, so its UI
     /// caret is normalized to the joined grapheme's logical end.
     pub fn insert(self: *Text, buffer: []u8, len: *usize, bytes: []const u8) error{ InvalidText, TextLimit }!void {
-        const constraint: shared.Constraint = switch (self.kind) {
-            .text => insertedText,
-            .number => insertedNumber,
-            .color => insertedColor,
-        };
-        self.editor.insert(buffer, len, bytes, constraint) catch |failure| return switch (failure) {
+        const admission = self.constraint();
+        self.editor.insert(buffer, len, bytes, admission) catch |failure| return switch (failure) {
             error.TextLimit => error.TextLimit,
             else => error.InvalidText,
         };
         // The successful checked splice guarantees valid UTF-8 and a
         // scalar cursor. These boundary queries cannot refuse its result.
         self.normalizeCommittedCaret(buffer[0..len.*]);
+    }
+
+    fn constraint(self: Text) shared.Constraint {
+        return switch (self.kind) {
+            .text => insertedText,
+            .number => insertedNumber,
+            .color => insertedColor,
+        };
+    }
+
+    /// Apply one explicitly validated IME scalar range, without expanding
+    /// it to neighboring graphemes. Commit uses the existing field
+    /// syntax; deletion-only may leave incomplete values.
+    pub fn replaceIme(self: *Text, buffer: []u8, len: *usize, range: shared.Range, bytes: []const u8, commit: bool) shared.Error!void {
+        try self.editor.replaceRange(buffer, len, range, bytes, if (commit) self.constraint() else null);
     }
 
     /// Ordinary movement is logical extended-grapheme navigation.

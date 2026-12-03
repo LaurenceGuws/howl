@@ -55,16 +55,17 @@ const Held = struct {
     }
 };
 
-/// Exact reported physical sides. Group/lock bits remain distinct.
-pub const Sides = packed struct(u8) {
-    left_shift: bool = false,
-    right_shift: bool = false,
-    left_control: bool = false,
-    right_control: bool = false,
-    left_alt: bool = false,
-    right_alt: bool = false,
-    left_super: bool = false,
-    right_super: bool = false,
+/// Counts of known reported physical modifier identities per side.
+/// Group/lock and unattributed aggregate facts remain distinct.
+pub const Sides = struct {
+    left_shift: u16 = 0,
+    right_shift: u16 = 0,
+    left_control: u16 = 0,
+    right_control: u16 = 0,
+    left_alt: u16 = 0,
+    right_alt: u16 = 0,
+    left_super: u16 = 0,
+    right_super: u16 = 0,
 };
 
 /// Factual modifiers supplied by the host adapter. During synthetic
@@ -73,40 +74,43 @@ pub const Sides = packed struct(u8) {
 pub const ModifierState = struct {
     effective: VT.InputModifier = .{},
     sides: Sides = .{},
+    // Effective contributions not attributable to a known retiring side.
+    // E.g. inherited/latched aggregate facts in a Wayland focus occurrence.
+    unattributed: VT.InputModifier = .{},
 
     fn retire(self: *ModifierState, named: VT.NamedKey) void {
         switch (named) {
             .left_shift => {
-                self.sides.left_shift = false;
-                self.effective.shift = self.effective.shift and self.sides.right_shift;
+                self.sides.left_shift -|= 1;
+                self.effective.shift = self.effective.shift and (self.sides.left_shift != 0 or self.sides.right_shift != 0 or self.unattributed.shift);
             },
             .right_shift => {
-                self.sides.right_shift = false;
-                self.effective.shift = self.effective.shift and self.sides.left_shift;
+                self.sides.right_shift -|= 1;
+                self.effective.shift = self.effective.shift and (self.sides.right_shift != 0 or self.sides.left_shift != 0 or self.unattributed.shift);
             },
             .left_control => {
-                self.sides.left_control = false;
-                self.effective.control = self.effective.control and self.sides.right_control;
+                self.sides.left_control -|= 1;
+                self.effective.control = self.effective.control and (self.sides.left_control != 0 or self.sides.right_control != 0 or self.unattributed.control);
             },
             .right_control => {
-                self.sides.right_control = false;
-                self.effective.control = self.effective.control and self.sides.left_control;
+                self.sides.right_control -|= 1;
+                self.effective.control = self.effective.control and (self.sides.right_control != 0 or self.sides.left_control != 0 or self.unattributed.control);
             },
             .left_alt => {
-                self.sides.left_alt = false;
-                self.effective.alt = self.effective.alt and self.sides.right_alt;
+                self.sides.left_alt -|= 1;
+                self.effective.alt = self.effective.alt and (self.sides.left_alt != 0 or self.sides.right_alt != 0 or self.unattributed.alt);
             },
             .right_alt => {
-                self.sides.right_alt = false;
-                self.effective.alt = self.effective.alt and self.sides.left_alt;
+                self.sides.right_alt -|= 1;
+                self.effective.alt = self.effective.alt and (self.sides.right_alt != 0 or self.sides.left_alt != 0 or self.unattributed.alt);
             },
             .left_super => {
-                self.sides.left_super = false;
-                self.effective.super = self.effective.super and self.sides.right_super;
+                self.sides.left_super -|= 1;
+                self.effective.super = self.effective.super and (self.sides.left_super != 0 or self.sides.right_super != 0 or self.unattributed.super);
             },
             .right_super => {
-                self.sides.right_super = false;
-                self.effective.super = self.effective.super and self.sides.left_super;
+                self.sides.right_super -|= 1;
+                self.effective.super = self.effective.super and (self.sides.right_super != 0 or self.sides.left_super != 0 or self.unattributed.super);
             },
             else => {},
         }
@@ -482,9 +486,9 @@ test "shared keyboard owner preserves original target, layout identity and consu
     e = .{ .physical = 46, .action = .press, .layout = Identity.printable('c', 'C', 'c') };
     try Check.route(&k, a, e);
     try std.testing.expect(try k.commitText("c"));
-    try Check.route(&k, a, .{ .physical = 42, .action = .press, .named = .left_shift, .mods = .{ .effective = .{ .shift = true }, .sides = .{ .left_shift = true } } });
-    try Check.route(&k, a, .{ .physical = 54, .action = .press, .named = .right_shift, .mods = .{ .effective = .{ .shift = true }, .sides = .{ .left_shift = true, .right_shift = true } } });
-    k.observeModifiers(.{ .effective = .{ .shift = true, .caps_lock = true }, .sides = .{ .left_shift = true, .right_shift = true } });
+    try Check.route(&k, a, .{ .physical = 42, .action = .press, .named = .left_shift, .mods = .{ .effective = .{ .shift = true }, .sides = .{ .left_shift = 1 } } });
+    try Check.route(&k, a, .{ .physical = 54, .action = .press, .named = .right_shift, .mods = .{ .effective = .{ .shift = true }, .sides = .{ .left_shift = 1, .right_shift = 1 } } });
+    k.observeModifiers(.{ .effective = .{ .shift = true, .caps_lock = true }, .sides = .{ .left_shift = 1, .right_shift = 1 } });
     try k.releaseTerminal();
     try std.testing.expect(k.last_mods.effective.shift and k.last_mods.effective.caps_lock);
     try std.testing.expectEqual(Kind.consumed, k.held[46].kind);
