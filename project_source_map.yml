@@ -71,6 +71,13 @@ experimental:
     map/keyboard-leave retirement are qualified in private composition.
     Arbitrary depressed-source attribution and actual product focus
     dispatch remain host-integration boundaries.
+    pointer.zig owns shared capture, wheel units/policy and immutable
+    lattice placement; SDL application press/motion/release and wheel
+    dispatch use those mechanisms. wattle_pointer.zig normalizes
+    vertical framed axes with copied reception coordinates/modifiers.
+    Actual private two-pane composition qualifies capture and wheel
+    ownership and CPU rendering of accepted cuts; complete application
+    chrome and overlay dispatch still belong to the incumbent host.
     SDL currently consumes immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

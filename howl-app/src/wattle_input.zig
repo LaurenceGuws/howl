@@ -542,3 +542,7 @@ test "ordered lifecycle boundary removes every old common route without manufact
     try std.testing.expectEqual(common.ModifierState{}, a.modifierState());
     try std.testing.expectEqual(common.ModifierState{}, router.last_mods);
 }
+
+test {
+    std.testing.refAllDecls(@import("wattle_pointer.zig"));
+}

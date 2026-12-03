@@ -22,6 +22,17 @@ pub fn semanticModifiers(mod: c.SDL_Keymod) VT.InputModifier {
     };
 }
 
+/// Incumbent SDL wheel convention normalized once, for both overlays
+/// and terminal routing. The actual event position is retained.
+pub fn scroll(event: c.SDL_MouseWheelEvent, mods: c.SDL_Keymod) @import("pointer.zig").Scroll {
+    return .{
+        .x = event.mouse_x,
+        .y = event.mouse_y,
+        .units = @as(f64, event.y) * (if (event.direction == c.SDL_MOUSEWHEEL_FLIPPED) @as(f64, -120) else 120),
+        .mods = semanticModifiers(mods),
+    };
+}
+
 /// Convert incumbent SDL's exact reported transition. No routing
 /// policy or terminal encoding lives in this adapter.
 pub fn transition(event: c.SDL_KeyboardEvent, press: bool) common.Transition {

@@ -31,6 +31,7 @@ composition:
   - common app keyboard routing owns press identity, target, repeat, release and text association; backend adapters supply typed facts, persisted shortcut meanings remain app-owned, and retired holds cannot forward later repeats into a new owner
   - the Wattle adapter resolves a modifier transition against ordered mask facts or an explicit no-change sync fence; known physical-side counts remain distinct from aggregate modifiers. Provider edit batches require the current exact field, never a raw serial or a fabricated terminal deletion.
   - ordered Window keyboard retirement ends old shared routes before a new map or focus occurrence. Independent modifier components and inherited-key count inform synthetic release; never infer arbitrary depressed-key causes or generate inherited physical presses.
+  - shared app pointer capture binds one terminal target through all admitted buttons and motion; wheel routes use accepted lattice coordinates, copied interaction facts and normalized 120-unit detents, dropping fractional residue on owner or policy retirement.
   - obsolete Flutter bring-up source is retired; new Flutter product work belongs to howl-sessions
   - direct-local howl-app composition belongs here; historical Instance and Render APIs remain available only through their prior Git releases
 

@@ -69,7 +69,6 @@ const Pane = struct {
     // later configuration reconciles it, the staged lattice remains canonical.
     font_repair_pending: bool = false,
     graphics_failure: ?GraphicsFailure = null,
-    wheel: pointer.Wheel = .{},
 
     fn requireOwner(self: *Pane) error{PaneUnavailable}!*terminal.Terminal {
         return self.owner orelse error.PaneUnavailable;
@@ -77,7 +76,8 @@ const Pane = struct {
     fn snapshot(self: *Pane) terminal.Status {
         return if (self.owner) |owner| owner.snapshot() else .{};
     }
-    fn submit(self: *Pane, task: terminal.Task) !void {
+    /// Submit through the pane's exact live worker.
+    pub fn submit(self: *Pane, task: terminal.Task) !void {
         try (try self.requireOwner()).submit(task);
     }
 };
@@ -101,7 +101,7 @@ const FindEditor = struct {
     len: usize = 0,
 };
 const Drag = union(enum) { none, divider: layout.Drag, tab: chrome.Drag };
-const PointerCapture = struct { pane: *Pane, buttons: u8, last: pointer.Location };
+const PointerCapture = pointer.Capture(Pane);
 const ScrollDrag = struct { pane: *Pane, bar: scrollbar.Bar, grab: f32, last: ?u32 = null };
 const SelectionDrag = struct { pane: *Pane, x: f32, y: f32, edge: i8 = 0 };
 const SelectionHit = struct { point: vt.Terminal.TextPoint, columns: u16, alternate: bool };
@@ -247,6 +247,7 @@ pub const App = struct {
     preedit: composition.Composition = .{},
     input_timestamp: u64 = 0,
     capture: ?PointerCapture = null,
+    wheel: pointer.WheelOwner(Pane) = .{},
     selecting: ?SelectionDrag = null,
     scrolling: ?ScrollDrag = null,
     selection_tick: u64 = 0,
@@ -454,10 +455,11 @@ pub const App = struct {
     fn destroyPane(self: *App, value: *Pane) void {
         if (self.scrolling) |dragging| if (dragging.pane == value) self.cancelDrag();
         if (self.selecting) |dragging| if (dragging.pane == value) self.cancelDrag();
-        if (self.capture) |held| if (held.pane == value) {
+        if (self.capture) |held| if (held.target == value) {
             self.finishPointer() catch |failure| self.report(failure);
             self.capture = null;
         };
+        if (self.wheel.target == value) self.wheel.reset();
         if (value.owner) |owner| self.keyboard.forget(owner);
         value.canvas.deinit();
         if (value.owner) |owner| owner.destroy();
@@ -488,6 +490,7 @@ pub const App = struct {
         self.cancelDrag();
         self.cancelComposition();
         try self.finishPointer();
+        self.wheel.reset();
         try self.keyboard.releaseTerminal();
         if (self.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
         const owner = self.pane().owner orelse return;
@@ -1604,74 +1607,14 @@ pub const App = struct {
                 try self.pointerDown(value.button.x, value.button.y, button, sdl_input.semanticModifiers(c.SDL_GetModState()), value.button.clicks),
             c.SDL_EVENT_MOUSE_BUTTON_UP => {
                 const button = mouseButton(value.button.button) orelse return;
-                if (button == .left and self.settings_scroll_grab != null) {
-                    defer self.settings_scroll_grab = null;
-                    InputUI.settingsScrollbarMove(self, value.button.y);
-                    return;
-                }
-                if (button == .left and self.color_drag != null) {
-                    const channel = self.color_drag.?;
-                    self.color_drag = null;
-                    try InputUI.colorPoint(self, channel, value.button.x);
-                    return;
-                }
-                if (button == .left and self.scrolling != null) {
-                    defer self.scrolling = null;
-                    try self.scrollPoint(value.button.y);
-                    return;
-                }
-                if (button == .left and self.consume_left_release) {
-                    self.consume_left_release = false;
-                    return;
-                }
-                if (button == .left and self.selecting != null) {
-                    const p = self.selecting.?.pane;
-                    self.selecting = null;
-                    try self.selectPoint(p, value.button.x, value.button.y, .extend, true);
-                    return;
-                }
-                if (self.capture != null) try self.pointerRelease(button, value.button.x, value.button.y, sdl_input.semanticModifiers(c.SDL_GetModState()));
-                if (button == .left) self.drag = .none;
+                try self.pointerUp(value.button.x, value.button.y, button, sdl_input.semanticModifiers(c.SDL_GetModState()));
             },
-            c.SDL_EVENT_MOUSE_MOTION => {
-                if (self.settings_scroll_grab != null) {
-                    InputUI.settingsScrollbarMove(self, value.motion.y);
-                } else if (self.color_drag) |channel| {
-                    try InputUI.colorPoint(self, channel, value.motion.x);
-                } else if (self.scrolling != null) {
-                    try self.scrollPoint(value.motion.y);
-                } else if (self.selecting) |*dragging| {
-                    dragging.x = value.motion.x;
-                    dragging.y = value.motion.y;
-                    try self.selectPoint(dragging.pane, dragging.x, dragging.y, .extend, true);
-                    self.selectionEdge();
-                } else if (self.capture) |*held| {
-                    const point = self.pointerLocation(held.pane, value.motion.x, value.motion.y, true) orelse held.last;
-                    try held.pane.submit(.{ .input = point.event(.move, .none, sdl_input.semanticModifiers(c.SDL_GetModState()), held.buttons) });
-                    held.last = point;
-                } else if (self.drag == .divider) {
-                    self.tab().tree.drag(self.drag.divider, value.motion.x, value.motion.y);
-                } else if (self.drag == .tab) {
-                    self.moveTab(self.drag.tab.move(value.motion.x, self.headerTabs(self.width)));
-                } else if (self.palette != null) {
-                    try self.paletteHover(value.motion.x, value.motion.y);
-                } else if (self.settings_editor == null and self.rename_editor == null) {
-                    if (self.pointerPane(value.motion.x, value.motion.y)) |slot| {
-                        const p = self.tab().panes[slot].?;
-                        const state = p.snapshot().interaction orelse return;
-                        if (state.mouse_tracking != .any_event) return;
-                        const frame = p.canvas.frame() orelse return;
-                        if (frame.history_offset != 0) return;
-                        const point = self.pointerLocation(p, value.motion.x, value.motion.y, false) orelse return;
-                        try p.submit(.{ .input = point.event(.move, .none, sdl_input.semanticModifiers(c.SDL_GetModState()), 0) });
-                    }
-                }
-            },
+            c.SDL_EVENT_MOUSE_MOTION => try self.pointerMotion(value.motion.x, value.motion.y, sdl_input.semanticModifiers(c.SDL_GetModState())),
             c.SDL_EVENT_DROP_FILE, c.SDL_EVENT_DROP_TEXT => {
                 if (value.drop.windowID != c.SDL_GetWindowID(self.window)) return;
                 try self.drop(value.drop.data, value.type == c.SDL_EVENT_DROP_FILE);
             },
-            c.SDL_EVENT_MOUSE_WHEEL => if (self.rename_editor == null) try self.pointerWheel(value.wheel),
+            c.SDL_EVENT_MOUSE_WHEEL => try self.pointerWheel(sdl_input.scroll(value.wheel, c.SDL_GetModState())),
             c.SDL_EVENT_WINDOW_HIDDEN => {
                 self.window_visibility |= c.SDL_WINDOW_HIDDEN;
                 self.syncVisible();
@@ -1700,6 +1643,71 @@ pub const App = struct {
             else => {},
         }
     }
+    // Actual shared application gesture dispatch; host facts only.
+    fn pointerUp(self: *App, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !void {
+        if (button == .left and self.settings_scroll_grab != null) {
+            defer self.settings_scroll_grab = null;
+            InputUI.settingsScrollbarMove(self, y);
+            return;
+        }
+        if (button == .left and self.color_drag != null) {
+            const channel = self.color_drag.?;
+            self.color_drag = null;
+            try InputUI.colorPoint(self, channel, x);
+            return;
+        }
+        if (button == .left and self.scrolling != null) {
+            defer self.scrolling = null;
+            try self.scrollPoint(y);
+            return;
+        }
+        if (button == .left and self.consume_left_release) {
+            self.consume_left_release = false;
+            return;
+        }
+        if (button == .left and self.selecting != null) {
+            const p = self.selecting.?.pane;
+            self.selecting = null;
+            try self.selectPoint(p, x, y, .extend, true);
+            return;
+        }
+        if (self.capture != null) try self.pointerRelease(button, x, y, mods);
+        if (button == .left) self.drag = .none;
+    }
+
+    fn pointerMotion(self: *App, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
+        if (self.settings_scroll_grab != null) {
+            InputUI.settingsScrollbarMove(self, y);
+        } else if (self.color_drag) |channel| {
+            try InputUI.colorPoint(self, channel, x);
+        } else if (self.scrolling != null) {
+            try self.scrollPoint(y);
+        } else if (self.selecting) |*dragging| {
+            dragging.x = x;
+            dragging.y = y;
+            try self.selectPoint(dragging.pane, dragging.x, dragging.y, .extend, true);
+            self.selectionEdge();
+        } else if (self.capture) |held| {
+            try PointerCapture.motion(&self.capture, self.pointerLocation(held.target, x, y, true), mods);
+        } else if (self.drag == .divider) {
+            self.tab().tree.drag(self.drag.divider, x, y);
+        } else if (self.drag == .tab) {
+            self.moveTab(self.drag.tab.move(x, self.headerTabs(self.width)));
+        } else if (self.palette != null) {
+            try self.paletteHover(x, y);
+        } else if (self.settings_editor == null and self.rename_editor == null) {
+            if (self.pointerPane(x, y)) |slot| {
+                const p = self.tab().panes[slot].?;
+                const state = p.snapshot().interaction orelse return;
+                if (state.mouse_tracking != .any_event) return;
+                const frame = p.canvas.frame() orelse return;
+                if (frame.history_offset != 0) return;
+                const point = self.pointerLocation(p, x, y, false) orelse return;
+                try p.submit(.{ .input = point.event(.move, .none, mods, 0) });
+            }
+        }
+    }
+
     fn pointerDown(self: *App, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier, clicks: u8) !void {
         if (self.rename_editor != null) {
             if (button == .left and (try self.renameField()).contains(x, y)) return self.renameClick(x, clicks, mods.shift);
@@ -1713,8 +1721,8 @@ pub const App = struct {
         }
         if (self.selecting != null or self.scrolling != null) return;
         if (self.capture) |held| {
-            const point = self.pointerLocation(held.pane, x, y, true) orelse held.last;
-            return self.pointerPress(held.pane, point, button, mods);
+            const point = self.pointerLocation(held.target, x, y, true) orelse held.last;
+            return self.pointerPress(held.target, point, button, mods);
         }
         if (self.chooser != null) {
             if (button == .left) try self.chooserClick(x, y);
@@ -2129,48 +2137,44 @@ pub const App = struct {
         };
         return null;
     }
-    // SDL automatically captures held button gestures; this state binds their semantic owner.
+    // Host retains the implicit physical grab; shared capture binds
+    // the original terminal owner and immutable frame coordinate facts.
     fn pointerPress(self: *App, p: *Pane, point: pointer.Location, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !void {
-        const bit = pointer.buttonBit(button);
-        const before: u8 = if (self.capture) |held| held.buttons else 0;
-        if (before & bit != 0) return;
-        const after = before | bit;
-        try p.submit(.{ .input = point.event(.press, button, mods, after) });
-        self.capture = .{ .pane = p, .buttons = after, .last = point };
+        try PointerCapture.press(&self.capture, p, point, button, mods);
     }
     fn pointerRelease(self: *App, button: vt.Terminal.MouseButton, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
         const held = self.capture orelse return;
-        const bit = pointer.buttonBit(button);
-        if (held.buttons & bit == 0) return;
-        const point = self.pointerLocation(held.pane, x, y, true) orelse held.last;
-        const after = held.buttons & ~bit;
-        held.pane.submit(.{ .input = point.event(.release, button, mods, after) }) catch |failure| {
-            if (failure != error.TerminalStopped) return failure;
-        };
-        self.capture = if (after == 0) null else .{ .pane = held.pane, .buttons = after, .last = point };
+        try PointerCapture.release(&self.capture, self.pointerLocation(held.target, x, y, true), button, mods);
     }
     fn finishPointer(self: *App) !void {
-        for ([_]vt.Terminal.MouseButton{ .left, .middle, .right }) |button|
-            try self.pointerRelease(button, -std.math.inf(f32), -std.math.inf(f32), .{});
+        try PointerCapture.finish(&self.capture);
     }
     /// Route wheel input to the current modal, page or terminal owner.
-    pub fn pointerWheel(self: *App, wheel: c.SDL_MouseWheelEvent) !void {
+    pub fn pointerWheel(self: *App, wheel: pointer.Scroll) !void {
+        if (!std.math.isFinite(wheel.units) or !std.math.isFinite(wheel.x) or !std.math.isFinite(wheel.y)) return;
+        const delta = wheel.detents();
+        if (self.rename_editor != null) {
+            self.wheel.reset();
+            return;
+        }
         if (self.chooser) |chooser| {
-            if (std.math.isFinite(wheel.y)) chooser.list.scroll(@intFromFloat(std.math.clamp(-wheel.y * 3, -256, 256)), chooser.result_count, self.chooserVisible());
+            self.wheel.reset();
+            if (std.math.isFinite(delta)) chooser.list.scroll(@intFromFloat(std.math.clamp(-delta * 3, -256, 256)), chooser.result_count, self.chooserVisible());
             return;
         }
         if (self.settings_editor) |*editor| {
-            if (!std.math.isFinite(wheel.y)) return;
+            self.wheel.reset();
+            if (!std.math.isFinite(delta)) return;
             if (editor.editing) |target| {
-                if (settings.choiceCount(target, self.settingsConfiguration()) != 0 and InputUI.settingsDropdown(self).rect.contains(wheel.mouse_x, wheel.mouse_y)) {
-                    const offset: i32 = @intFromFloat(std.math.clamp(-wheel.y * 3, -256, 256));
+                if (settings.choiceCount(target, self.settingsConfiguration()) != 0 and InputUI.settingsDropdown(self).rect.contains(wheel.x, wheel.y)) {
+                    const offset: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
                     editor.choice_list.scroll(offset, settings.choiceCount(target, self.settingsConfiguration()), InputUI.settingsDropdown(self).rows.visible());
                     try editor.selectChoice(self.settingsConfiguration(), editor.choice_list.selected);
                     return;
                 }
             }
             if (InputUI.settingsFormView(self)) |view| {
-                if (view.bounds.contains(wheel.mouse_x, wheel.mouse_y)) InputUI.settingsScrollBy(self, -wheel.y * 48);
+                if (view.bounds.contains(wheel.x, wheel.y)) InputUI.settingsScrollBy(self, -delta * 48);
                 return;
             }
             if (editor.editing != null) return;
@@ -2178,43 +2182,36 @@ pub const App = struct {
             var filtered: [settings.row_limit]u16 = undefined;
             const count = try settings.rows(self.settingsConfiguration(), &rows);
             const visible = editor.indices(rows[0..count], &filtered);
-            const offset: i32 = @intFromFloat(std.math.clamp(-wheel.y * 3, -256, 256));
+            const offset: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
             editor.list.scroll(offset, visible, InputUI.settingsVisible(self));
             editor.content_focus = true;
             return;
         }
         if (self.palette) |*palette| {
-            if (!std.math.isFinite(wheel.y)) return;
+            self.wheel.reset();
+            if (!std.math.isFinite(delta)) return;
             var matches: [palette_limit]usize = undefined;
             const count = try palette.indices(self.configuration, &matches);
-            const delta: i32 = @intFromFloat(std.math.clamp(-wheel.y * 3, -256, 256));
-            palette.list.scroll(delta, count, self.paletteRows());
+            const amount: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
+            palette.list.scroll(amount, count, self.paletteRows());
             return;
         }
-        if (self.pane().finder != null) return;
-        const slot = self.pointerPane(wheel.mouse_x, wheel.mouse_y) orelse return;
-        const p = self.tab().panes[slot].?;
-        const frame = p.canvas.frame() orelse return;
-        const mods = sdl_input.semanticModifiers(c.SDL_GetModState());
-        const route = pointer.wheelRoute(frame.history_offset != 0, mods.shift, p.snapshot().interaction, frame.alternate_screen);
-        const steps = p.wheel.consume(wheel.y * @as(f32, if (wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) -1 else 1), route);
-        if (steps == 0) return;
-        switch (route) {
-            .history => try p.submit(.{ .scroll = steps }),
-            .terminal => {
-                const point = self.pointerLocation(p, wheel.mouse_x, wheel.mouse_y, false) orelse return;
-                const button: vt.Terminal.MouseButton = if (steps > 0) .wheel_up else .wheel_down;
-                for (0..@abs(steps)) |_| try p.submit(.{ .input = point.event(.wheel, button, mods, if (self.capture) |held| if (held.pane == p) held.buttons else 0 else 0) });
-            },
-            .alternate => {
-                const key: vt.Terminal.Key = .{ .named = if (steps > 0) .up else .down };
-                for (0..@abs(steps)) |_| {
-                    try p.submit(.{ .input = .{ .key = .{ .key = key, .action = .press } } });
-                    try p.submit(.{ .input = .{ .key = .{ .key = key, .action = .release } } });
-                }
-            },
-            .wait, .ignore => {},
+        if (self.pane().finder != null) {
+            self.wheel.reset();
+            return;
         }
+        const slot = self.pointerPane(wheel.x, wheel.y) orelse {
+            self.wheel.reset();
+            return;
+        };
+        const p = self.tab().panes[slot].?;
+        const frame = p.canvas.frame() orelse {
+            self.wheel.reset();
+            return;
+        };
+        const route = pointer.wheelRoute(frame.history_offset != 0, wheel.mods.shift, p.snapshot().interaction, frame.alternate_screen);
+        const point = if (route == .terminal) self.pointerLocation(p, wheel.x, wheel.y, false) else null;
+        try self.wheel.deliver(p, wheel.units, route, point, wheel.mods, if (self.capture) |held| if (held.target == p) held.buttons else 0 else 0);
     }
     fn paletteRows(self: *const App) usize {
         if (self.palette.?.profile) return @min(self.menuProfileCount() + 2, @max(1, @as(usize, @intFromFloat(@floor(@max(0, self.height - self.headerHeight() - 148) / 44)))));
@@ -2513,6 +2510,7 @@ pub const App = struct {
             self.hover_point = null;
         }
         if (event_value.type == c.SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+            self.wheel.reset();
             self.hover_point = null;
             self.hover_divider = null;
             try self.setPointer(null);
@@ -2993,21 +2991,10 @@ fn terminalContent(rect: layout.Rect, closed: bool) c.SDL_FRect {
     }
     return content;
 }
-// Split sub-cell slack evenly around the accepted frame; the pane remains resize authority.
-// Align absolute origins to physical pixels.
+// Incumbent SDL rectangle vocabulary stops at this conversion.
 fn terminalPlacement(available: c.SDL_FRect, surface: commands.Size, scale: f32) c.SDL_FRect {
-    const width = @min(available.w, @as(f32, @floatFromInt(surface.width)) / scale);
-    const height = @min(available.h, @as(f32, @floatFromInt(surface.height)) / scale);
-    // Subtract extents before adding the origin. An oversized stale frame
-    // has zero slack; (origin + extent) - extent can round below origin.
-    const slack_x = available.w - width;
-    const slack_y = available.h - height;
-    return .{
-        .x = std.math.clamp(@round((available.x + slack_x / 2) * scale) / scale, available.x, available.x + slack_x),
-        .y = std.math.clamp(@round((available.y + slack_y / 2) * scale) / scale, available.y, available.y + slack_y),
-        .w = width,
-        .h = height,
-    };
+    const placed = pointer.placement(.{ .x = available.x, .y = available.y, .width = available.w, .height = available.h }, surface, scale);
+    return .{ .x = placed.x, .y = placed.y, .w = placed.width, .h = placed.height };
 }
 fn physicalSurface(rect: layout.Rect, scale: f32) commands.Size {
     const content = paneContent(rect);
@@ -3609,7 +3596,7 @@ test "SDL composition stays local, uses its caret area and clears before pane in
     try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
     const point: pointer.Location = .{ .row = 1, .col = 2, .pixel_x = 20, .pixel_y = 20 };
     try app.pointerPress(&p, point, .left, .{});
-    try std.testing.expect(app.capture.?.pane == &p);
+    try std.testing.expect(app.capture.?.target == &p);
     try app.pointerRelease(.right, 0, 0, .{});
     try std.testing.expectEqual(@as(u8, 1), app.capture.?.buttons);
     event_value.common = .{ .type = c.SDL_EVENT_WINDOW_FOCUS_LOST, .reserved = 0, .timestamp = 300 };

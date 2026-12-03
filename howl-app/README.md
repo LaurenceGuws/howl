@@ -55,6 +55,24 @@ repeats/releases across focus changes. Programs requesting Kitty report-all get
 plain-letter press/repeat/release with owned SDL committed text; ordinary shell
 and IME text keep their text-input path.
 
+Pointer capture retains the original pane through a physical button
+chord, including motion across pane boundaries. Captured coordinates
+clamp to its accepted visible lattice, with the last admitted point
+used when geometry disappears. Unclaimed releases do not enter a
+terminal. Focus retirement releases held buttons. The shared wheel
+owner accumulates normalized 120-unit detents (at most 16 whole steps
+per admission), dropping residue when target or routing policy changes.
+The incumbent normalizes flipped wheel direction once for both UI and
+terminal routes. Wattle's independently qualified adapter prefers
+value120, then discrete, then continuous axis facts within a completed
+vertical frame; continuous uses 10 logical units per detent, matching
+the incumbent Wayland conversion. Source changes, vertical stop and
+pointer occurrence retirement reset wheel residue. Axis dispatch occurs
+at frame end using reception-time position and modifiers. Horizontal
+scroll and extra mouse buttons remain outside the existing semantic
+vocabulary. The bounded private two-pane witness is not the complete
+replacement host or qualification of arbitrary mixed gesture frames.
+
 Cursor shapes follow application DECSCUSR requests: block, bar and underline.
 Appearance → “Cursor blink” selects Off (the conservative default), Application
 (follow the program's blink intent) or Always (blink any visible cursor).

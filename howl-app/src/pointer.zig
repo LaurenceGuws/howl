@@ -18,18 +18,37 @@ pub fn wheelRoute(history: bool, shift: bool, state: ?VT.InteractionState, alter
 
 /// Fractional deltas remain local and bounded; changing ownership/policy drops the remainder.
 pub const Wheel = struct {
-    remainder: f32 = 0,
+    remainder: f64 = 0, // units of 1/120 detent
     route: WheelRoute = .ignore,
 
-    /// Produces at most sixteen whole steps and retains only their fractional residue.
+    /// Convert incumbent normalized detents to the exact common unit.
     pub fn consume(self: *Wheel, delta: f32, route: WheelRoute) i32 {
+        return self.consumeUnits(@as(f64, delta) * 120, route);
+    }
+
+    /// Produces at most sixteen whole steps, retaining fractional units.
+    /// Integral value120 inputs never accumulate floating-point error.
+    pub fn consumeUnits(self: *Wheel, units: f64, route: WheelRoute) i32 {
         if (route != self.route) self.remainder = 0;
         self.route = route;
-        if (!std.math.isFinite(delta) or route == .ignore or route == .wait) return 0;
-        const sum = std.math.clamp(self.remainder + delta * @as(f32, if (route == .history) 3 else 1), -16, 16);
-        const whole: i32 = @intFromFloat(@trunc(sum));
-        self.remainder = sum - @as(f32, @floatFromInt(whole));
+        if (!std.math.isFinite(units) or route == .ignore or route == .wait) return 0;
+        const sum = std.math.clamp(self.remainder + units * @as(f64, if (route == .history) 3 else 1), -1920, 1920);
+        const whole: i32 = @intFromFloat(@trunc(sum / 120));
+        self.remainder = sum - @as(f64, @floatFromInt(whole)) * 120;
         return whole;
+    }
+};
+
+/// Surface-local scroll fact in detent/120 units, positive is up.
+pub const Scroll = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    units: f64 = 0,
+    mods: VT.InputModifier = .{},
+
+    /// UI list/form scrolling uses the existing normalized convention.
+    pub fn detents(self: Scroll) f32 {
+        return @floatCast(std.math.clamp(self.units / 120, -1.0e9, 1.0e9));
     }
 };
 
@@ -55,9 +74,26 @@ pub const Location = struct {
     }
 };
 
+/// Center the accepted lattice in its available pane, with absolute
+/// origins aligned to physical pixels and oversized cuts clipped.
+pub fn placement(available: layout.Rect, surface: commands.Size, scale: f32) layout.Rect {
+    const width = @min(available.width, @as(f32, @floatFromInt(surface.width)) / scale);
+    const height = @min(available.height, @as(f32, @floatFromInt(surface.height)) / scale);
+    // Subtract extents before adding the origin. An oversized stale frame
+    // has zero slack; (origin + extent) - extent can round below origin.
+    const slack_x = available.width - width;
+    const slack_y = available.height - height;
+    return .{
+        .x = std.math.clamp(@round((available.x + slack_x / 2) * scale) / scale, available.x, available.x + slack_x),
+        .y = std.math.clamp(@round((available.y + slack_y / 2) * scale) / scale, available.y, available.y + slack_y),
+        .width = width,
+        .height = height,
+    };
+}
 /// Maps only the visible accepted lattice; captured drags clamp to its clipped surface.
 pub fn locate(rect: layout.Rect, scale: f32, cell: commands.Size, surface: commands.Size, x: f32, y: f32, captured: bool) ?Location {
     if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(scale) or scale <= 0 or
+        !std.math.isFinite(rect.x) or !std.math.isFinite(rect.y) or !std.math.isFinite(rect.width) or !std.math.isFinite(rect.height) or
         cell.width == 0 or cell.height == 0 or surface.width == 0 or surface.height == 0) return null;
     const width = @min(@as(f64, @floatFromInt(surface.width)), @floor(@as(f64, rect.width) * scale));
     const height = @min(@as(f64, @floatFromInt(surface.height)), @floor(@as(f64, rect.height) * scale));
@@ -81,6 +117,104 @@ pub fn buttonBit(button: VT.MouseButton) u8 {
         .middle => 2,
         .right => 4,
         else => 0,
+    };
+}
+
+/// Logical pointer capture owns one exact target until all admitted
+/// buttons release. The target supplies submit(Task); the host owns
+/// its lifetime and maps surface coordinates through the accepted frame.
+pub fn Capture(comptime Target: type) type {
+    return struct {
+        const Self = @This();
+        target: *Target,
+        buttons: u8,
+        last: Location,
+
+        /// A chord never changes target. Unsupported and duplicate
+        /// buttons have no effect; submit failure leaves state intact.
+        pub fn press(state: *?Self, target: *Target, point: Location, button: VT.MouseButton, mods: VT.InputModifier) !void {
+            const bit = buttonBit(button);
+            if (bit == 0) return;
+            const prior = state.* orelse Self{ .target = target, .buttons = 0, .last = point };
+            if (prior.target != target) return error.CaptureTarget;
+            if (prior.buttons & bit != 0) return;
+            const after = prior.buttons | bit;
+            try target.submit(.{ .input = point.event(.press, button, mods, after) });
+            state.* = .{ .target = target, .buttons = after, .last = point };
+        }
+
+        /// Route motion to the held owner, including a last-point fallback
+        /// when the visible lattice is no longer available.
+        pub fn motion(state: *?Self, point: ?Location, mods: VT.InputModifier) !void {
+            const held = if (state.*) |*value| value else return;
+            const at = point orelse held.last;
+            try held.target.submit(.{ .input = at.event(.move, .none, mods, held.buttons) });
+            held.last = at;
+        }
+
+        /// Unclaimed releases are ignored. A stopped worker no longer
+        /// owns any protocol effects, so its button may retire locally.
+        pub fn release(state: *?Self, point: ?Location, button: VT.MouseButton, mods: VT.InputModifier) !void {
+            const held = state.* orelse return;
+            const bit = buttonBit(button);
+            if (held.buttons & bit == 0) return;
+            const at = point orelse held.last;
+            const after = held.buttons & ~bit;
+            held.target.submit(.{ .input = at.event(.release, button, mods, after) }) catch |failure| {
+                if (failure != error.TerminalStopped) return failure;
+            };
+            state.* = if (after == 0) null else .{ .target = held.target, .buttons = after, .last = at };
+        }
+
+        /// Retire in stable left/middle/right order using the last
+        /// accepted point. No new press or target is fabricated.
+        pub fn finish(state: *?Self) !void {
+            for ([_]VT.MouseButton{ .left, .middle, .right }) |button| try release(state, null, button, .{});
+        }
+    };
+}
+
+/// One shared wheel owner; target/policy change retires fractional
+/// residue. Submit follows the existing bounded queue contract.
+pub fn WheelOwner(comptime Target: type) type {
+    return struct {
+        const Self = @This();
+        target: ?*Target = null,
+        wheel: Wheel = .{},
+
+        /// Retire the logical scroll sequence before leaving its owner.
+        pub fn reset(self: *Self) void {
+            self.* = .{};
+        }
+
+        /// Route normalized units through the canonical terminal encoder
+        /// or worker history operation. No backend-specific key bytes.
+        pub fn deliver(self: *Self, target: *Target, units: f64, route: WheelRoute, point: ?Location, mods: VT.InputModifier, buttons: u8) !void {
+            if (self.target != target) self.reset();
+            self.target = target;
+            if (route == .terminal and point == null) {
+                self.reset();
+                return;
+            }
+            const steps = self.wheel.consumeUnits(units, route);
+            if (steps == 0) return;
+            switch (route) {
+                .history => try target.submit(.{ .scroll = steps }),
+                .terminal => {
+                    const at = point orelse return error.PointerLocation;
+                    const button: VT.MouseButton = if (steps > 0) .wheel_up else .wheel_down;
+                    for (0..@abs(steps)) |_| try target.submit(.{ .input = at.event(.wheel, button, mods, buttons) });
+                },
+                .alternate => {
+                    const key: VT.Key = .{ .named = if (steps > 0) .up else .down };
+                    for (0..@abs(steps)) |_| {
+                        try target.submit(.{ .input = .{ .key = .{ .key = key, .action = .press } } });
+                        try target.submit(.{ .input = .{ .key = .{ .key = key, .action = .release } } });
+                    }
+                },
+                .wait, .ignore => {},
+            }
+        }
     };
 }
 
@@ -148,4 +282,91 @@ test "Shift wheel routed to application preserves canonical SGR modifier bytes" 
         defer encoded.deinit();
         try std.testing.expectEqualStrings(expected, encoded.bytes);
     }
+}
+
+test "capture target and failed submission preserve exact owned button state" {
+    const Task = @import("terminal.zig").Task;
+    const Target = struct {
+        count: usize = 0,
+        last: ?Task = null,
+        failure: ?error{ InputQueueFull, TerminalStopped } = null,
+        /// Record the admitted task or refuse without changing the receipt.
+        pub fn submit(self: *@This(), task: Task) !void {
+            if (self.failure) |err| return err;
+            self.count += 1;
+            self.last = task;
+        }
+    };
+    const C = Capture(Target);
+    var a: Target = .{};
+    var b: Target = .{};
+    var captured: ?C = null;
+    const p: Location = .{ .row = 1, .col = 2, .pixel_x = 20, .pixel_y = 20 };
+    const q: Location = .{ .row = 2, .col = 3, .pixel_x = 30, .pixel_y = 40 };
+    try C.press(&captured, &a, p, .wheel_up, .{});
+    try std.testing.expect(captured == null);
+    try C.press(&captured, &a, p, .left, .{});
+    try C.press(&captured, &a, p, .left, .{});
+    try std.testing.expectError(error.CaptureTarget, C.press(&captured, &b, p, .right, .{}));
+    try std.testing.expectEqual(@as(usize, 1), a.count);
+    try std.testing.expectEqual(@as(usize, 0), b.count);
+    a.failure = error.InputQueueFull;
+    try std.testing.expectError(error.InputQueueFull, C.press(&captured, &a, q, .right, .{}));
+    try std.testing.expectEqual(@as(u8, 1), captured.?.buttons);
+    try std.testing.expectEqual(p, captured.?.last);
+    a.failure = null;
+    try C.press(&captured, &a, q, .right, .{});
+    try C.motion(&captured, null, .{ .shift = true });
+    try std.testing.expectEqual(@as(u8, 5), a.last.?.input.mouse.buttons_down);
+    try std.testing.expectEqual(q.row, a.last.?.input.mouse.row);
+    try C.release(&captured, p, .middle, .{});
+    try std.testing.expectEqual(@as(u8, 5), captured.?.buttons);
+    try C.release(&captured, p, .left, .{});
+    try std.testing.expectEqual(@as(u8, 4), captured.?.buttons);
+    a.failure = error.InputQueueFull;
+    try std.testing.expectError(error.InputQueueFull, C.finish(&captured));
+    try std.testing.expectEqual(@as(u8, 4), captured.?.buttons);
+    a.failure = error.TerminalStopped;
+    try C.finish(&captured);
+    try std.testing.expect(captured == null);
+}
+
+test "integer value120 accumulation and target, policy and gesture retirement do not leak wheel residue" {
+    const Task = @import("terminal.zig").Task;
+    const Target = struct {
+        count: usize = 0,
+        last: ?Task = null,
+        /// Record the admitted task or refuse without changing the receipt.
+        pub fn submit(self: *@This(), task: Task) !void {
+            self.count += 1;
+            self.last = task;
+        }
+    };
+    var a: Target = .{};
+    var b: Target = .{};
+    var owner: WheelOwner(Target) = .{};
+    const p: Location = .{ .row = 1, .col = 2, .pixel_x = 20, .pixel_y = 20 };
+    for (0..119) |_| try owner.deliver(&a, 1, .terminal, p, .{}, 0);
+    try std.testing.expectEqual(@as(usize, 0), a.count);
+    try owner.deliver(&a, 1, .terminal, p, .{ .shift = true }, 1);
+    try std.testing.expectEqual(@as(usize, 1), a.count);
+    try std.testing.expectEqual(VT.MouseButton.wheel_up, a.last.?.input.mouse.button);
+    try std.testing.expect(a.last.?.input.mouse.mod.shift);
+    try owner.deliver(&a, 60, .terminal, p, .{}, 0);
+    try owner.deliver(&b, 60, .terminal, p, .{}, 0);
+    try owner.deliver(&a, 60, .terminal, p, .{}, 0);
+    try std.testing.expectEqual(@as(usize, 1), a.count);
+    try std.testing.expectEqual(@as(usize, 0), b.count);
+    try owner.deliver(&a, 40, .history, null, .{}, 0);
+    try std.testing.expectEqual(@as(i32, 1), a.last.?.scroll);
+    owner.reset();
+    try owner.deliver(&a, 60, .alternate, null, .{}, 0);
+    owner.reset();
+    try owner.deliver(&a, 60, .alternate, null, .{}, 0);
+    try std.testing.expectEqual(@as(usize, 2), a.count);
+    try owner.deliver(&a, 60, .alternate, null, .{}, 0);
+    try std.testing.expectEqual(@as(usize, 4), a.count);
+    try std.testing.expectEqual(VT.KeyAction.release, a.last.?.input.key.action);
+    try owner.deliver(&a, 120, .terminal, null, .{}, 0);
+    try std.testing.expect(owner.target == null);
 }
