@@ -11,6 +11,7 @@ const workspace = @import("workspace.zig");
 const fields = @import("field_policy.zig");
 const field_view = @import("field_presentation.zig");
 const widgets = @import("widgets.zig");
+const picker = @import("picker.zig");
 const ime = @import("wattle_ime.zig");
 const find = @import("find.zig");
 const terminal = @import("terminal.zig");
@@ -41,6 +42,7 @@ const Pane = Types.Pane;
 const Gestures = gestures.ForHost(App, Pane);
 const Work = workspace.ForHost(App, Types);
 const Fields = fields.ForHost(App, Types);
+const Menus = picker.ForHost(App);
 const ms = std.time.ns_per_ms;
 
 fn rgb(c: Color) render.Rgb {
@@ -71,6 +73,7 @@ fn painter(renderer: *render.Renderer, fonts: *const fonts_module.Fonts, scale: 
     return ui.Painter.initPath(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = fonts.paths[0], .fallbacks = fallbacks[0..count] });
 }
 const HeaderSink = struct {
+    app: *App,
     canvas: render.Canvas,
     painter: *ui.Painter,
     scale: f32,
@@ -90,6 +93,18 @@ const HeaderSink = struct {
         const child = try self.canvas.child(bounds);
         const y = r.y + @max(0, (r.height - 18) / 2);
         try self.painter.draw(child, bytes, rgb(c), x * self.scale - @as(f32, @floatFromInt(bounds.x)), y * self.scale - @as(f32, @floatFromInt(bounds.y)));
+    }
+    /// Draw the common square menu border.
+    pub fn outline(self: HeaderSink, rect: layout.Rect, color: Color) !void {
+        try self.canvas.roundedRect(physical(rect, self.scale), .{ .radius = 0, .stroke = self.scale, .color = rgb(color) });
+    }
+    /// Borrow the current retained label painter.
+    pub fn menuLabel(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32, color: Color) !void {
+        try self.label(bytes, rect, x, color, self.scale);
+    }
+    /// The exact same retained field painter as Rename and Find.
+    pub fn field(self: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
+        try self.app.drawField(self, rect, edit, bytes, placeholder, active);
     }
     /// Sample the shared icon vocabulary from Wattle's selected catalog.
     pub fn icon(self: HeaderSink, name: HeaderIcon, r: layout.Rect, c: Color) !void {
@@ -138,7 +153,7 @@ const HeaderCache = struct {
         // reason: Exact synchronous frame remains owned until end.
         errdefer drawing.abort() catch unreachable;
         try drawing.clear(rgb(picture.colors.title));
-        try Header.draw(HeaderSink{ .canvas = try drawing.canvas(), .painter = app.ui_painter, .scale = app.scale }, &picture);
+        try Header.draw(HeaderSink{ .app = app, .canvas = try drawing.canvas(), .painter = app.ui_painter, .scale = app.scale }, &picture);
         try drawing.end();
         self.width = w;
         self.height = h;
@@ -221,6 +236,7 @@ pub const App = struct {
     focused: bool = false,
     visibility_retry_pending: bool = false,
     rename_editor: ?Types.RenameEditor = null,
+    palette: ?picker.Picker = null,
     field_workspace: ?*field_view.Workspace = null,
     field_used: bool = false,
     field_epoch: u64 = 1,
@@ -428,8 +444,50 @@ pub const App = struct {
     /// Insert through the existing staged Find query policy.
     pub const findAppend = Fields.findAppend;
 
-    /// No other modal owners are admitted in this host slice.
-    pub fn closeOtherEditors(_: *App) void {}
+    /// Rename takes precedence over the other modal owner.
+    pub fn closeOtherEditors(self: *App) void {
+        self.clearPalette();
+    }
+
+    /// Shared picker policy.
+    pub const menuProfileCount = Menus.menuProfileCount;
+    /// Shared picker policy.
+    pub const menuProfile = Menus.menuProfile;
+    /// Shared picker policy.
+    pub const choosePalette = Menus.choosePalette;
+    /// Shared picker policy.
+    pub const paletteRows = Menus.paletteRows;
+    /// Shared picker policy.
+    pub const paletteRect = Menus.paletteRect;
+    /// Shared picker policy.
+    pub const paletteField = Menus.paletteField;
+    /// Shared picker policy.
+    pub const paletteFilterRect = Menus.paletteFilterRect;
+    /// Shared picker policy.
+    pub const paletteStart = Menus.paletteStart;
+    /// Shared picker policy.
+    pub const paletteList = Menus.paletteList;
+    /// Shared picker policy.
+    pub const paletteRow = Menus.paletteRow;
+    /// Shared picker policy.
+    pub const paletteHover = Menus.paletteHover;
+    /// Shared picker policy.
+    pub const clearPalette = Menus.clearPalette;
+    /// Shared picker policy.
+    pub const closePalette = Menus.closePalette;
+    /// Shared picker policy.
+    pub const paletteNavigate = Menus.paletteNavigate;
+    /// Shared picker policy.
+    pub const paletteReconcile = Menus.paletteReconcile;
+    /// Shared picker policy.
+    pub const paletteScroll = Menus.paletteScroll;
+    /// Shared picker policy.
+    pub const paletteClick = Menus.paletteClick;
+
+    /// Check hover against the exact shared control geometry.
+    pub fn isHovered(self: *const App, rect: layout.Rect) bool {
+        return if (self.hover_point) |point| rect.contains(point.x, point.y) else false;
+    }
 
     /// Immediately retire logical provider authority. The exact wire
     /// field is disabled after draining already queued provider facts.
@@ -449,7 +507,7 @@ pub const App = struct {
 
     fn overlay(self: *const App) bool {
         return self.workspace.tab_count != 0 and
-            (self.rename_editor != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
+            (self.rename_editor != null or self.palette != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
     }
 
     fn localFieldChange(self: *App) void {
@@ -471,9 +529,12 @@ pub const App = struct {
         self.field_workspace = null;
     }
 
-    /// Explicit refusal until palette presentation is ready.
-    pub fn openPalette(_: *App, _: bool) !void {
-        return error.OverlayUnavailable;
+    /// Open or toggle the actual application menu.
+    pub fn openPalette(self: *App, profile: bool) !void {
+        if (self.palette) |current| if (current.profile == profile) return self.closePalette();
+        try self.loseKeyboard();
+        self.clearRename();
+        self.palette = .{ .profile = profile };
     }
     /// Explicit refusal until Settings presentation is ready.
     pub fn toggleSettings(_: *App) !void {
@@ -502,16 +563,22 @@ pub const App = struct {
         self.setNotice(@errorName(failure));
     }
 
-    fn dispatch(self: *App, action: bindings_module.Target) !void {
+    /// Dispatch the exact common command registry target.
+    pub fn dispatch(self: *App, action: bindings_module.Target) !void {
         if (!self.targetEnabled(action)) return;
         self.notice_len = 0;
         if (!(action == .action and action.action == .rename_tab)) try self.finishRename(false);
+        if (self.palette != null and !(action == .action and
+            (action.action == .open_command_palette or action.action == .open_profile_menu))) try self.closePalette();
         if (try self.dispatchCommon(action)) return;
         switch (action) {
             .action => |a| switch (a) {
                 .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
                 .new_window => return error.NewWindowUnavailable,
                 .rename_tab => try self.beginRename(),
+                .open_command_palette => try self.openPalette(false),
+                .open_profile_menu => try self.openPalette(true),
+                .open_settings => try self.toggleSettings(),
                 else => return error.OverlayUnavailable,
             },
             .paste_clipboard, .copy_selection => return error.ClipboardUnavailable,
@@ -558,6 +625,17 @@ pub const App = struct {
             if (named == .escape) return self.finishRename(false);
             if (named == .enter) return self.finishRename(true);
             if (try editField(&editor.edit, &editor.bytes, &editor.len, fact, bytes) != .ignored) self.localFieldChange();
+            return;
+        }
+        if (self.palette) |*value| {
+            if (try self.paletteNavigate(named, fact.transition.mods.effective)) {
+                try self.paletteReconcile();
+                return;
+            }
+            const result = try editField(&value.edit, &value.query, &value.len, fact, bytes);
+            if (result == .changed) value.reset();
+            if (result != .ignored) self.localFieldChange();
+            try self.paletteReconcile();
             return;
         }
         const p = self.pane();
@@ -610,6 +688,14 @@ pub const App = struct {
                 if (button == .left) self.consume_left_release = true;
                 return true;
             }
+        }
+        if (self.palette) |*value| {
+            if (button == .left) {
+                self.consume_left_release = true;
+                const rect = self.paletteField();
+                if (rect.contains(x, y)) try self.fieldHit(rect, &value.edit, value.query[0..value.len], x, mods.shift) else try self.paletteClick(x, y);
+            }
+            return true;
         }
         if (button != .left or self.capture != null or self.selecting != null or self.scrolling != null or self.drag != .none) return false;
         var places: [layout.pane_limit]layout.Placement = undefined;
@@ -670,6 +756,14 @@ pub const App = struct {
                     try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
                     changed = candidate.len != editor.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], editor.bytes[0..editor.len]) or !std.meta.eql(candidate.edit.editor, editor.edit.editor) or candidate.edit.affinity != editor.edit.affinity;
                     editor.* = candidate;
+                } else if (self.palette) |*value| {
+                    var candidate = value.*;
+                    const admitted = (try ime.applyEditor(held.field, tx, &candidate.edit, &candidate.query, &candidate.len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const query_changed = candidate.len != value.len or !std.mem.eql(u8, candidate.query[0..candidate.len], value.query[0..value.len]);
+                    changed = query_changed or !std.meta.eql(candidate.edit.editor, value.edit.editor) or candidate.edit.affinity != value.edit.affinity;
+                    if (query_changed) candidate.reset();
+                    value.* = candidate;
                 } else {
                     const p = self.pane();
                     const prior = p.finder.?;
@@ -753,7 +847,7 @@ pub const App = struct {
         if (try self.axes.observe(event)) |batch| {
             if (batch.reset_before) self.wheel.reset();
             for (batch.samples) |scroll| {
-                if (self.rename_editor != null) self.wheel.reset() else try self.wheelTerminal(scroll);
+                if (self.rename_editor != null) self.wheel.reset() else if (self.palette != null) try self.paletteScroll(scroll.detents()) else try self.wheelTerminal(scroll);
             }
             if (batch.reset_after) self.wheel.reset();
         }
@@ -769,6 +863,7 @@ pub const App = struct {
                 self.cancelPaneDrag();
                 self.wheel.reset();
                 self.hover_point = null;
+                if (self.palette) |*value| value.list.hovered = null;
                 self.chrome_pressed = .none;
                 self.window_grab = false;
                 self.consume_left_release = false;
@@ -778,6 +873,10 @@ pub const App = struct {
                 const y = mouse.logical(e.at.y);
                 self.hover_point = .{ .x = x, .y = y };
                 if (self.window_grab or self.chrome_pressed != .none) return;
+                if (self.palette != null) {
+                    try self.paletteHover(x, y);
+                    return;
+                }
                 if (self.rename_editor == null and !try self.moveGesture(x, y, mods)) try self.terminalMotion(x, y, mods);
             },
             .button => |b| {
@@ -949,7 +1048,7 @@ pub const App = struct {
         errdefer drawing.abort() catch unreachable;
         try drawing.clear(rgb(colors.window));
         const root = try drawing.canvas();
-        const sink = HeaderSink{ .canvas = root, .painter = self.ui_painter, .scale = self.scale };
+        const sink = HeaderSink{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         try self.header.draw(self, sink);
         self.cursor_deadline = null;
         self.painted_context = null;
@@ -985,7 +1084,7 @@ pub const App = struct {
             if (p.finder) |*editor| {
                 const field = gestures.findField(rect);
                 try sink.fill(field, colors.active);
-                const active = place.pane == self.tab().tree.active and self.rename_editor == null;
+                const active = place.pane == self.tab().tree.active and self.rename_editor == null and self.palette == null;
                 try self.drawField(sink, fields.findQuery(field), &editor.edit, editor.bytes[0..editor.len], "Find — type text", active);
                 var buffer: [128]u8 = undefined;
                 const info = fields.findInfo(field);
@@ -1014,6 +1113,7 @@ pub const App = struct {
         }
         if (self.rename_editor) |*editor|
             try self.drawField(sink, try self.renameField(), &editor.edit, editor.bytes[0..editor.len], "Automatic title", true);
+        if (self.palette != null) try Menus.drawPalette(self, sink);
         if (!self.field_used) self.retireWorkspace();
         try drawing.end();
     }

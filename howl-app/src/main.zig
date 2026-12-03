@@ -222,10 +222,47 @@ pub const App = struct {
     pub const resizePane = Gestures.resizePane;
     const Work = workspace.ForHost(@This(), Types);
     const Fields = @import("field_policy.zig").ForHost(@This(), Types);
+    const Menus = picker.ForHost(@This());
+    /// Shared picker policy.
+    pub const menuProfileCount = Menus.menuProfileCount;
+    /// Shared picker policy.
+    pub const menuProfile = Menus.menuProfile;
+    /// Shared picker policy.
+    pub const choosePalette = Menus.choosePalette;
+    /// Shared picker policy.
+    pub const paletteRows = Menus.paletteRows;
+    /// Shared picker policy.
+    pub const paletteRect = Menus.paletteRect;
+    /// Shared picker policy.
+    pub const paletteField = Menus.paletteField;
+    /// Shared picker policy.
+    pub const paletteFilterRect = Menus.paletteFilterRect;
+    /// Shared picker policy.
+    pub const paletteStart = Menus.paletteStart;
+    /// Shared picker policy.
+    pub const paletteList = Menus.paletteList;
+    /// Shared picker policy.
+    pub const paletteRow = Menus.paletteRow;
+    /// Shared picker policy.
+    pub const paletteHover = Menus.paletteHover;
+    /// Shared picker policy.
+    pub const clearPalette = Menus.clearPalette;
+    /// Shared picker policy.
+    pub const closePalette = Menus.closePalette;
+    /// Shared picker policy.
+    pub const paletteNavigate = Menus.paletteNavigate;
+    /// Shared picker policy.
+    pub const paletteReconcile = Menus.paletteReconcile;
+    /// Shared picker policy.
+    pub const paletteScroll = Menus.paletteScroll;
+    /// Shared picker policy.
+    pub const paletteClick = Menus.paletteClick;
+    const drawPickerListScroll = Menus.drawListScroll;
+    const drawPickerListRow = Menus.drawListRow;
 
     /// Rename takes precedence over the incumbent's other overlay owners.
     pub fn closeOtherEditors(self: *App) void {
-        self.palette = null;
+        self.clearPalette();
         self.closeSettings();
     }
 
@@ -433,12 +470,11 @@ pub const App = struct {
         if (self.settings_editor != null) self.closeSettings();
         if (self.palette) |current| {
             if (current.profile == profile) {
-                self.palette = null;
-                try self.gainKeyboard();
-                return;
+                return self.closePalette();
             }
         }
         try self.loseKeyboard();
+        self.clearPalette();
         self.palette = .{ .profile = profile };
     }
     /// Recover the actual worker or its presentation from the saved recipe.
@@ -447,7 +483,8 @@ pub const App = struct {
     pub const actionEnabled = Work.actionEnabled;
     /// Check contextual availability of a typed shortcut target.
     pub const targetEnabled = Work.targetEnabled;
-    fn dispatch(self: *App, target: keybindings.Target) !void {
+    /// Dispatch the exact shared command registry target.
+    pub fn dispatch(self: *App, target: keybindings.Target) !void {
         if (!self.targetEnabled(target)) return;
         self.notice_len = 0;
         if (!(target == .action and target.action == .rename_tab)) try self.finishRename(false);
@@ -458,8 +495,7 @@ pub const App = struct {
         if (self.palette != null and !(target == .action and
             (target.action == .open_command_palette or target.action == .open_profile_menu)))
         {
-            self.palette = null;
-            try self.gainKeyboard();
+            try self.closePalette();
         }
         if (try self.dispatchCommon(target)) return;
         switch (target) {
@@ -637,7 +673,7 @@ pub const App = struct {
             return;
         }
         try self.loseKeyboard();
-        self.palette = null;
+        self.clearPalette();
         self.settings_editor = .{};
         self.settings_scroll_offset = 0;
         self.settings_scroll_grab = null;
@@ -984,27 +1020,13 @@ pub const App = struct {
         if (active and self.focused and self.preedit.len == 0) try fill(self.renderer, .{ .x = inner.x + caret - scroll, .y = rect.y + 6, .width = 1, .height = @min(18, inner.height) }, colors.accent);
     }
 
-    /// Paint the search or chooser list scrollbar.
+    /// Paint the shared search or chooser list scrollbar.
     pub fn drawListScroll(self: *App, rows: widgets.Rows, first: usize, count: usize) !void {
-        const shown = @min(count, rows.visible());
-        if (count <= shown) return;
-        const colors = try self.uiPalette();
-        const height = @as(f32, @floatFromInt(rows.visible())) * rows.stride - rows.gap;
-        const thumb = @max(16, height * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(count)));
-        const offset = @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(count - shown));
-        const track: layout.Rect = .{ .x = rows.rect.x + rows.rect.width - 3, .y = rows.rect.y, .width = 3, .height = height };
-        const chip: layout.Rect = .{ .x = track.x, .y = track.y + (height - thumb) * offset, .width = 3, .height = thumb };
-        try fill(self.renderer, track, if (self.isHovered(track)) appearance.hover(colors.border) else colors.border);
-        try fill(self.renderer, chip, if (self.isHovered(chip)) appearance.hover(colors.muted) else colors.muted);
+        try self.drawPickerListScroll(HeaderSink{ .app = self }, rows, first, count);
     }
-    /// Paint selection and hover for a list-style row.
+    /// Paint shared selection and hover for a list-style row.
     pub fn drawListRow(self: *App, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
-        const colors = try self.uiPalette();
-        if (selected or hovered) {
-            const base = if (selected) colors.active else colors.idle;
-            try fill(self.renderer, rect, if (hovered) appearance.hover(base) else base);
-        }
-        if (selected and focused) try fill(self.renderer, .{ .x = rect.x, .y = rect.y + 4, .width = 2, .height = @max(1, rect.height - 8) }, colors.accent);
+        try self.drawPickerListRow(HeaderSink{ .app = self }, rect, selected, hovered, focused);
     }
     fn newWindow(self: *App) !void {
         // Linux fork/exec resolves this exact running image even after an on-disk upgrade.
@@ -1021,71 +1043,16 @@ pub const App = struct {
         }
         self.cancelPaneDrag();
     }
-    fn menuProfileCount(self: *const App) usize {
-        return @as(usize, self.configuration.profileCount()) + self.configuration.value.scanned_profiles.len;
-    }
-    fn menuProfile(self: *const App, index: usize) !config.Profile {
-        if (index < self.configuration.profileCount()) return self.configuration.profile(@intCast(index));
-        const offset = index - self.configuration.profileCount();
-        if (offset >= self.configuration.value.scanned_profiles.len) return error.InvalidDefaultProfile;
-        return self.configuration.value.scanned_profiles[offset].recipe;
-    }
-    fn choosePalette(self: *App, index: usize) !void {
-        if (!self.palette.?.profile) return self.dispatch(keybindings.definitions[index].target);
-        if (index >= self.menuProfileCount()) {
-            self.palette = null;
-            if (index == self.menuProfileCount()) return self.openPalette(false);
-            return self.toggleSettings();
+    fn paletteKey(self: *App, code: c.SDL_Keycode, mods: c.SDL_Keymod) !void {
+        const named = sdl_input.shortcutKey(code);
+        if (!try self.paletteNavigate(if (named) |k| if (k == .named) k.named else null else null, sdl_input.semanticModifiers(mods))) {
+            var event_value = std.mem.zeroes(c.SDL_KeyboardEvent);
+            event_value.key = code;
+            event_value.mod = mods;
+            const value = &self.palette.?;
+            if (try self.textKey(&value.edit, &value.query, &value.len, event_value)) value.reset();
         }
-        if (index >= self.configuration.profileCount()) {
-            const entry = self.configuration.value.scanned_profiles[index - self.configuration.profileCount()];
-            if (!entry.enabled or entry.stale) return error.InactiveScannedProfile;
-        }
-        const recipe = try self.menuProfile(index);
-        // Keep the overlay and original input owner intact if construction cannot commit.
-        try self.createTab(recipe, null);
-        self.palette = null;
-        try self.gainKeyboard();
-    }
-    fn paletteKey(self: *App, key: c.SDL_Keycode, mods: c.SDL_Keymod) !void {
-        var matches: [palette_limit]usize = undefined;
-        const count = try self.palette.?.indices(self.configuration, &matches);
-        switch (key) {
-            c.SDLK_ESCAPE => {
-                self.palette = null;
-                try self.gainKeyboard();
-            },
-            c.SDLK_UP => if (count != 0) {
-                self.palette.?.list.selected -|= 1;
-            },
-            c.SDLK_DOWN => if (count != 0) {
-                self.palette.?.list.selected = @min(count - 1, self.palette.?.list.selected + 1);
-            },
-            c.SDLK_PAGEUP, c.SDLK_PAGEDOWN => if (count != 0) {
-                const delta = self.paletteRows();
-                const selected = &self.palette.?.list.selected;
-                selected.* = if (key == c.SDLK_PAGEUP) selected.* -| delta else @min(count - 1, selected.* + delta);
-            },
-            c.SDLK_HOME, c.SDLK_END => if (mods & c.SDL_KMOD_CTRL != 0) {
-                self.palette.?.list.selected = if (key == c.SDLK_HOME) 0 else count -| 1;
-            } else {
-                try self.palette.?.edit.editor.jump(self.palette.?.query[0..self.palette.?.len], if (key == c.SDLK_HOME) 0 else self.palette.?.len, mods & c.SDL_KMOD_SHIFT != 0);
-            },
-            c.SDLK_TAB => self.palette.?.cycle(mods & c.SDL_KMOD_SHIFT != 0),
-
-            c.SDLK_RETURN => if (count != 0) try self.choosePalette(matches[@min(self.palette.?.list.selected, count - 1)]),
-            else => {
-                var event_value = std.mem.zeroes(c.SDL_KeyboardEvent);
-                event_value.key = key;
-                event_value.mod = mods;
-                const p = &self.palette.?;
-                if (try self.textKey(&p.edit, &p.query, &p.len, event_value)) p.reset();
-            },
-        }
-        if (self.palette) |*p| {
-            p.list.hovered = null;
-            p.list.reveal(try p.indices(self.configuration, &matches), self.paletteRows());
-        }
+        try self.paletteReconcile();
     }
     /// Admit a canonical worker Find request.
     pub const findRequest = Fields.findRequest;
@@ -1316,28 +1283,9 @@ pub const App = struct {
             return;
         }
         if (self.palette != null) {
-            if (button != .left) return;
-            var matches: [palette_limit]usize = undefined;
-            const count = try self.palette.?.indices(self.configuration, &matches);
-            const box = self.paletteRect();
-            if (!box.contains(x, y)) {
-                self.palette = null;
-                try self.gainKeyboard();
-            } else {
-                if (self.palette.?.profile) for (0..picker.labels.len) |index| {
-                    if (self.paletteFilterRect(index).contains(x, y)) {
-                        self.palette.?.filter = @fromBackingInt(@intCast(index));
-                        self.palette.?.reset();
-                        return;
-                    }
-                };
-                const start = self.paletteStart(count);
-                for (0..@min(count - start, self.paletteRows())) |row| {
-                    if (self.paletteRow(row).contains(x, y)) {
-                        try self.choosePalette(matches[row + start]);
-                        break;
-                    }
-                }
+            if (button == .left) {
+                self.consume_left_release = true;
+                try self.paletteClick(x, y);
             }
             return;
         }
@@ -1651,120 +1599,11 @@ pub const App = struct {
             editor.content_focus = true;
             return;
         }
-        if (self.palette) |*palette| {
-            self.wheel.reset();
-            if (!std.math.isFinite(delta)) return;
-            var matches: [palette_limit]usize = undefined;
-            const count = try palette.indices(self.configuration, &matches);
-            const amount: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
-            palette.list.scroll(amount, count, self.paletteRows());
-            return;
-        }
+        if (self.palette != null) return self.paletteScroll(delta);
         try self.wheelTerminal(wheel);
     }
-    fn paletteRows(self: *const App) usize {
-        if (self.palette.?.profile) return @min(self.menuProfileCount() + 2, @max(1, @as(usize, @intFromFloat(@floor(@max(0, self.height - self.headerHeight() - 148) / 44)))));
-        return @max(1, @min(keybindings.definitions.len, @as(usize, @intFromFloat(@floor(@max(0, self.height - 134) / 36)))));
-    }
-    fn paletteRect(self: *const App) layout.Rect {
-        if (self.palette.?.profile) {
-            const width = @min(480, @max(1, self.width - 24));
-            return .{ .x = @min(self.headerTabs(self.width).profiles().x, @max(0, self.width - width - 12)), .y = self.headerHeight(), .width = width, .height = @min(@max(1, self.height - self.headerHeight() - 12), 136 + @as(f32, @floatFromInt(self.paletteRows())) * 44) };
-        }
-        const tall = @min(@max(1, self.height - 32), 102 + @as(f32, @floatFromInt(self.paletteRows())) * 36);
-        const width = @min(580, @max(1, self.width - 32));
-        return .{ .x = (self.width - width) / 2, .y = @min(92, @max(0, (self.height - tall) / 2)), .width = width, .height = tall };
-    }
-    fn paletteField(self: *const App) layout.Rect {
-        const box = self.paletteRect();
-        return .{ .x = box.x + 12, .y = box.y + 12, .width = @max(1, box.width - 24), .height = 34 };
-    }
-    fn paletteFilterRect(self: *const App, index: usize) layout.Rect {
-        const box = self.paletteRect();
-        const width = @max(1, (box.width - 24) / @as(f32, @floatFromInt(picker.labels.len)));
-        return .{ .x = box.x + 12 + @as(f32, @floatFromInt(index)) * width, .y = box.y + 54, .width = @max(1, width - 4), .height = 28 };
-    }
-    fn paletteStart(self: *App, count: usize) usize {
-        self.palette.?.list.reveal(count, self.paletteRows());
-        return self.palette.?.list.first;
-    }
-    fn paletteList(self: *const App) widgets.Rows {
-        const box = self.paletteRect();
-        const profiles = self.palette.?.profile;
-        const stride: f32 = if (profiles) 44 else 36;
-        return .{ .rect = .{ .x = box.x + (if (profiles) @as(f32, 8) else 18), .y = box.y + (if (profiles) @as(f32, 94) else 62), .width = @max(1, box.width - (if (profiles) @as(f32, 24) else 44)), .height = @as(f32, @floatFromInt(self.paletteRows())) * stride }, .stride = stride };
-    }
-    fn paletteRow(self: *const App, number: usize) layout.Rect {
-        return self.paletteList().row(number);
-    }
-    fn paletteHover(self: *App, x: f32, y: f32) !void {
-        var matches: [palette_limit]usize = undefined;
-        const count = try self.palette.?.indices(self.configuration, &matches);
-        const first = self.paletteStart(count);
-        self.palette.?.list.hovered = null;
-        for (0..@min(count - first, self.paletteRows())) |row| {
-            if (self.paletteRow(row).contains(x, y)) {
-                self.palette.?.list.hovered = first + row;
-                break;
-            }
-        }
-    }
     fn drawPalette(self: *App) !void {
-        var matches: [palette_limit]usize = undefined;
-        const count = try self.palette.?.indices(self.configuration, &matches);
-        const box = self.paletteRect();
-        const colors = try self.uiPalette();
-        const profiles = self.palette.?.profile;
-        try fill(self.renderer, box, colors.title);
-        try outline(self.renderer, box, colors.border);
-        const field = self.paletteField();
-        try self.drawField(field, &self.palette.?.edit, self.palette.?.query[0..self.palette.?.len], if (profiles) "Search profiles" else "Search commands", true);
-        if (profiles) for (picker.labels, 0..) |label, index| {
-            const chip = self.paletteFilterRect(index);
-            const active = @backingInt(self.palette.?.filter) == index;
-            const base = if (active) colors.active else colors.idle;
-            try fill(self.renderer, chip, if (self.isHovered(chip)) appearance.hover(base) else base);
-            try outline(self.renderer, chip, if (active) colors.accent else colors.border);
-            try self.clippedTextColor(label, .{ .x = chip.x + 7, .y = chip.y, .width = @max(1, chip.width - 14), .height = chip.height }, chip.x + 7, if (active) colors.text else colors.muted);
-        };
-        const start = self.paletteStart(count);
-        const default_id = if (profiles) (try self.configuration.defaultProfile()).id else "";
-        if (count == 0) try self.clippedTextColor("No matching entries", self.paletteRow(0), box.x + 18, colors.muted);
-        const shown = @min(count - start, self.paletteRows());
-        for (matches[start .. start + shown], start..) |index, number| {
-            const row = self.paletteRow(number - start);
-            try self.drawListRow(row, number == self.palette.?.list.selected, self.palette.?.list.hovered == number, true);
-            if (profiles) {
-                if (index < self.menuProfileCount()) {
-                    const recipe = try self.menuProfile(index);
-                    const default = std.mem.eql(u8, recipe.id, default_id);
-                    try self.clippedText(recipe.name, .{ .x = row.x + 10, .y = row.y, .width = @max(1, row.width - (if (default) @as(f32, 90) else 20)), .height = 23 }, row.x + 10);
-                    var detail_buffer: [640]u8 = undefined;
-                    const kind = if (index < self.configuration.profileCount()) "Saved" else switch (self.configuration.value.scanned_profiles[index - self.configuration.profileCount()].kind) {
-                        .shell => "Shell",
-                        .repl => "REPL",
-                        .ssh => "Remote",
-                    };
-                    const detail = try std.fmt.bufPrint(&detail_buffer, "{s} · {s}", .{ kind, if (recipe.shell.len != 0) recipe.shell else "default shell" });
-                    try self.clippedTextColor(detail, .{ .x = row.x + 10, .y = row.y + 18, .width = @max(1, row.width - 20), .height = 23 }, row.x + 10, colors.muted);
-                    if (default) try self.clippedTextColor("default", .{ .x = row.x + row.width - 72, .y = row.y, .width = 68, .height = 23 }, row.x + row.width - 72, colors.muted);
-                } else try self.clippedText(if (index == self.menuProfileCount()) "Command Palette" else "Settings", row, row.x + 10);
-            } else {
-                const binding = self.bindings.rows[index];
-                const label: layout.Rect = .{ .x = row.x + 10, .y = row.y + 2, .width = @max(1, row.width - 205), .height = 28 };
-                try self.clippedTextColor(keybindings.definitions[index].label, label, label.x, if (self.targetEnabled(keybindings.definitions[index].target)) colors.text else colors.muted);
-                if (binding.len != 0) try self.clippedText(binding.text[0..binding.len], .{ .x = row.x + row.width - 195, .y = row.y + 2, .width = 185, .height = 28 }, row.x + row.width - 195);
-            }
-        }
-        try self.drawListScroll(self.paletteList(), start, count);
-        var footer: [128]u8 = undefined;
-        const text = if (count > self.paletteRows())
-            try std.fmt.bufPrint(&footer, "{d}–{d} of {d} · {s}", .{ start + 1, start + shown, count, if (profiles) "Tab: category" else "↑↓: select" })
-        else if (profiles)
-            try std.fmt.bufPrint(&footer, "{d} entries · Tab: category", .{count})
-        else
-            "Enter: run · Esc: close";
-        try self.clippedTextColor(text, .{ .x = box.x + 18, .y = box.y + box.height - 32, .width = @max(1, box.width - 36), .height = 26 }, box.x + 18, colors.muted);
+        try Menus.drawPalette(self, HeaderSink{ .app = self });
     }
     /// Paint UI text clipped to the specified rectangle.
     pub fn clippedText(self: *App, text: []const u8, rect: layout.Rect, x: f32) !void {
@@ -2029,6 +1868,18 @@ pub const App = struct {
         /// Existing bounded SDL label paint.
         pub fn label(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color, density: f32) !void {
             try self.app.clippedTextColorAtScale(bytes, rect, x, color, density);
+        }
+        /// Existing SDL border paint.
+        pub fn outline(self: HeaderSink, rect: layout.Rect, color: c.SDL_Color) !void {
+            try drawing.outline(self.app.renderer, rect, color);
+        }
+        /// Existing clipped label at the current UI density.
+        pub fn menuLabel(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color) !void {
+            try self.app.clippedTextColor(bytes, rect, x, color);
+        }
+        /// Existing SDL field painter.
+        pub fn field(self: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
+            try self.app.drawField(rect, edit, bytes, placeholder, active);
         }
         /// Map the exact shared icon to the incumbent catalog.
         pub fn icon(self: HeaderSink, name: @import("header_paint.zig").Icon, rect: layout.Rect, color: c.SDL_Color) !void {
@@ -3609,6 +3460,14 @@ test "large discovered menus filter and page independently of saved settings" {
     try app.paletteKey(c.SDLK_TAB, c.SDL_KMOD_SHIFT);
     try std.testing.expectEqual(picker.Filter.repl, app.palette.?.filter);
     try std.testing.expectEqual(@as(usize, 0), try app.palette.?.indices(&configuration, &indices));
+    // Refused actions cannot launch an unrelated recipe or close the menu.
+    try std.testing.expectError(error.InvalidPickerIndex, app.choosePalette(app.menuProfileCount() + 2));
+    cached[0].enabled = false;
+    try std.testing.expectError(error.InactiveScannedProfile, app.choosePalette(1));
+    try std.testing.expect(app.palette != null);
+    app.palette = .{};
+    try std.testing.expectError(error.InvalidPickerIndex, app.choosePalette(keybindings.definitions.len));
+    try std.testing.expect(app.palette != null);
 }
 
 /// Read one exact software-rendered pixel for paint assertions.

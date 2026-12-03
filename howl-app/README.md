@@ -349,9 +349,13 @@ positions, source-preserving missing-glyph display, selection ink and
 composed preedit. Editable-field text-input-v3 uses exact field
 occurrences, complete ordered provider transactions, committed source
 byte offsets and the painted caret anchor; the previous field retires
-before a new one is enabled. Provider popup placement and terminal
-IME remain separate qualification scope. Settings, command/profile
-menus, clipboard copy/paste/consent, drops, hyperlink activation and
+before a new one is enabled. Command and profile menus share the incumbent
+picker model, ranked search, geometry, navigation, painting and exact
+recipe/action dispatch. Their search
+fields use the same retained Wattle editor and provider occurrence; category
+selection, pointer hits, scrolling and menu retirement stay app-owned.
+Provider popup placement and terminal IME remain separate qualification scope.
+Settings, clipboard copy/paste/consent, drops, hyperlink activation and
 additional windows remain unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.

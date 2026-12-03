@@ -79,7 +79,9 @@ experimental:
     workspace.zig owns pane/tab lifecycle, profiles, font transactions,
     visibility and common actions. Both actual hosts call these owners.
     header_paint.zig and app_palette.zig share chrome ordering and palette.
-    SDL still owns its existing modal and editable-field presentation.
+    picker.zig owns shared menu model, geometry, interaction, dispatch and
+    paint policy; SDL and Wattle select concrete sinks. SDL retains Settings
+    modal presentation and its incumbent field painter.
     pane_paint.zig owns shared content damage decisions, immutable
     command ordering and selection/cursor composition. The incumbent
     canvas.zig uses this policy with SDL residency and submission;
@@ -95,7 +97,7 @@ experimental:
     geometry and exact click hits; one lazy workspace retires with its
     fields. wattle_main.zig owns actual editable-field provider focus,
     ordered transactions, painted context and disable fences. Terminal
-    provider IME, other modal/clipboard/drop/platform actions remain
+    provider IME, Settings/clipboard/drop/platform actions remain
     unadmitted or refuse; no complete daily-driver parity claim.
     Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
