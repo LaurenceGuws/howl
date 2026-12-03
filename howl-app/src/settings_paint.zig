@@ -52,12 +52,10 @@ pub fn ForHost(comptime Host: type) type {
             try sink.rounded(.{ .x = rect.x + 1, .y = rect.y + 1, .width = @max(1, rect.width - 2), .height = @max(1, rect.height - 2) }, colors.panel, inset_radius);
         }
         /// Paint Settings row focus with the same corner radius as tab chips.
-        pub fn drawSettingsCardRow(self: *Host, sink: *Host.SettingsSink, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
-            if (!selected and !hovered) return;
-            const colors = try self.uiPalette();
-            const base = if (selected) colors.active else colors.idle;
-            try sink.rounded(rect, if (hovered) appearance.hover(base) else base, corner_radius);
-            if (selected and focused) try sink.rounded(.{ .x = rect.x, .y = rect.y + 7, .width = 2, .height = @max(1, rect.height - 14) }, colors.accent, 1);
+        pub fn drawSettingsCardRow(_: *Host, sink: *Host.SettingsSink, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
+            // Menus, dropdowns and Settings share one row highlight policy.
+            // The sink borrows the exact app palette and rounded geometry.
+            try sink.listRow(rect, selected, hovered, focused);
         }
         /// Paint a source or startup switch with its current state.
         pub fn drawStartupSwitch(self: *Host, sink: *Host.SettingsSink, rect: layout.Rect, enabled: bool, focused: bool) !void {
@@ -318,10 +316,7 @@ pub fn ForHost(comptime Host: type) type {
             const active = if (e.search) @as(usize, 0) else Input.settingsDocument(self).active();
             for (settings.titles, 0..) |title, index| {
                 const row = Input.settingsNavRow(self, index);
-                if (!e.search and active == index) {
-                    try sink.rounded(row, colors.active, corner_radius);
-                    try sink.rounded(.{ .x = row.x, .y = row.y + 6, .width = 2, .height = row.height - 12 }, colors.accent, 1);
-                } else if (self.isHovered(row)) try sink.rounded(row, appearance.hover(colors.idle), corner_radius);
+                try sink.listRow(row, !e.search and active == index, self.isHovered(row), true);
                 try sink.plainLabel(title, row, row.x + 10);
             }
             if (e.search) {

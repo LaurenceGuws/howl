@@ -85,7 +85,7 @@ pub fn ForHost(comptime Host: type, comptime Types: type) type {
             try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
             try self.loseKeyboard();
             self.keyboard.retireOverlay();
-            self.closeOtherEditors();
+            try self.closeOtherEditors();
             self.rename_editor = editor;
             self.setNotice("Rename tab: Enter saves · Esc cancels · empty restores automatic title");
         }

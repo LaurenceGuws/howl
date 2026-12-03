@@ -378,6 +378,7 @@ pub fn ForHost(comptime Host: type, comptime T: type) type {
 
         /// Resolve the physical resize extent of a controlled visible pane.
         pub fn surfaceFor(self: *Host, value: *Pane) ?commands.Size {
+            if (self.chooser) |chooser| if (chooser.previewed) return null;
             if (!value.size_control) return null;
             var places: [layout.pane_limit]layout.Placement = undefined;
             var dividers: [layout.pane_limit - 1]layout.Divider = undefined;

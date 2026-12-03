@@ -83,8 +83,10 @@ experimental:
     header_paint.zig and app_palette.zig share chrome ordering and palette.
     picker.zig owns shared menu model, geometry, interaction, dispatch and
     paint policy; SDL and Wattle select concrete sinks. Both hosts compose
-    shared Settings input, document paint and transaction lifecycle. SDL
-    retains its incumbent field painter and installed-font chooser.
+    shared Settings input, document paint and transaction lifecycle.
+    font_chooser.zig owns the common catalogue, preview/restore, staged
+    choice, input and rounded presentation. Only selected-face sample
+    rendering and clipboard/text effects remain concrete host hooks.
     pane_paint.zig owns shared content damage decisions, immutable
     command ordering and selection/cursor composition. The incumbent
     canvas.zig uses this policy with SDL residency and submission;
@@ -122,7 +124,8 @@ experimental:
     settings_input.zig owns modal state transitions, draft lifecycle, input
     and transaction dispatch; settings_paint.zig composes the same document
     over concrete SDL and Wattle sinks. settings.zig owns validated changes.
-    Installed-font browsing on Wattle still refuses explicitly.
+    Installed-font browsing uses the same transaction owner on both hosts;
+    temporary preview preserves the canonical PTY grid.
     Settings document and pixel acceptance tests live in settings_ui_test.zig.
     Field mutation and logical grapheme navigation use Wattle UI's pure
     editor over the exact VT-selected Unicode module; widgets retains

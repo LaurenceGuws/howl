@@ -5,6 +5,7 @@ const widgets = @import("widgets.zig");
 const config = @import("config.zig");
 const keybindings = @import("keybindings.zig");
 const layout = @import("layout.zig");
+const chrome = @import("chrome.zig");
 
 /// Complete bounded view: seven saved profiles, discovered recipes and two app actions.
 pub const limit = @max(keybindings.definitions.len, config.scanned_limit + 9);
@@ -265,16 +266,16 @@ pub fn ForHost(comptime Host: type) type {
         // reason: Selected graphical sink only.
         pub fn drawListScroll(self: *Host, sink: anytype, rows: widgets.Rows, first: usize, count: usize) !void {
             const shown = @min(count, rows.visible());
-            if (count <= shown) return;
+            if (shown == 0 or count <= shown) return;
             const colors = try self.uiPalette();
             const style = @import("app_palette.zig").ForColor(@TypeOf(colors.text));
             const height = @as(f32, @floatFromInt(rows.visible())) * rows.stride - rows.gap;
-            const thumb = @max(16, height * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(count)));
+            const thumb = @min(height, @max(16, height * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(count))));
             const offset = @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(count - shown));
             const track: layout.Rect = .{ .x = rows.rect.x + rows.rect.width - 3, .y = rows.rect.y, .width = 3, .height = height };
             const chip: layout.Rect = .{ .x = track.x, .y = track.y + (height - thumb) * offset, .width = 3, .height = thumb };
-            try sink.fill(track, if (self.isHovered(track)) style.hover(colors.border) else colors.border);
-            try sink.fill(chip, if (self.isHovered(chip)) style.hover(colors.muted) else colors.muted);
+            try sink.rounded(track, if (self.isHovered(track)) style.hover(colors.border) else colors.border, 1.5);
+            try sink.rounded(chip, if (self.isHovered(chip)) style.hover(colors.muted) else colors.muted, 1.5);
         }
         /// Paint selection and hover for a list-style row.
         // zig-audit: acknowledge anytype
@@ -284,9 +285,12 @@ pub fn ForHost(comptime Host: type) type {
             const style = @import("app_palette.zig").ForColor(@TypeOf(colors.text));
             if (selected or hovered) {
                 const base = if (selected) colors.active else colors.idle;
-                try sink.fill(rect, if (hovered) style.hover(base) else base);
+                try sink.rounded(rect, if (hovered) style.hover(base) else base, chrome.Geometry.chip_radius);
             }
-            if (selected and focused) try sink.fill(.{ .x = rect.x, .y = rect.y + 4, .width = 2, .height = @max(1, rect.height - 8) }, colors.accent);
+            if (selected and focused) {
+                const inset = @min(7, @max(0, (rect.height - 1) / 2));
+                try sink.rounded(.{ .x = rect.x, .y = rect.y + inset, .width = @min(2, rect.width), .height = @max(1, rect.height - 2 * inset) }, colors.accent, 1);
+            }
         }
         /// Paint the exact menu model and geometry through the selected host sink.
         // zig-audit: acknowledge anytype
@@ -298,16 +302,16 @@ pub fn ForHost(comptime Host: type) type {
             const colors = try self.uiPalette();
             const profiles = self.palette.?.profile;
             const style = @import("app_palette.zig").ForColor(@TypeOf(colors.text));
-            try sink.fill(box, colors.title);
-            try sink.outline(box, colors.border);
+            try sink.rounded(box, colors.border, chrome.Geometry.chip_radius);
+            try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = @max(1, box.width - 2), .height = @max(1, box.height - 2) }, colors.title, chrome.Geometry.chip_radius - 1);
             const field = self.paletteField();
-            try sink.field(field, &self.palette.?.edit, self.palette.?.query[0..self.palette.?.len], if (profiles) "Search profiles" else "Search commands", true);
+            try sink.fieldStyled(field, &self.palette.?.edit, self.palette.?.query[0..self.palette.?.len], if (profiles) "Search profiles" else "Search commands", true, true);
             if (profiles) for (labels, 0..) |label, index| {
                 const chip = self.paletteFilterRect(index);
                 const active = @backingInt(self.palette.?.filter) == index;
                 const base = if (active) colors.active else colors.idle;
-                try sink.fill(chip, if (self.isHovered(chip)) style.hover(base) else base);
-                try sink.outline(chip, if (active) colors.accent else colors.border);
+                try sink.rounded(chip, if (active) colors.accent else colors.border, chrome.Geometry.chip_radius);
+                try sink.rounded(.{ .x = chip.x + 1, .y = chip.y + 1, .width = @max(1, chip.width - 2), .height = @max(1, chip.height - 2) }, if (self.isHovered(chip)) style.hover(base) else base, chrome.Geometry.chip_radius - 1);
                 try sink.menuLabel(label, .{ .x = chip.x + 7, .y = chip.y, .width = @max(1, chip.width - 14), .height = chip.height }, chip.x + 7, if (active) colors.text else colors.muted);
             };
             const start = self.paletteStart(count);

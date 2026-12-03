@@ -304,6 +304,8 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
 
         /// Shared app gesture or accepted-lattice operation.
         pub fn resizePane(self: *Host, p: *Pane, rect: layout.Rect, frame: FrameInfo, status: terminal.Status) !void {
+            // Temporary font preview must not irreversibly reshape canonical history.
+            if (self.chooser) |chooser| if (chooser.previewed) return;
             // A completed font transaction supplies the new lattice before its frame arrives.
             // An older accepted lease must not resize canonical geometry back to its old font.
             const cell = p.cell_size orelse frame.cell_size;

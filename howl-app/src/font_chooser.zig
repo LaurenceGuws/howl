@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("desktop");
+const c = @import("fontconfig");
 const widgets = @import("widgets.zig");
 const config = @import("config.zig");
 
@@ -37,9 +37,6 @@ pub const Chooser = struct {
     truncated: bool = false,
     previewed: bool = false,
     button: ?u8 = null,
-    sample_font: ?*c.TTF_Font = null,
-    sample_index: ?usize = null,
-    sample_scale: f32 = 0,
 
     /// Copies the cancellation recipe before querying owned terminal-width font families.
     pub fn create(allocator: std.mem.Allocator, io: std.Io, current: *const config.Config, mode: Mode, selected_path: []const u8) !*Chooser {
@@ -73,9 +70,8 @@ pub const Chooser = struct {
             },
         };
     }
-    /// Closes the sample and retires the original config after commit/cancellation or app shutdown.
+    /// Retire catalogue and cancellation recipe after the selected host sample retires.
     pub fn destroy(self: *Chooser, allocator: std.mem.Allocator) void {
-        if (self.sample_font) |font| c.TTF_CloseFont(font);
         self.original.deinit();
         allocator.destroy(self);
     }
@@ -199,45 +195,36 @@ pub const Chooser = struct {
     }
     /// Builds an owned four-face family or one-face candidate, preserving every unrelated override.
     pub fn candidate(self: *const Chooser, allocator: std.mem.Allocator, io: std.Io) !config.Config {
-        if (self.list.selected >= self.result_count) return error.InvalidFontSelection;
-        const family = &self.families[self.results[self.list.selected]];
         var value = self.original.value;
-        switch (self.mode) {
-            .family => {
-                value.font.regular = family.path(0);
-                value.font.italic = family.path(1);
-                value.font.bold = family.path(2);
-                value.font.bold_italic = family.path(3);
-            },
-            .face => |index| switch (index) {
-                0 => value.font.regular = family.path(0),
-                1 => value.font.italic = family.path(1),
-                2 => value.font.bold = family.path(2),
-                3 => value.font.bold_italic = family.path(3),
-            },
-        }
+        value.font = try self.selectedFont(value.font);
         return config.Config.fromValue(allocator, io, value);
     }
-    /// Owns one sample font independently of the terminal transaction and rescales it for the display.
-    pub fn sample(self: *Chooser, scale: f32) !?*c.TTF_Font {
-        if (self.list.selected >= self.result_count) return null;
-        const index = self.results[self.list.selected];
-        if (self.sample_index != index) {
-            const family = &self.families[index];
-            var path: [path_limit:0]u8 = undefined;
-            @memcpy(path[0..family.lengths[self.face()]], family.path(self.face()));
-            path[family.lengths[self.face()]] = 0;
-            const font = c.TTF_OpenFont(&path, 18 * scale) orelse return error.TTF;
-            if (self.sample_font) |old| c.TTF_CloseFont(old);
-            self.sample_font = font;
-            self.sample_index = index;
-            self.sample_scale = scale;
+
+    /// Apply only selected faces to the supplied live or staged recipe.
+    pub fn selectedFont(self: *const Chooser, original: config.Font) !config.Font {
+        if (self.list.selected >= self.result_count) return error.InvalidFontSelection;
+        const family = &self.families[self.results[self.list.selected]];
+        var value = original;
+        switch (self.mode) {
+            .family => {
+                value.regular = family.path(0);
+                value.italic = family.path(1);
+                value.bold = family.path(2);
+                value.bold_italic = family.path(3);
+            },
+            .face => |index| switch (index) {
+                0 => value.regular = family.path(0),
+                1 => value.italic = family.path(1),
+                2 => value.bold = family.path(2),
+                3 => value.bold_italic = family.path(3),
+            },
         }
-        if (self.sample_scale != scale) {
-            if (!c.TTF_SetFontSize(self.sample_font.?, 18 * scale)) return error.TTF;
-            self.sample_scale = scale;
-        }
-        return self.sample_font;
+        return value;
+    }
+    /// Exact sample identity within this chooser occurrence and host scale.
+    pub fn sampleKey(self: *const Chooser, scale: f32) !SampleKey {
+        if (self.list.selected >= self.result_count) return error.InvalidFontSelection;
+        return .{ .index = self.results[self.list.selected], .scale = scale };
     }
 };
 
@@ -408,4 +395,264 @@ test "face chooser lists only installed faces and changes one override" {
     chooser.refresh();
     try std.testing.expectEqual(@as(u16, 0), chooser.result_count);
     try std.testing.expectError(error.InvalidFontSelection, chooser.candidate(a, io));
+}
+
+/// One selected-face preview; no catalogue data is owned by the painter.
+pub const SampleKey = struct { index: u16, scale: f32 };
+
+/// Shared coverage sample in the exact selected face.
+pub const sample_lines = [_][]const u8{
+    "abcdefghijklmnopqrstuvwxyz",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "0123456789   Il1|  O0  rn m",
+    "() [] {} <> /\\\\ @#$%&",
+    "-> => != == <= >= := ::",
+    "─━│┃┌┬┐╔╦╗╭╮ └┴┘╚╩╝╰╯",
+    "▀▄█▓▒░ ▖▗▘▝ ◀▶▲▼ ●○",
+    "     󰆍 󰘳",
+    "éèêë ñøå ß œ  café naïve",
+    "Ελληνικά  Русский",
+    "العربية  עברית",
+    "日本語  中文  한글",
+};
+
+const app_allocator = std.heap.smp_allocator;
+const layout = @import("layout.zig");
+const chrome = @import("chrome.zig");
+const keybindings = @import("keybindings.zig");
+const VT = @import("howl_vt").Terminal;
+
+/// Shared chooser behavior, selected sample painter only at the host boundary.
+pub fn ForHost(comptime Host: type) type {
+    return struct {
+        const InputUI = @import("settings_input.zig").ForHost(Host);
+        const PaintUI = @import("settings_paint.zig").ForHost(Host);
+        /// Open the app-owned font picker for one Settings field.
+        pub fn openFontChooser(self: *Host, mode: Mode, current_path: []const u8) !void {
+            if (self.chooser != null) return error.FontChooserActive;
+            var original_live: ?config.Config = if (self.settings_editor != null) try config.Config.fromValue(app_allocator, self.init.io, self.configuration.value) else null;
+            errdefer if (original_live) |*value| value.deinit();
+            self.chooser = try Chooser.create(app_allocator, self.init.io, self.settingsConfiguration(), mode, current_path);
+            self.chooser_preview_base = original_live;
+            self.notice_len = 0;
+            self.settingsFieldBoundary();
+        }
+        /// Preview or stage the exact selected recipe through the shared transaction.
+        pub fn chooserApply(self: *Host, persist: bool) !void {
+            const chooser = self.chooser.?;
+            // The Settings draft may contain unrelated edits. A preview starts
+            // from the original live base and changes only the selected faces.
+            var candidate = if (persist) try chooser.candidate(app_allocator, self.init.io) else blk: {
+                const original = if (self.chooser_preview_base) |*base| base else &chooser.original;
+                var value = original.value;
+                value.font = try chooser.selectedFont(value.font);
+                break :blk try config.Config.fromValue(app_allocator, self.init.io, value);
+            };
+            defer candidate.deinit();
+            if (persist and self.settings_editor != null) {
+                // Font selection joins the global Settings transaction; the chooser
+                // never writes a file while that transaction is open.
+                if (chooser.previewed) try chooserRestore(self);
+                if (self.settings_draft) |*draft| draft.deinit();
+                self.settings_draft = candidate;
+                candidate = config.Config.defaults(app_allocator); // transferred into the draft
+            } else if (persist) {
+                try self.applyConfiguration(&candidate);
+            } else try self.updateConfiguration(&candidate, .cwd(), "", false);
+            chooser.previewed = !persist;
+            self.settingsFieldBoundary();
+            if (persist) {
+                const notice = if (self.settings_editor != null) "Font pending — Save settings to apply" else if (chooser.mode == .family) "Font family saved" else "Font face saved";
+                releaseChooser(self);
+                self.setNotice(notice);
+            } else self.setNotice(if (self.settings_editor != null) "Font preview — Enter stages; Esc restores" else "Font preview — Enter saves; Esc restores");
+        }
+        /// Restore the exact live base before dropping a preview.
+        pub fn chooserRestore(self: *Host) !void {
+            const chooser = self.chooser.?;
+            if (chooser.previewed) {
+                const original = if (self.chooser_preview_base) |*live| live else &chooser.original;
+                var candidate = try config.Config.fromValue(app_allocator, self.init.io, original.value);
+                defer candidate.deinit();
+                try self.updateConfiguration(&candidate, .cwd(), "", false);
+                chooser.previewed = false;
+            }
+            self.settingsFieldBoundary();
+            self.setNotice("Original font restored");
+        }
+        /// Cancel only after restoring any admitted preview.
+        pub fn chooserCancel(self: *Host) !void {
+            try chooserRestore(self);
+            releaseChooser(self);
+        }
+        /// Retire the sample, catalogue and preview base without a file write.
+        pub fn releaseChooser(self: *Host) void {
+            self.retireChooserSample();
+            if (self.chooser) |chooser| chooser.destroy(app_allocator);
+            self.chooser = null;
+            if (self.chooser_preview_base) |*original| original.deinit();
+            self.chooser_preview_base = null;
+            self.settingsFieldBoundary();
+        }
+        /// Handle logical keys and committed text in the chooser's own modal occurrence.
+        pub fn chooserKey(self: *Host, shortcut: ?keybindings.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
+            const chooser = self.chooser.?;
+            const named = if (shortcut) |value| if (value == .named) value.named else null else null;
+            if (named == .escape) return chooserCancel(self);
+            if (named == .tab) {
+                const position: u8 = if (chooser.button) |button| button + 1 else 0;
+                const next = (position + @as(u8, if (mods.shift) 3 else 1)) % 4;
+                chooser.button = if (next == 0) null else next - 1;
+                self.settingsFieldBoundary();
+                return;
+            }
+            if (named == .enter) {
+                if (chooser.button == 2) return chooserCancel(self);
+                return chooserApply(self, chooser.button != 0);
+            }
+            if (named) |value| switch (value) {
+                .up => chooser.move(-1),
+                .down => chooser.move(1),
+                .page_up => chooser.move(-@as(i16, @intCast(chooserVisible(self)))),
+                .page_down => chooser.move(@intCast(chooserVisible(self))),
+                else => if (chooser.button == null and try self.settingsTextKey(&chooser.edit, chooser.query[0 .. chooser.query.len - 1], &chooser.query_len, shortcut, mods, bytes)) {
+                    chooser.list = .{};
+                    chooser.refresh();
+                },
+            } else if (chooser.button == null and try self.settingsTextKey(&chooser.edit, chooser.query[0 .. chooser.query.len - 1], &chooser.query_len, shortcut, mods, bytes)) {
+                chooser.list = .{};
+                chooser.refresh();
+            }
+        }
+        /// Exact shared chooser text field.
+        pub fn chooserField(self: *const Host) layout.Rect {
+            const box = InputUI.settingsRect(self);
+            return .{ .x = box.x + 12, .y = box.y + 44, .width = @max(1, box.width - 24), .height = 32 };
+        }
+        /// Resolve the catalogue viewport.
+        pub fn chooserList(self: *const Host) layout.Rect {
+            const box = InputUI.settingsRect(self);
+            return .{ .x = box.x + 12, .y = box.y + 86, .width = @max(1, (box.width - 36) * 0.45), .height = @max(1, box.height - 142) };
+        }
+        /// Resolve the catalogue row lattice.
+        pub fn chooserRows(self: *const Host) widgets.Rows {
+            return .{ .rect = chooserList(self), .stride = 36, .gap = 4 };
+        }
+        /// Count complete visible rows.
+        pub fn chooserVisible(self: *const Host) usize {
+            return chooserRows(self).visible();
+        }
+        /// Reconcile the current result viewport.
+        pub fn chooserStart(self: *Host) usize {
+            self.chooser.?.list.reveal(self.chooser.?.result_count, chooserVisible(self));
+            return self.chooser.?.list.first;
+        }
+        /// Route pointer hits to the exact chooser controls.
+        pub fn chooserClick(self: *Host, x: f32, y: f32) !void {
+            const box = InputUI.settingsRect(self);
+            if (!box.contains(x, y)) return chooserCancel(self);
+            if (chooserField(self).contains(x, y)) {
+                if (self.chooser.?.button != null) self.settingsFieldBoundary();
+                self.chooser.?.button = null;
+                return;
+            }
+            const list = chooserList(self);
+            for (0..3) |index| {
+                if (!chooserButton(self, index).contains(x, y)) continue;
+                if (index == 2) return chooserCancel(self);
+                return chooserApply(self, index == 1);
+            }
+            if (list.contains(x, y)) {
+                const row = chooserRows(self).hit(x, y) orelse return;
+                const chosen = row + chooserStart(self);
+                if (chosen < self.chooser.?.result_count) {
+                    self.chooser.?.list.selected = chosen;
+                    if (self.chooser.?.button != null) self.settingsFieldBoundary();
+                    self.chooser.?.button = null;
+                }
+            }
+        }
+        /// Exact action geometry shared by hit testing and painting.
+        pub fn chooserButton(self: *const Host, index: usize) layout.Rect {
+            const box = InputUI.settingsRect(self);
+            const width = @max(1, (box.width - 24) / 3);
+            return .{ .x = box.x + 12 + @as(f32, @floatFromInt(index)) * width, .y = box.y + box.height - 38, .width = @max(1, width - 4), .height = 30 };
+        }
+        /// Select a visible catalogue hover without changing the query or recipe.
+        pub fn chooserHover(self: *Host, x: f32, y: f32) void {
+            const chooser = self.chooser.?;
+            const start = chooserStart(self);
+            chooser.list.hovered = if (chooserRows(self).hit(x, y)) |row| if (start + row < chooser.result_count) start + row else null else null;
+        }
+        /// Scroll only the chooser's catalogue.
+        pub fn chooserScroll(self: *Host, delta: f32) void {
+            self.wheel.reset();
+            const chooser = self.chooser.?;
+            if (std.math.isFinite(delta)) chooser.list.scroll(@intFromFloat(std.math.clamp(-delta * 3, -256, 256)), chooser.result_count, chooserVisible(self));
+        }
+        /// Compose the same chooser geometry, catalogue and rounded controls on either host.
+        pub fn drawChooser(self: *Host, sink: *Host.SettingsSink) !void {
+            const chooser = self.chooser.?;
+            const colors = try self.uiPalette();
+            const box = InputUI.settingsRect(self);
+            const list = chooserList(self);
+            const field = chooserField(self);
+            try sink.rounded(box, colors.border, chrome.Geometry.chip_radius);
+            try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = @max(1, box.width - 2), .height = @max(1, box.height - 2) }, colors.title, chrome.Geometry.chip_radius - 1);
+            const heading: layout.Rect = .{ .x = box.x + 12, .y = box.y + 7, .width = @max(1, box.width - 24), .height = 32 };
+            try sink.plainLabel(if (self.notice_len != 0) self.notice[0..self.notice_len] else if (chooser.truncated) "Installed fonts — first 256 families" else chooser.title(), heading, heading.x);
+            try sink.fieldStyled(field, &chooser.edit, chooser.query[0..chooser.query_len], "Search installed fonts", chooser.button == null, true);
+            const start = chooserStart(self);
+            for (start..@min(chooser.result_count, start + chooserVisible(self))) |index| {
+                const row = chooserRows(self).row(index - start);
+                try sink.listRow(row, index == chooser.list.selected, chooser.list.hovered == index, chooser.button == null);
+                try sink.plainLabel(try chooser.label(index), row, row.x + 8);
+            }
+            try sink.listScroll(chooserRows(self), start, chooser.result_count);
+            const sample: layout.Rect = .{ .x = list.x + list.width + 12, .y = list.y, .width = @max(1, box.x + box.width - 12 - list.x - list.width - 12), .height = list.height };
+            if (chooser.result_count == 0) {
+                self.retireChooserSample();
+                try sink.plainLabel("No matching terminal font families", sample, sample.x);
+            } else {
+                try sink.plainLabel(try chooser.label(chooser.list.selected), .{ .x = sample.x, .y = sample.y, .width = sample.width, .height = 30 }, sample.x);
+                try sink.menuLabel(try chooser.selectedPath(), .{ .x = sample.x, .y = sample.y + 32, .width = sample.width, .height = 30 }, sample.x, colors.muted);
+                const ink: layout.Rect = .{ .x = sample.x, .y = sample.y + 68, .width = sample.width, .height = @max(1, sample.height - 68) };
+                if (sample.height > 68) self.drawChooserSample(sink, ink) catch |failure| {
+                    // An invalid or unsupported sample must not close the chooser.
+                    self.retireChooserSample();
+                    try sink.menuLabel(@errorName(failure), ink, ink.x, colors.muted);
+                };
+            }
+            const labels: [3][]const u8 = .{ "Preview", if (self.settings_editor != null) "Choose · Enter" else "Save · Enter", "Cancel · Esc" };
+            for (labels, 0..) |label, index| {
+                const button = chooserButton(self, index);
+                try PaintUI.drawSettingsControl(self, sink, button, chooser.button == @as(u8, @intCast(index)));
+                try sink.menuLabel(label, button, button.x + 8, if (index == 2 or chooser.result_count != 0) colors.text else colors.muted);
+            }
+        }
+    };
+}
+
+test "font choice merges selected faces into live preview without inheriting pending fallback edits" {
+    const a = std.testing.allocator;
+    const chooser = try a.create(Chooser);
+    defer chooser.destroy(a);
+    chooser.* = .{ .original = config.Config.defaults(a), .mode = .{ .face = 2 } };
+    chooser.original.value.font.fallback = "/draft-fallback.ttf";
+    chooser.add("Chosen Mono", "Regular", "/chosen-regular.ttf", c.FC_MONO);
+    chooser.add("Chosen Mono", "Bold", "/chosen-bold.ttf", c.FC_MONO);
+    chooser.refresh();
+    const live: config.Font = .{ .regular = "/live-regular.ttf", .bold = "/live-bold.ttf", .fallback = "/live-fallback.ttf" };
+    const preview = try chooser.selectedFont(live);
+    try std.testing.expectEqualStrings(live.regular, preview.regular);
+    try std.testing.expectEqualStrings("/chosen-bold.ttf", preview.bold);
+    try std.testing.expectEqualStrings(live.fallback, preview.fallback);
+    const draft = try chooser.selectedFont(chooser.original.value.font);
+    try std.testing.expectEqualStrings("/draft-fallback.ttf", draft.fallback);
+    try std.testing.expectEqualStrings("/chosen-bold.ttf", draft.bold);
+    const identity = try chooser.sampleKey(1);
+    try std.testing.expect(!std.meta.eql(identity, try chooser.sampleKey(1.5)));
+    try chooser.append("no such family");
+    try std.testing.expectError(error.InvalidFontSelection, chooser.sampleKey(1));
+    try std.testing.expectError(error.InvalidFontSelection, chooser.selectedFont(live));
 }

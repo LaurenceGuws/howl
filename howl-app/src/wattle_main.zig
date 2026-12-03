@@ -12,6 +12,7 @@ const fields = @import("field_policy.zig");
 const field_view = @import("field_presentation.zig");
 const widgets = @import("widgets.zig");
 const settings = @import("settings.zig");
+const font_chooser = @import("font_chooser.zig");
 const settings_input = @import("settings_input.zig");
 const settings_paint = @import("settings_paint.zig");
 const picker = @import("picker.zig");
@@ -48,6 +49,7 @@ const Fields = fields.ForHost(App, Types);
 const Menus = picker.ForHost(App);
 const InputUI = settings_input.ForHost(App);
 const PaintUI = settings_paint.ForHost(App);
+const ChooserUI = font_chooser.ForHost(App);
 const ms = std.time.ns_per_ms;
 
 fn rgb(c: Color) render.Rgb {
@@ -272,6 +274,9 @@ pub const App = struct {
     palette: ?picker.Picker = null,
     settings_editor: ?settings.Editor = null,
     settings_draft: ?config.Config = null,
+    chooser: ?*font_chooser.Chooser = null,
+    chooser_preview_base: ?config.Config = null,
+    chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *ui.Painter } = null,
     settings_scroll_offset: f32 = 0,
     settings_scroll_grab: ?f32 = null,
     color_drag: ?u8 = null,
@@ -437,6 +442,8 @@ pub const App = struct {
     pub const updateConfiguration = Work.updateConfiguration;
     /// Commit at an explicit path.
     pub const applyConfigurationAt = Work.applyConfigurationAt;
+    /// Shared configuration persistence.
+    pub const applyConfiguration = Work.applyConfiguration;
 
     /// Resolve the actual saved palette.
     pub fn uiPalette(self: *const App) !Palette.Palette {
@@ -504,7 +511,8 @@ pub const App = struct {
     pub const findAppend = Fields.findAppend;
 
     /// Rename takes precedence over the other modal owner.
-    pub fn closeOtherEditors(self: *App) void {
+    pub fn closeOtherEditors(self: *App) !void {
+        if (self.chooser != null) try self.chooserCancel();
         self.clearPalette();
         if (self.settings_editor != null) self.closeSettings();
     }
@@ -567,7 +575,7 @@ pub const App = struct {
 
     fn overlay(self: *const App) bool {
         return self.workspace.tab_count != 0 and
-            (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
+            (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.chooser != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
     }
 
     fn localFieldChange(self: *App) void {
@@ -591,6 +599,7 @@ pub const App = struct {
 
     /// Open or toggle the actual application menu.
     pub fn openPalette(self: *App, profile: bool) !void {
+        if (self.chooser != null) return error.FontChooserActive;
         if (self.palette) |current| if (current.profile == profile) return self.closePalette();
         try self.loseKeyboard();
         self.clearRename();
@@ -626,9 +635,49 @@ pub const App = struct {
         self.keyboard.retireOverlay();
         self.display.input.cancelActiveRepeat();
     }
-    /// Font browsing retains its incumbent preview implementation for now.
-    pub fn openFontChooser(_: *App, _: settings.FontChooserMode, _: []const u8) !void {
-        return error.FontChooserUnavailable;
+    /// Shared font chooser policy.
+    pub const openFontChooser = ChooserUI.openFontChooser;
+    /// Shared font chooser policy.
+    pub const chooserApply = ChooserUI.chooserApply;
+    /// Shared font chooser policy.
+    pub const chooserRestore = ChooserUI.chooserRestore;
+    /// Shared font chooser policy.
+    pub const chooserCancel = ChooserUI.chooserCancel;
+    /// Shared font chooser policy.
+    pub const chooserField = ChooserUI.chooserField;
+    /// Shared font chooser policy.
+    pub const chooserList = ChooserUI.chooserList;
+    /// Shared font chooser policy.
+    pub const chooserRows = ChooserUI.chooserRows;
+    /// Shared font chooser policy.
+    pub const chooserVisible = ChooserUI.chooserVisible;
+    /// Shared font chooser policy.
+    pub const chooserStart = ChooserUI.chooserStart;
+    /// Shared font chooser policy.
+    pub const chooserClick = ChooserUI.chooserClick;
+    /// Retire the exact selected-face painter and its retained glyph resources.
+    pub fn retireChooserSample(self: *App) void {
+        if (self.chooser_sample) |sample| sample.painter.deinit();
+        self.chooser_sample = null;
+    }
+    /// Paint the selected face independently of the live UI font and terminal recipe.
+    pub fn drawChooserSample(self: *App, sink: *SettingsSink, ink: layout.Rect) !void {
+        const chooser = self.chooser.?;
+        const identity = try chooser.sampleKey(self.scale);
+        if (self.chooser_sample == null or !std.meta.eql(self.chooser_sample.?.key, identity)) {
+            self.retireChooserSample();
+            const sample = try ui.Painter.initPath(allocator, self.renderer, .{ .font_size = @intFromFloat(@max(1, @round(18 * self.scale))), .primary = try chooser.selectedPath() });
+            self.chooser_sample = .{ .key = identity, .painter = sample };
+        }
+        const region = clip(ink, self.scale);
+        const child = try sink.canvas.child(region);
+        const colors = try self.uiPalette();
+        const origin_x = ink.x * self.scale - @as(f32, @floatFromInt(region.x));
+        for (font_chooser.sample_lines, 0..) |line, number| {
+            const y = ink.y + 8 + @as(f32, @floatFromInt(number)) * 26;
+            if (y >= ink.y + ink.height) break;
+            try self.chooser_sample.?.painter.draw(child, line, rgb(colors.text), origin_x, y * self.scale - @as(f32, @floatFromInt(region.y)));
+        }
     }
     /// No hyperlink activation until platform integration.
     pub fn openHyperlink(_: *App, _: *Pane, _: f32, _: f32) !void {
@@ -650,11 +699,12 @@ pub const App = struct {
     // reason: Distinct owner errors retain their exact inferred error sets.
     pub fn report(self: *App, failure: anytype) void {
         std.log.warn("Howl Wattle: {s}", .{@errorName(failure)});
-        self.setNotice(@errorName(failure));
+        self.setNotice(if (std.mem.eql(u8, @errorName(failure), "InvalidFontFaces")) "Font styles need matching terminal metrics" else @errorName(failure));
     }
 
     /// Dispatch the exact common command registry target.
     pub fn dispatch(self: *App, action: bindings_module.Target) !void {
+        if (self.chooser != null) return error.FontChooserActive;
         if (!self.targetEnabled(action)) return;
         self.notice_len = 0;
         if (!(action == .action and action.action == .rename_tab)) try self.finishRename(false);
@@ -693,7 +743,7 @@ pub const App = struct {
         }
         const epoch = self.field_epoch;
         const field_owned = self.overlay();
-        const command = if (!fact.compose_consumed and self.rename_editor == null) blk: {
+        const command = if (!fact.compose_consumed and self.rename_editor == null and self.chooser == null) blk: {
             const index = self.bindings.find(fact.shortcut, fact.transition.mods.effective) orelse break :blk null;
             if (self.settings_editor) |e| {
                 const selected_action = bindings_module.definitions[index].target;
@@ -738,6 +788,7 @@ pub const App = struct {
 
     const SettingsField = union(enum) { none, search, edit: settings.Target };
     fn settingsFieldOwner(self: *const App) SettingsField {
+        if (self.chooser != null) return .none;
         const e = self.settings_editor orelse return .none;
         if (e.recording or e.button != null or self.color_drag != null) return .none;
         if (e.editing) |field_target| {
@@ -758,6 +809,7 @@ pub const App = struct {
             if (try editField(&editor.edit, &editor.bytes, &editor.len, fact.shortcut, fact.transition.mods.effective, bytes) != .ignored) self.localFieldChange();
             return;
         }
+        if (self.chooser != null) return ChooserUI.chooserKey(self, fact.shortcut, fact.transition.mods.effective, bytes);
         if (self.settings_editor != null) {
             const before = self.settingsFieldOwner();
             defer self.reconcileSettingsField(before);
@@ -824,6 +876,18 @@ pub const App = struct {
                 if (button == .left) self.consume_left_release = true;
                 return true;
             }
+        }
+        if (self.chooser) |chooser| {
+            if (button == .left) {
+                self.consume_left_release = true;
+                const rect = self.chooserField();
+                if (rect.contains(x, y)) {
+                    if (chooser.button != null) self.settingsFieldBoundary();
+                    chooser.button = null;
+                    try self.fieldHit(rect, &chooser.edit, chooser.query[0..chooser.query_len], x, mods.shift);
+                } else try self.chooserClick(x, y);
+            }
+            return true;
         }
         if (self.settings_editor) |*editor| {
             if (button == .left) {
@@ -935,6 +999,22 @@ pub const App = struct {
                     try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
                     changed = candidate.len != editor.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], editor.bytes[0..editor.len]) or !std.meta.eql(candidate.edit.editor, editor.edit.editor) or candidate.edit.affinity != editor.edit.affinity;
                     editor.* = candidate;
+                } else if (self.chooser) |chooser| {
+                    if (chooser.button != null) return;
+                    var edit = chooser.edit;
+                    var query = chooser.query;
+                    var len = chooser.query_len;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &edit, query[0 .. query.len - 1], &len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const query_changed = len != chooser.query_len or !std.mem.eql(u8, query[0..len], chooser.query[0..chooser.query_len]);
+                    changed = query_changed or !std.meta.eql(edit.editor, chooser.edit.editor) or edit.affinity != chooser.edit.affinity;
+                    chooser.edit = edit;
+                    chooser.query = query;
+                    chooser.query_len = len;
+                    if (query_changed) {
+                        chooser.list = .{};
+                        chooser.refresh();
+                    }
                 } else if (self.settings_editor) |*editor| {
                     var candidate = editor.*;
                     switch (self.settingsFieldOwner()) {
@@ -1054,7 +1134,7 @@ pub const App = struct {
         if (try self.axes.observe(event)) |batch| {
             if (batch.reset_before) self.wheel.reset();
             for (batch.samples) |scroll| {
-                if (self.rename_editor != null) self.wheel.reset() else if (self.settings_editor != null) try InputUI.settingsWheel(self, scroll) else if (self.palette != null) try self.paletteScroll(scroll.detents()) else try self.wheelTerminal(scroll);
+                if (self.rename_editor != null) self.wheel.reset() else if (self.chooser != null) ChooserUI.chooserScroll(self, scroll.detents()) else if (self.settings_editor != null) try InputUI.settingsWheel(self, scroll) else if (self.palette != null) try self.paletteScroll(scroll.detents()) else try self.wheelTerminal(scroll);
             }
             if (batch.reset_after) self.wheel.reset();
         }
@@ -1072,6 +1152,7 @@ pub const App = struct {
                 self.hover_point = null;
                 self.settings_scroll_grab = null;
                 self.color_drag = null;
+                if (self.chooser) |chooser| chooser.list.hovered = null;
                 if (self.settings_editor) |*editor| editor.list.hovered = null;
                 if (self.palette) |*value| value.list.hovered = null;
                 self.chrome_pressed = .none;
@@ -1083,6 +1164,10 @@ pub const App = struct {
                 const y = mouse.logical(e.at.y);
                 self.hover_point = .{ .x = x, .y = y };
                 if (self.window_grab or self.chrome_pressed != .none) return;
+                if (self.chooser != null) {
+                    ChooserUI.chooserHover(self, x, y);
+                    return;
+                }
                 if (self.settings_editor != null) {
                     if (self.settings_scroll_grab != null) InputUI.settingsScrollbarMove(self, y) else if (self.color_drag) |channel| {
                         self.localFieldChange();
@@ -1341,7 +1426,10 @@ pub const App = struct {
         if (self.rename_editor) |*editor|
             try self.drawField(sink, try self.renameField(), &editor.edit, editor.bytes[0..editor.len], "Automatic title", true);
         if (self.palette != null) try Menus.drawPalette(self, sink);
-        if (self.settings_editor != null) {
+        if (self.chooser != null) {
+            var chooser_sink = sink;
+            try ChooserUI.drawChooser(self, &chooser_sink);
+        } else if (self.settings_editor != null) {
             var settings_sink = sink;
             try PaintUI.drawSettings(self, &settings_sink);
         }
@@ -1378,6 +1466,7 @@ pub const App = struct {
         return due;
     }
     fn deinit(self: *App) void {
+        if (self.chooser != null) ChooserUI.releaseChooser(self);
         self.discardSettings();
         for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
         self.header.deinit();

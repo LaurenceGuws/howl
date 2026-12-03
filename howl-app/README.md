@@ -361,8 +361,13 @@ through the same owner. Wattle's transaction has actual worker/painter
 proofs. Both hosts now compose the same Settings document, input,
 search, controls and Save/Cancel owner. Live Wattle qualification covers
 font-size staging, atomic Save, Cancel and the worker's resized lattice,
-plus long-field provider editing. Installed-font family/face browsing
-remains explicitly unavailable on Wattle until its preview is migrated.
+plus long-field provider editing. Both hosts share installed-font family/face
+browsing, exact selected-face samples and staged Preview/Choose/Cancel.
+Temporary preview changes only selected live font paths and preserves the
+canonical PTY grid; global Save remains the only persistent Settings commit.
+Incompatible style metrics are refused by the existing terminal font gate.
+List highlights, dropdowns, menu chrome and chooser controls use the same
+rounded presentation policy.
 Editable-field surrounding text is a scalar-aligned window of at most
 4000 UTF-8 bytes retaining the full selection. An oversized selection
 omits surrounding text; stale cropped or out-of-window deletion refuses

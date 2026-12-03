@@ -59,6 +59,7 @@ pub fn ForHost(comptime Host: type) type {
 
         /// Enter or leave Settings while preserving the staged edit contract.
         pub fn toggleSettings(self: *Host) !void {
+            if (self.chooser != null) try self.chooserCancel();
             try self.finishRename(false);
             if (self.settings_editor != null) {
                 self.closeSettings();
