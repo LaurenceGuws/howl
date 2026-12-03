@@ -6,7 +6,7 @@ const config = @import("config.zig");
 const family_limit = 256;
 const path_limit = 512;
 /// A family pick updates all four faces; a face pick changes only one explicit override.
-pub const Mode = union(enum) { family, face: u2 };
+pub const Mode = @import("settings.zig").FontChooserMode;
 const Family = struct {
     name_bytes: [128]u8 = undefined,
     name_len: u8 = 0,

@@ -15,7 +15,6 @@ const pages = @import("settings_pages.zig");
 const root = @import("main.zig");
 const App = root.App;
 const InputUI = @import("settings_input.zig").ForHost(App);
-const PaintUI = @import("settings_paint.zig").ForHost(App);
 const testFonts = root.testFonts;
 const testPixel = root.testPixel;
 const settings_header_height = pages.settings_header_height;
@@ -144,7 +143,7 @@ test "sidebar anchors, New profile and Search retain one document and one draft"
     try app.settings_editor.?.append("Dev");
     var enter = std.mem.zeroes(c.SDL_KeyboardEvent);
     enter.key = c.SDLK_RETURN;
-    try InputUI.settingsKey(&app, enter);
+    try app.settingsKey(enter);
     try std.testing.expectEqualStrings("Dev", app.settingsConfiguration().value.profiles[0].name);
     try std.testing.expectEqual(@as(usize, 0), configuration.value.profiles.len);
     app.settingsCancel();
@@ -238,7 +237,7 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     };
     var event_value = std.mem.zeroes(c.SDL_KeyboardEvent);
     event_value.key = c.SDLK_RETURN;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expect(app.settings_editor.?.editing == null);
     const startup_label = InputUI.startupForm(&app).row(0);
     try InputUI.settingsClick(&app, startup_label.x + 8, startup_label.y + 10, 1);
@@ -251,11 +250,11 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     try app.settings_editor.?.append("not a profile");
     try std.testing.expectEqualStrings("local", app.settings_editor.?.buffer[0..app.settings_editor.?.len]);
     event_value.key = c.SDLK_DOWN;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expectEqualStrings("build", app.settings_editor.?.buffer[0..app.settings_editor.?.len]);
     try std.testing.expectEqualStrings("local", (try configuration.defaultProfile()).id);
     event_value.key = c.SDLK_ESCAPE;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expect(app.settings_editor.?.editing == null);
 
     try InputUI.settingsClick(&app, control.x + 10, control.y + 10, 1);
@@ -268,10 +267,10 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     try std.testing.expectEqual(settings.Target.default_profile, app.settings_editor.?.editing.?);
     try std.testing.expect(!configuration.value.discover_shells);
     event_value.key = c.SDLK_ESCAPE;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expect(app.settings_editor.?.editing == null);
     event_value.key = c.SDLK_DOWN;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expectEqual(@as(usize, 0), app.settings_editor.?.list.selected);
 
     app.settings_editor.?.page = .defaults;
@@ -323,14 +322,14 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
 
     event_value.key = c.SDLK_F;
     event_value.mod = c.SDL_KMOD_CTRL;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try app.settings_editor.?.append("palette");
     try std.testing.expect(app.settings_editor.?.search);
     event_value.mod = 0;
     event_value.key = c.SDLK_ESCAPE;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expect(!app.settings_editor.?.search and app.settings_editor.?.content_focus);
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expect(app.settings_editor == null);
 }
 
@@ -572,7 +571,7 @@ test "inline Profile editing, deletion and search preserve the global draft tran
     try app.settings_editor.?.append("Renamed");
     var enter = std.mem.zeroes(c.SDL_KeyboardEvent);
     enter.key = c.SDLK_RETURN;
-    try InputUI.settingsKey(&app, enter);
+    try app.settingsKey(enter);
     try std.testing.expect(app.settings_editor.?.editing == null);
     try std.testing.expectEqualStrings("Renamed", app.settingsConfiguration().value.profiles[0].name);
     try std.testing.expectEqualStrings("Build", configuration.value.profiles[0].name);
@@ -658,7 +657,7 @@ test "Profiles cards paint inside the shared page viewport with an outer scrollb
     };
     const colors = try app.uiPalette();
     app.settings_scroll_offset = InputUI.settingsDocument(&app).anchor(4);
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const saved = InputUI.profilesForm(&app).card(1);
     try std.testing.expectEqual(colors.panel, try testPixel(surface, @intFromFloat(saved.x + 8), @intFromFloat(saved.y + 61)));
@@ -668,7 +667,7 @@ test "Profiles cards paint inside the shared page viewport with an outer scrollb
     try std.testing.expect(bar.track.x > saved.x + saved.width);
     try std.testing.expectEqual(colors.muted, try testPixel(surface, @intFromFloat(bar.thumb.x + bar.thumb.width / 2), @intFromFloat(bar.thumb.y + bar.thumb.height / 2)));
     app.settings_scroll_offset = 100000;
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const scanned = InputUI.profilesForm(&app).card(2);
     try std.testing.expectEqual(colors.panel, try testPixel(surface, @intFromFloat(scanned.x + 8), @intFromFloat(scanned.y + scanned.height - 20)));
@@ -677,7 +676,7 @@ test "Profiles cards paint inside the shared page viewport with an outer scrollb
     app.settings_editor.?.profile = 1;
     const expanded = InputUI.profilesForm(&app);
     app.settings_scroll_offset = InputUI.settingsDocument(&app).view.offset + expanded.detailCard().y - InputUI.settingsBody(&app).y - 16;
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const detail = InputUI.profilesForm(&app).detailCard();
     try std.testing.expect(InputUI.profilesForm(&app).view.scrollbar() == null);
@@ -724,7 +723,7 @@ test "one Settings document paints adjacent sections and tracks the sidebar on s
     const appearance_card = InputUI.appearanceForm(&app).card(0);
     try std.testing.expect(InputUI.settingsBody(&app).contains(startup.x + 8, startup.y + 74));
     try std.testing.expect(InputUI.settingsBody(&app).contains(appearance_card.x + 8, appearance_card.y + 74));
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     try std.testing.expectEqual(colors.panel, try testPixel(surface, @intFromFloat(startup.x + 8), @intFromFloat(startup.y + 74)));
     try std.testing.expectEqual(colors.panel, try testPixel(surface, @intFromFloat(appearance_card.x + 8), @intFromFloat(appearance_card.y + 74)));
@@ -734,7 +733,7 @@ test "one Settings document paints adjacent sections and tracks the sidebar on s
     try std.testing.expectEqual(colors.active, try testPixel(surface, @intFromFloat(nav_startup.x + 4), @intFromFloat(nav_startup.y + 4)));
     const nav_appearance = InputUI.settingsNavRow(&app, 1);
     app.settings_scroll_offset = InputUI.settingsDocument(&app).anchor(1);
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     try std.testing.expectEqual(@as(usize, 1), InputUI.settingsDocument(&app).active());
     try std.testing.expectEqual(colors.active, try testPixel(surface, @intFromFloat(nav_appearance.x + 4), @intFromFloat(nav_appearance.y + 4)));
@@ -777,7 +776,7 @@ test "shortcut cards paint separately from the page and retain the outer scrollb
     };
     const colors = try app.uiPalette();
     app.settings_scroll_offset = InputUI.settingsDocument(&app).anchor(3);
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const first = InputUI.shortcutForm(&app).card(0);
     // The Settings card and its header/sidebar elbow share the tab chip's
@@ -796,7 +795,7 @@ test "shortcut cards paint separately from the page and retain the outer scrollb
     try std.testing.expect(bar.track.x > first.x + first.width);
     const last_section = ShortcutForm.sections.len - 1;
     app.settings_scroll_offset = InputUI.settingsDocument(&app).formTop(3) + ShortcutForm.cardTop(last_section) + ShortcutForm.cardHeight(last_section) - InputUI.settingsBody(&app).height + 20;
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const last = InputUI.shortcutForm(&app).card(ShortcutForm.sections.len - 1);
     try std.testing.expectEqual(colors.panel, try testPixel(surface, @intFromFloat(last.x + 8), @intFromFloat(last.y + last.height - 20)));
@@ -804,7 +803,7 @@ test "shortcut cards paint separately from the page and retain the outer scrollb
     app.settings_editor.?.page = .startup;
     app.settings_editor.?.editing = .default_profile;
     app.settings_scroll_offset = 0;
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const select = InputUI.startupForm(&app).select();
     const menu = InputUI.settingsDropdown(&app);
@@ -817,7 +816,7 @@ test "shortcut cards paint separately from the page and retain the outer scrollb
     app.settings_editor.?.page = .colors;
     const before_preview = InputUI.colorForm(&app);
     app.settings_scroll_offset = InputUI.settingsDocument(&app).formTop(2) + before_preview.previewTop() + ColorForm.preview_height - InputUI.settingsBody(&app).height + ColorForm.outer_inset;
-    try PaintUI.drawSettings(&app);
+    try app.drawSettings();
     try std.testing.expect(c.SDL_RenderPresent(renderer));
     const color_form = InputUI.colorForm(&app);
     const preview = color_form.previewCard();
@@ -1162,7 +1161,7 @@ test "settings cards share symmetric painted and pointer geometry" {
     app.color_drag = null;
     var event_value = std.mem.zeroes(c.SDL_KeyboardEvent);
     event_value.key = c.SDLK_ESCAPE;
-    try InputUI.settingsKey(&app, event_value);
+    try app.settingsKey(event_value);
     try std.testing.expect(app.settings_editor.?.editing == null);
     const reopened = InputUI.settingsEditButton(InputUI.colorForm(&app).row(1));
     try InputUI.settingsClick(&app, reopened.x + 8, reopened.y + 8, 1);

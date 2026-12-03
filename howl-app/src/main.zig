@@ -305,6 +305,15 @@ pub const App = struct {
 
     const InputUI = settings_input.ForHost(@This());
     const PaintUI = settings_paint.ForHost(@This());
+    /// Concrete color and drawing sink used by the shared Settings document.
+    pub const SettingsColor = c.SDL_Color;
+    /// The incumbent renderer remains a concrete sink, not a second document.
+    pub const SettingsSink = HeaderSink;
+    /// Paint the shared Settings document in the incumbent frame.
+    pub fn drawSettings(self: *App) !void {
+        var sink: SettingsSink = .{ .app = self };
+        try PaintUI.drawSettings(self, &sink);
+    }
 
     fn deinit(self: *App) void {
         self.discardSettings();
@@ -547,7 +556,8 @@ pub const App = struct {
         return appearance.resolve(self.configuration.value.app_theme, self.configuration.value.app_colors);
     }
     const applyConfiguration = Work.applyConfiguration;
-    const applyConfigurationAt = Work.applyConfigurationAt;
+    /// Persist a candidate through the shared worker transaction.
+    pub const applyConfigurationAt = Work.applyConfigurationAt;
     const updateConfiguration = Work.updateConfiguration;
 
     /// Concrete incumbent painter staged before the shared worker transaction.
@@ -562,95 +572,29 @@ pub const App = struct {
         self.ui_fonts.* = owned;
         self.header_cache.picture = null;
     }
-    /// Enter or leave Settings while preserving the staged edit contract.
-    pub fn toggleSettings(self: *App) !void {
-        try self.finishRename(false);
-        if (self.settings_editor != null) {
-            self.closeSettings();
-            try self.gainKeyboard();
-            return;
-        }
-        try self.loseKeyboard();
-        self.clearPalette();
-        self.settings_editor = .{};
-        self.settings_scroll_offset = 0;
-        self.settings_scroll_grab = null;
-    }
-    /// Return the staged Settings configuration when one exists.
-    pub fn settingsConfiguration(self: *const App) *const config.Config {
-        return if (self.settings_draft) |*draft| draft else self.configuration;
-    }
-    /// Release a staged Settings draft and clear its editor state.
-    pub fn discardSettings(self: *App) void {
-        if (self.settings_draft) |*draft| draft.deinit();
-        self.settings_draft = null;
-        if (self.settings_editor) |*editor| {
-            editor.cancel();
-            // An unsaved new profile can vanish on Cancel. Never keep its
-            // now-invalid index as an expanded disclosure.
-            if (editor.profile >= self.configuration.profileCount()) {
-                editor.profile = 0;
-                editor.details_open = false;
-                editor.form_row = 0;
-            }
-        }
-    }
-    fn closeSettings(self: *App) void {
-        const pending = self.settings_draft != null or (if (self.settings_editor) |editor| editor.editing != null else false);
-        self.discardSettings();
-        self.settings_editor = null;
-        self.settings_scroll_grab = null;
-        if (pending) self.setNotice("Unsaved settings discarded");
-    }
-    /// Discard pending Settings edits without mutating live configuration.
-    pub fn settingsCancel(self: *App) void {
-        const had_changes = self.settings_draft != null or self.settings_editor.?.editing != null;
-        self.discardSettings();
-        if (had_changes) self.setNotice("Unsaved settings discarded");
-    }
-    /// Commit staged Settings using the configured application path.
-    pub fn settingsSave(self: *App) !void {
-        if (self.settings_draft == null and self.settings_editor.?.editing == null) return;
-        const target = try config.Config.path(allocator, self.init.environ_map);
-        defer allocator.free(target);
-        try self.settingsSaveAt(.cwd(), target);
-    }
-    /// Commit a validated Settings draft at an explicit testable path.
-    pub fn settingsSaveAt(self: *App, dir: std.Io.Dir, target: []const u8) !void {
-        const editor = &self.settings_editor.?;
-        if (editor.recording) {
-            self.setNotice("Capture a shortcut or press Esc first");
-            return;
-        }
-        if (editor.editing) |field_target| try self.changeSetting(field_target, editor.buffer[0..editor.len]);
-        if (self.settings_draft) |*draft| {
-            try self.applyConfigurationAt(draft, dir, target);
-            draft.deinit();
-            self.settings_draft = null;
-            self.setNotice("Settings saved");
-        }
-    }
-    /// Guard profile retirement while any live terminal still borrows its recipe.
-    pub fn profileInUse(self: *App, index: u8) !bool {
-        const id = (try self.settingsConfiguration().profile(index)).id;
-        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| {
-            const t = value.?;
-            if (std.mem.eql(u8, t.recipe.value.id, id)) return true;
-            for (t.panes) |maybe| if (maybe) |p| {
-                if (std.mem.eql(u8, p.recipe.value.id, id)) return true;
-            };
-        }
-        return false;
-    }
-    /// Stage one validated Settings mutation without writing a file.
-    pub fn changeSetting(self: *App, target: settings.Target, text: []const u8) !void {
-        if (target == .delete_profile and try self.profileInUse(target.delete_profile)) return error.ProfileInUse;
-        const candidate = try settings.change(self.settingsConfiguration(), self.init.io, target, text);
-        if (self.settings_draft) |*draft| draft.deinit();
-        self.settings_draft = candidate;
+    /// Shared Settings transaction and modal policy.
+    pub const toggleSettings = InputUI.toggleSettings;
+    /// Shared Settings transaction and modal policy.
+    pub const settingsConfiguration = InputUI.settingsConfiguration;
+    /// Shared Settings transaction and modal policy.
+    pub const discardSettings = InputUI.discardSettings;
+    /// Shared Settings transaction and modal policy.
+    pub const closeSettings = InputUI.closeSettings;
+    /// Shared Settings transaction and modal policy.
+    pub const settingsCancel = InputUI.settingsCancel;
+    /// Shared Settings transaction and modal policy.
+    pub const settingsSave = InputUI.settingsSave;
+    /// Shared Settings transaction and modal policy.
+    pub const settingsSaveAt = InputUI.settingsSaveAt;
+    /// Shared Settings transaction and modal policy.
+    pub const profileInUse = InputUI.profileInUse;
+    /// Shared Settings transaction and modal policy.
+    pub const changeSetting = InputUI.changeSetting;
+
+    /// Retire incumbent Settings composition at a logical field boundary.
+    pub fn settingsFieldBoundary(self: *App) void {
         self.cancelComposition();
-        self.settings_editor.?.cancel();
-        self.setNotice("Pending changes — Save to apply");
+        self.keyboard.retireOverlay();
     }
     /// Open the app-owned font picker for one Settings field.
     pub fn openFontChooser(self: *App, mode: font_chooser.Mode, current_path: []const u8) !void {
@@ -850,9 +794,11 @@ pub const App = struct {
 
     /// Apply UTF-8 keyboard edits to a caller-owned bounded text buffer.
     pub fn textKey(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, event_value: c.SDL_KeyboardEvent) !bool {
-        const key = event_value.key;
-        const mods = sdl_input.semanticModifiers(event_value.mod);
-        switch (@import("field_policy.zig").keyEdit(edit, buffer, len, sdl_input.shortcutKey(key), mods) catch |failure| return failure) {
+        return self.settingsTextKey(edit, buffer, len, sdl_input.shortcutKey(event_value.key), sdl_input.semanticModifiers(event_value.mod), null);
+    }
+    /// Selected SDL edit and clipboard effects for neutral Settings input.
+    pub fn settingsTextKey(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, key: ?keybindings.Key, mods: vt.Terminal.InputModifier, _: ?[]const u8) !bool {
+        switch (@import("field_policy.zig").keyEdit(edit, buffer, len, key, mods) catch |failure| return failure) {
             .ignored, .navigated => return false,
             .select_all => {
                 self.keyboard.suppress_text = true;
@@ -860,7 +806,7 @@ pub const App = struct {
             },
             .changed => return true,
             .copy, .cut => {
-                const action = if (key == c.SDLK_X) @import("field_policy.zig").KeyEdit.cut else .copy;
+                const action = if (key != null and key.? == .ascii and key.?.ascii == 'x') @import("field_policy.zig").KeyEdit.cut else .copy;
                 self.keyboard.suppress_text = true;
                 if (try edit.editor.selected(buffer[0..len.*])) |range| {
                     try self.copyClipboard(buffer[range.start..range.end]);
@@ -879,6 +825,10 @@ pub const App = struct {
                 return true;
             },
         }
+    }
+    /// Translate one actual incumbent keyboard event into shared Settings policy.
+    pub fn settingsKey(self: *App, event_value: c.SDL_KeyboardEvent) !void {
+        return InputUI.settingsKey(self, sdl_input.shortcutKey(event_value.key), sdl_input.semanticModifiers(event_value.mod), null);
     }
     /// Paint an editable text field using the shared UI style.
     pub fn drawField(self: *App, rect: layout.Rect, edit: *widgets.Text, text: []const u8, placeholder: []const u8, active: bool) !void {
@@ -1066,7 +1016,7 @@ pub const App = struct {
                 switch (route) {
                     .handled => {},
                     .command => |target| try self.dispatch(target),
-                    .overlay => if (self.rename_editor != null) try self.renameKey(value.key) else if (self.chooser != null) try self.chooserKey(value.key) else if (self.settings_editor != null) try InputUI.settingsKey(self, value.key) else if (self.palette != null) try self.paletteKey(value.key.key, value.key.mod) else try self.findKey(value.key),
+                    .overlay => if (self.rename_editor != null) try self.renameKey(value.key) else if (self.chooser != null) try self.chooserKey(value.key) else if (self.settings_editor != null) try self.settingsKey(value.key) else if (self.palette != null) try self.paletteKey(value.key.key, value.key.mod) else try self.findKey(value.key),
                 }
             },
             c.SDL_EVENT_TEXT_EDITING => {
@@ -1472,31 +1422,7 @@ pub const App = struct {
             if (std.math.isFinite(delta)) chooser.list.scroll(@intFromFloat(std.math.clamp(-delta * 3, -256, 256)), chooser.result_count, self.chooserVisible());
             return;
         }
-        if (self.settings_editor) |*editor| {
-            self.wheel.reset();
-            if (!std.math.isFinite(delta)) return;
-            if (editor.editing) |target| {
-                if (settings.choiceCount(target, self.settingsConfiguration()) != 0 and InputUI.settingsDropdown(self).rect.contains(wheel.x, wheel.y)) {
-                    const offset: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
-                    editor.choice_list.scroll(offset, settings.choiceCount(target, self.settingsConfiguration()), InputUI.settingsDropdown(self).rows.visible());
-                    try editor.selectChoice(self.settingsConfiguration(), editor.choice_list.selected);
-                    return;
-                }
-            }
-            if (InputUI.settingsFormView(self)) |view| {
-                if (view.bounds.contains(wheel.x, wheel.y)) InputUI.settingsScrollBy(self, -delta * 48);
-                return;
-            }
-            if (editor.editing != null) return;
-            var rows: [settings.row_limit]settings.Row = undefined;
-            var filtered: [settings.row_limit]u16 = undefined;
-            const count = try settings.rows(self.settingsConfiguration(), &rows);
-            const visible = editor.indices(rows[0..count], &filtered);
-            const offset: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
-            editor.list.scroll(offset, visible, InputUI.settingsVisible(self));
-            editor.content_focus = true;
-            return;
-        }
+        if (self.settings_editor != null) return InputUI.settingsWheel(self, wheel);
         if (self.palette != null) return self.paletteScroll(delta);
         try self.wheelTerminal(wheel);
     }
@@ -1665,17 +1591,11 @@ pub const App = struct {
             return self.setPointer(if (self.chooserField().contains(x, y)) 2 else null);
         }
         if (self.settings_editor) |*e| {
+            try InputUI.settingsHover(self, x, y);
             if (InputUI.settingsFormView(self) != null) {
-                e.list.hovered = null;
                 const text_field = e.editing != null and !(settings.Row{ .page = e.page, .label = "", .target = e.editing.? }).choice();
                 return self.setPointer(if (text_field and InputUI.settingsField(self).contains(x, y)) 2 else null);
             }
-            var all: [settings.row_limit]settings.Row = undefined;
-            var indices: [settings.row_limit]u16 = undefined;
-            const count = try settings.rows(self.settingsConfiguration(), &all);
-            const shown = e.indices(all[0..count], &indices);
-            const start = InputUI.settingsStart(self, shown);
-            e.list.hovered = if (InputUI.settingsRows(self).hit(x, y)) |row| if (start + row < shown) start + row else null else null;
             return self.setPointer(if ((e.search or (e.editing != null and !(settings.Row{ .page = e.page, .label = "", .target = e.editing.? }).choice())) and InputUI.settingsField(self).contains(x, y)) 2 else null);
         }
         if (self.rename_editor != null) return self.setPointer(if ((try self.renameField()).contains(x, y)) 2 else null);
@@ -1779,6 +1699,34 @@ pub const App = struct {
         pub fn field(self: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
             try self.app.drawField(rect, edit, bytes, placeholder, active);
         }
+        /// Draw a label in the current application palette.
+        pub fn plainLabel(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32) !void {
+            try self.app.clippedText(bytes, rect, x);
+        }
+        /// Draw a free-standing title.
+        pub fn text(self: HeaderSink, bytes: []const u8, x: f32, y: f32) !void {
+            try self.app.drawText(bytes, x, y);
+        }
+        /// Select the document's clipped viewport.
+        pub fn setClip(self: *HeaderSink, rect: layout.Rect) !void {
+            try drawing.setClip(self.app.renderer, rect);
+        }
+        /// Restore the frame viewport.
+        pub fn clearClip(self: *HeaderSink) void {
+            drawing.clearClip(self.app.renderer);
+        }
+        /// Shared styled field with incumbent text painting.
+        pub fn fieldStyled(self: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool, round_corners: bool) !void {
+            try self.app.drawFieldStyled(rect, edit, bytes, placeholder, active, round_corners);
+        }
+        /// Shared list highlight paint.
+        pub fn listRow(self: HeaderSink, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
+            try self.app.drawPickerListRow(self, rect, selected, hovered, focused);
+        }
+        /// Shared list scrollbar.
+        pub fn listScroll(self: HeaderSink, rows: widgets.Rows, first: usize, count: usize) !void {
+            try self.app.drawPickerListScroll(self, rows, first, count);
+        }
         /// Map the exact shared icon to the incumbent catalog.
         pub fn icon(self: HeaderSink, name: @import("header_paint.zig").Icon, rect: layout.Rect, color: c.SDL_Color) !void {
             try icons.draw(self.app.renderer, switch (name) {
@@ -1787,6 +1735,10 @@ pub const App = struct {
                 .plus => .plus,
                 .chevron_right => .chevron_right,
                 .ellipsis => .ellipsis,
+                .search => .search,
+                .chevron_up => .chevron_up,
+                .chevron_down => .chevron_down,
+                .pencil => .pencil,
             }, rect, color);
         }
     };
@@ -1920,7 +1872,7 @@ pub const App = struct {
         }
         try self.drawToast(c.SDL_GetTicks());
         if (self.palette != null) try self.drawPalette();
-        if (self.settings_editor != null) try PaintUI.drawSettings(self);
+        if (self.settings_editor != null) try self.drawSettings();
         if (self.chooser != null) try self.drawChooser();
         if (self.rename_editor) |*editor| try self.drawField(try self.renameField(), &editor.edit, editor.bytes[0..editor.len], "Automatic title", true);
         try self.drawComposition();

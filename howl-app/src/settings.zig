@@ -1,7 +1,10 @@
 const std = @import("std");
+
+/// Application-owned font chooser selection kind.
+pub const FontChooserMode = union(enum) { family, face: u2 };
 const widgets = @import("widgets.zig");
 const vt = @import("howl_vt");
-const appearance = @import("appearance.zig");
+const appearance = @import("app_palette.zig").ForColor(@import("howl_vt_output_commands").Color);
 const config = @import("config.zig");
 const colors = @import("colors.zig");
 const themes = @import("themes.zig");

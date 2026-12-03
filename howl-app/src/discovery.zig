@@ -1,6 +1,6 @@
 //! Read-only launch discovery. Never executes a candidate or evaluates SSH directives.
 const std = @import("std");
-const c = @import("desktop");
+const c = @import("discovery_match");
 const config = @import("config.zig");
 
 /// A menu holds at most 512 discovered recipes; saved profiles have a separate bound.

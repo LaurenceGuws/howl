@@ -23,7 +23,7 @@ pub const HeaderLabel = struct {
 };
 
 /// Exact common header icon vocabulary.
-pub const Icon = enum { x, minus, plus, chevron_right, ellipsis };
+pub const Icon = enum { x, minus, plus, chevron_right, ellipsis, search, chevron_up, chevron_down, pencil };
 
 /// Specialize only the backend colour representation.
 pub fn ForColor(comptime Color: type) type {

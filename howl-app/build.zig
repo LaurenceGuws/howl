@@ -18,7 +18,6 @@ pub fn build(b: *std.Build) void {
         \\#include <poll.h>
         \\#include <unistd.h>
         \\#include <errno.h>
-        \\#include <fnmatch.h>
     );
     const translation = b.addTranslateC(.{ .root_source_file = header, .target = target, .optimize = optimize });
     // Keep the C API and linked archive at the same pinned SDL revisions.
@@ -50,6 +49,10 @@ pub fn build(b: *std.Build) void {
     const font_module = font_translation.createModule();
     font_module.linkSystemLibrary("fontconfig", .{});
     root.addImport("fontconfig", font_module);
+    // Read-only profile discovery needs only this POSIX ABI, not SDL.
+    const match_header = headers.add("discovery-match.h", "#include <fnmatch.h>\n");
+    const match_translation = b.addTranslateC(.{ .root_source_file = match_header, .target = target, .optimize = optimize });
+    root.addImport("discovery_match", match_translation.createModule());
     root.addImport("desktop", translation.createModule());
     root.addImport("howl_pty", pty.module("howl_pty"));
     root.addImport("howl_vt", vt.module("howl_vt"));
@@ -152,7 +155,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(wattle_build.text_build.addLineProof(b, ui.path("wattle-text"), target, optimize, line, ui.module("wattle_text"), ui.module("wattle_text_test_fonts")));
     test_step.dependOn(wattle_build.text_build.addVisualProof(b, ui.path("wattle-text"), target, optimize, visual, ui.module("wattle_text_test_fonts")));
     const wattle_root = b.createModule(.{ .root_source_file = b.path("src/wattle_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    for ([_][]const u8{ "fontconfig", "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text", "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition" }) |name|
+    for ([_][]const u8{ "discovery_match", "fontconfig", "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text", "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition" }) |name|
         wattle_root.addImport(name, root.import_table.get(name).?);
     wattle_root.addImport("wattle_window", window.module("wattle_window_libwayland"));
     wattle_root.addImport("wattle_render", render.module("wattle_render"));

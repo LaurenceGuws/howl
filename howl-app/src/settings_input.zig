@@ -1,6 +1,5 @@
 //! Settings interaction and host-bound geometry; stage mutations through App policy.
 const std = @import("std");
-const c = @import("desktop");
 const vt = @import("howl_vt");
 const chrome = @import("chrome.zig");
 const color_config = @import("colors.zig");
@@ -10,7 +9,6 @@ const widgets = @import("widgets.zig");
 const layout = @import("layout.zig");
 const discovery = @import("discovery.zig");
 const keybindings = @import("keybindings.zig");
-const input = @import("sdl_input.zig");
 const pages = @import("settings_pages.zig");
 const allocator = std.heap.smp_allocator;
 const SettingsHeaderAction = pages.SettingsHeaderAction;
@@ -25,10 +23,137 @@ const settings_nav_top = pages.settings_nav_top;
 const settings_card_gutter = pages.settings_card_gutter;
 const settings_card_padding = pages.settings_card_padding;
 
-/// Bind Settings pointer and keyboard behavior to its concrete SDL host type.
+/// Bind shared Settings interaction and geometry to the selected host.
 pub fn ForHost(comptime Host: type) type {
     return struct {
         const Input = @This();
+
+        /// Route wheel facts within the current Settings document or dropdown.
+        pub fn settingsWheel(self: *Host, wheel: @import("pointer.zig").Scroll) !void {
+            const delta = wheel.detents();
+            const editor = &self.settings_editor.?;
+            self.wheel.reset();
+            if (!std.math.isFinite(delta)) return;
+            if (editor.editing) |target| {
+                if (settings.choiceCount(target, self.settingsConfiguration()) != 0 and Input.settingsDropdown(self).rect.contains(wheel.x, wheel.y)) {
+                    const offset: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
+                    editor.choice_list.scroll(offset, settings.choiceCount(target, self.settingsConfiguration()), Input.settingsDropdown(self).rows.visible());
+                    try editor.selectChoice(self.settingsConfiguration(), editor.choice_list.selected);
+                    return;
+                }
+            }
+            if (Input.settingsFormView(self)) |view| {
+                if (view.bounds.contains(wheel.x, wheel.y)) Input.settingsScrollBy(self, -delta * 48);
+                return;
+            }
+            if (editor.editing != null) return;
+            var rows: [settings.row_limit]settings.Row = undefined;
+            var filtered: [settings.row_limit]u16 = undefined;
+            const count = try settings.rows(self.settingsConfiguration(), &rows);
+            const visible = editor.indices(rows[0..count], &filtered);
+            const offset: i32 = @intFromFloat(std.math.clamp(-delta * 3, -256, 256));
+            editor.list.scroll(offset, visible, Input.settingsVisible(self));
+            editor.content_focus = true;
+            return;
+        }
+
+        /// Enter or leave Settings while preserving the staged edit contract.
+        pub fn toggleSettings(self: *Host) !void {
+            try self.finishRename(false);
+            if (self.settings_editor != null) {
+                self.closeSettings();
+                try self.gainKeyboard();
+                return;
+            }
+            try self.loseKeyboard();
+            self.clearPalette();
+            self.settings_editor = .{};
+            self.settings_scroll_offset = 0;
+            self.settings_scroll_grab = null;
+        }
+        /// Return the staged Settings configuration when one exists.
+        pub fn settingsConfiguration(self: *const Host) *const config.Config {
+            return if (self.settings_draft) |*draft| draft else self.configuration;
+        }
+        /// Release a staged Settings draft and clear its editor state.
+        pub fn discardSettings(self: *Host) void {
+            if (self.settings_draft) |*draft| draft.deinit();
+            self.settings_draft = null;
+            self.color_drag = null;
+            self.settings_scroll_grab = null;
+            if (self.settings_editor) |*editor| {
+                editor.cancel();
+                // An unsaved new profile can vanish on Cancel. Never keep its
+                // now-invalid index as an expanded disclosure.
+                if (editor.profile >= self.configuration.profileCount()) {
+                    editor.profile = 0;
+                    editor.details_open = false;
+                    editor.form_row = 0;
+                }
+            }
+        }
+        /// Retire the Settings modal and discard any unsaved draft.
+        pub fn closeSettings(self: *Host) void {
+            const pending = self.settings_draft != null or (if (self.settings_editor) |editor| editor.editing != null else false);
+            self.settingsFieldBoundary();
+            self.discardSettings();
+            self.settings_editor = null;
+            self.color_drag = null;
+            self.settings_scroll_grab = null;
+            if (pending) self.setNotice("Unsaved settings discarded");
+        }
+        /// Discard pending Settings edits without mutating live configuration.
+        pub fn settingsCancel(self: *Host) void {
+            const had_changes = self.settings_draft != null or self.settings_editor.?.editing != null;
+            self.settingsFieldBoundary();
+            self.discardSettings();
+            if (had_changes) self.setNotice("Unsaved settings discarded");
+        }
+        /// Commit staged Settings using the configured application path.
+        pub fn settingsSave(self: *Host) !void {
+            if (self.settings_draft == null and self.settings_editor.?.editing == null) return;
+            const target = try config.Config.path(allocator, self.init.environ_map);
+            defer allocator.free(target);
+            try self.settingsSaveAt(.cwd(), target);
+        }
+        /// Commit a validated Settings draft at an explicit testable path.
+        pub fn settingsSaveAt(self: *Host, dir: std.Io.Dir, target: []const u8) !void {
+            const editor = &self.settings_editor.?;
+            if (editor.recording) {
+                self.setNotice("Capture a shortcut or press Esc first");
+                return;
+            }
+            if (editor.editing) |field_target| try self.changeSetting(field_target, editor.buffer[0..editor.len]);
+            if (self.settings_draft) |*draft| {
+                try self.applyConfigurationAt(draft, dir, target);
+                draft.deinit();
+                self.settings_draft = null;
+                self.setNotice("Settings saved");
+            }
+        }
+        /// Guard profile retirement while any live terminal still borrows its recipe.
+        pub fn profileInUse(self: *Host, index: u8) !bool {
+            const id = (try self.settingsConfiguration().profile(index)).id;
+            for (self.workspace.tabs[0..self.workspace.tab_count]) |value| {
+                const t = value.?;
+                if (std.mem.eql(u8, t.recipe.value.id, id)) return true;
+                for (t.panes) |maybe| if (maybe) |p| {
+                    if (std.mem.eql(u8, p.recipe.value.id, id)) return true;
+                };
+            }
+            return false;
+        }
+        /// Stage one validated Settings mutation without writing a file.
+        pub fn changeSetting(self: *Host, target: settings.Target, text: []const u8) !void {
+            if (target == .delete_profile and try self.profileInUse(target.delete_profile)) return error.ProfileInUse;
+            const candidate = try settings.change(self.settingsConfiguration(), self.init.io, target, text);
+            if (self.settings_draft) |*draft| draft.deinit();
+            self.settings_draft = candidate;
+            self.settingsFieldBoundary();
+            self.settings_editor.?.cancel();
+            self.setNotice("Pending changes — Save to apply");
+        }
+
         /// Rectangle of the right-side Settings shell after window sizing.
         pub fn settingsRect(self: *const Host) layout.Rect {
             const width = @min(860, @max(1, self.width - 16));
@@ -64,7 +189,7 @@ pub fn ForHost(comptime Host: type) type {
         /// Enter or exit global search and reset its transient selection.
         pub fn settingsSetSearch(self: *Host, enabled: bool) void {
             const e = &self.settings_editor.?;
-            self.cancelComposition();
+            self.settingsFieldBoundary();
             if (e.editing != null) e.cancel();
             if (enabled and !e.search) e.search_origin_offset = self.settings_scroll_offset;
             e.search = enabled;
@@ -337,7 +462,7 @@ pub fn ForHost(comptime Host: type) type {
                 // not field rows; reveal their owning saved profile.
                 if (!found and e.page == .defaults and e.details_open) e.form_row = e.profile;
                 Input.settingsRevealRow(self, e.page, e.form_row);
-                self.cancelComposition();
+                self.settingsFieldBoundary();
                 return;
             }
             if (row.target == .information or row.target == .scanned) return;
@@ -359,7 +484,7 @@ pub fn ForHost(comptime Host: type) type {
                     return;
                 }
             }
-            self.cancelComposition();
+            self.settingsFieldBoundary();
             if (row.editable()) {
                 try e.begin(row, self.settingsConfiguration());
                 if (row.target == .binding) {
@@ -494,6 +619,21 @@ pub fn ForHost(comptime Host: type) type {
             e.button = null;
         }
 
+        /// Keep the search-list hover tied to the current filtered viewport.
+        pub fn settingsHover(self: *Host, x: f32, y: f32) !void {
+            const e = &self.settings_editor.?;
+            if (Input.settingsFormView(self) != null) {
+                e.list.hovered = null;
+                return;
+            }
+            var all: [settings.row_limit]settings.Row = undefined;
+            var indices: [settings.row_limit]u16 = undefined;
+            const count = try settings.rows(self.settingsConfiguration(), &all);
+            const shown = e.indices(all[0..count], &indices);
+            const start = Input.settingsStart(self, shown);
+            e.list.hovered = if (Input.settingsRows(self).hit(x, y)) |row| if (start + row < shown) start + row else null else null;
+        }
+
         /// Route Settings pointer input through the owning page geometry.
         pub fn settingsClick(self: *Host, x: f32, y: f32, clicks: u8) !void {
             const e = &self.settings_editor.?;
@@ -501,7 +641,10 @@ pub fn ForHost(comptime Host: type) type {
             if (Input.settingsHeaderButton(self, .close).contains(x, y)) return self.toggleSettings();
             if (Input.settingsHeaderButton(self, .save).contains(x, y)) return self.settingsSave();
             if (Input.settingsHeaderButton(self, .cancel).contains(x, y)) return self.settingsCancel();
-            if (e.recording) e.cancel(); // A pointer leaves uncompleted capture unchanged.
+            if (e.recording) {
+                self.settingsFieldBoundary();
+                e.cancel(); // A pointer leaves uncompleted capture unchanged.
+            }
             if (Input.settingsHeaderButton(self, .search).contains(x, y)) {
                 if (e.editing) |target| try self.changeSetting(target, e.buffer[0..e.len]);
                 Input.settingsSetSearch(self, !e.search);
@@ -521,6 +664,7 @@ pub fn ForHost(comptime Host: type) type {
                         return;
                     }
                     if (Input.settingsField(self).contains(x, y)) {
+                        self.settingsFieldBoundary();
                         e.cancel();
                         e.content_focus = false;
                         return;
@@ -532,10 +676,12 @@ pub fn ForHost(comptime Host: type) type {
                 }
                 if (e.edit.kind == .color) {
                     for (0..3) |channel| if (Input.colorBar(self, channel).contains(x, y)) {
+                        self.settingsFieldBoundary();
                         self.color_drag = @intCast(channel);
                         return Input.colorPoint(self, @intCast(channel), x);
                     };
                     if (Input.colorReset(self).contains(x, y)) {
+                        self.settingsFieldBoundary();
                         e.len = 0;
                         e.edit = .{ .kind = .color };
                         return;
@@ -558,7 +704,7 @@ pub fn ForHost(comptime Host: type) type {
             if (x < body.x - 12 and y >= box.y + settings_nav_top) {
                 for (0..settings.titles.len) |page| {
                     if (!Input.settingsNavRow(self, page).contains(x, y)) continue;
-                    self.cancelComposition();
+                    self.settingsFieldBoundary();
                     e.page = @fromBackingInt(@intCast(page));
                     e.content_focus = false;
                     e.search = false;
@@ -771,28 +917,30 @@ pub fn ForHost(comptime Host: type) type {
             if (row.editable() and row.choice() and settingsRowField(rect).contains(x, y)) return Input.activateSetting(self, row);
         }
 
-        /// Handle Settings search, inline editing and shortcut capture keys.
-        pub fn settingsKey(self: *Host, event_value: c.SDL_KeyboardEvent) !void {
+        /// Route neutral keyboard identity and text through the existing Settings editor.
+        pub fn settingsKey(self: *Host, key: ?keybindings.Key, mods: vt.Terminal.InputModifier, bytes: ?[]const u8) !void {
             const e = &self.settings_editor.?;
-            const key = event_value.key;
-            const mods = input.semanticModifiers(event_value.mod);
-            if (mods.control and key == c.SDLK_S and !e.recording) return self.settingsSave();
-            if (mods.control and key == c.SDLK_F and !e.recording) {
+            const named = if (key) |k| if (k == .named) k.named else null else null;
+            const ascii = if (key) |k| if (k == .ascii) k.ascii else null else null;
+            if (mods.control and ascii == 's' and !e.recording) return self.settingsSave();
+            if (mods.control and ascii == 'f' and !e.recording) {
                 if (e.editing) |target| try self.changeSetting(target, e.buffer[0..e.len]);
                 Input.settingsSetSearch(self, true);
                 return;
             }
             if (e.recording) {
-                if (key == c.SDLK_ESCAPE) {
-                    self.cancelComposition();
+                if (named == .escape) {
+                    self.settingsFieldBoundary();
                     e.cancel();
                     return;
                 }
-                if (key == c.SDLK_LCTRL or key == c.SDLK_RCTRL or key == c.SDLK_LSHIFT or key == c.SDLK_RSHIFT or
-                    key == c.SDLK_LALT or key == c.SDLK_RALT or key == c.SDLK_LGUI or key == c.SDLK_RGUI) return;
+                if (named) |k| switch (k) {
+                    .left_control, .right_control, .left_shift, .right_shift, .left_alt, .right_alt, .left_super, .right_super => return,
+                    else => {},
+                };
                 self.keyboard.suppress_text = true;
                 var buffer: [64]u8 = undefined;
-                const shortcut = try keybindings.format(input.shortcutKey(key), mods, &buffer);
+                const shortcut = try keybindings.format(key, mods, &buffer);
                 @memcpy(e.buffer[0..shortcut.len], shortcut);
                 e.len = shortcut.len;
                 e.edit = .{ .editor = try @import("wattle_ui_editor").Editor.init(shortcut, shortcut.len, null) };
@@ -801,34 +949,33 @@ pub fn ForHost(comptime Host: type) type {
                 return;
             }
             if (e.editing) |target| {
-                if (key == c.SDLK_ESCAPE) {
-                    self.cancelComposition();
+                if (named == .escape) {
+                    self.settingsFieldBoundary();
                     e.cancel();
-                } else if (key == c.SDLK_TAB) {
-                    try self.changeSetting(target, e.buffer[0..e.len]);
-                } else if (key == c.SDLK_RETURN) {
+                } else if (named == .tab or named == .enter) {
                     try self.changeSetting(target, e.buffer[0..e.len]);
                 } else if (e.button == null) {
                     const row: settings.Row = .{ .page = e.page, .label = "", .target = target };
                     if (row.choice()) {
-                        if (key == c.SDLK_LEFT or key == c.SDLK_UP or key == c.SDLK_RIGHT or key == c.SDLK_DOWN or key == c.SDLK_SPACE) try e.cycle(self.settingsConfiguration(), if (key == c.SDLK_LEFT or key == c.SDLK_UP) -1 else 1);
-                    } else if (try self.textKey(&e.edit, e.buffer[0 .. e.buffer.len - 1], &e.len, event_value)) self.cancelComposition();
+                        if (named == .left or named == .up or named == .right or named == .down or ascii == ' ') try e.cycle(self.settingsConfiguration(), if (named == .left or named == .up) -1 else 1);
+                    } else if (try self.settingsTextKey(&e.edit, e.buffer[0 .. e.buffer.len - 1], &e.len, key, mods, bytes)) self.cancelComposition();
                 }
                 return;
             }
-            if (key == c.SDLK_ESCAPE) {
-                self.cancelComposition();
+            if (named == .escape) {
+                self.settingsFieldBoundary();
                 if (e.search) {
                     Input.settingsSetSearch(self, false);
                 } else try self.toggleSettings();
                 return;
             }
-            if (e.search and (key == c.SDLK_LEFT or key == c.SDLK_RIGHT or key == c.SDLK_HOME or key == c.SDLK_END or key == c.SDLK_DELETE or key == c.SDLK_BACKSPACE or (mods.control and (key == c.SDLK_A or key == c.SDLK_C or key == c.SDLK_X or key == c.SDLK_V)))) {
-                if (try self.textKey(&e.query_edit, &e.query, &e.query_len, event_value)) e.list = .{};
-                return;
+            if (e.search and (bytes != null or named == .left or named == .right or named == .home or named == .end or named == .delete or named == .backspace or (mods.control and (ascii == 'a' or ascii == 'c' or ascii == 'x' or ascii == 'v')))) {
+                if (try self.settingsTextKey(&e.query_edit, &e.query, &e.query_len, key, mods, bytes)) {
+                    e.list = .{};
+                    e.delete_pending = null;
+                }
             }
-            // The Settings sidebar and form controls are pointer navigated.
-            // Keyboard input is reserved for active editors and the search field.
+            // Keyboard input is reserved for active editors and search.
         }
     };
 }

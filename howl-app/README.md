@@ -358,12 +358,16 @@ Provider popup placement and terminal IME remain separate qualification scope.
 The shared configuration transaction stages the selected host painter and
 worker geometry before atomic persistence, with preview and rollback
 through the same owner. Wattle's transaction has actual worker/painter
-proofs; its Settings document and input are not yet connected.
+proofs. Both hosts now compose the same Settings document, input,
+search, controls and Save/Cancel owner. Live Wattle qualification covers
+font-size staging, atomic Save, Cancel and the worker's resized lattice,
+plus long-field provider editing. Installed-font family/face browsing
+remains explicitly unavailable on Wattle until its preview is migrated.
 Editable-field surrounding text is a scalar-aligned window of at most
 4000 UTF-8 bytes retaining the full selection. An oversized selection
 omits surrounding text; stale cropped or out-of-window deletion refuses
 without mutating the field. Commit and preedit remain independent.
-Settings, clipboard copy/paste/consent, drops, hyperlink activation and
+Clipboard copy/paste/consent, drops, hyperlink activation and
 additional windows remain unavailable or unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
