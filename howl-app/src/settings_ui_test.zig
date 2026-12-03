@@ -10,7 +10,6 @@ const chrome = @import("chrome.zig");
 const appearance = @import("appearance.zig");
 const color_config = @import("colors.zig");
 const keybindings = @import("keybindings.zig");
-const input = @import("input.zig");
 const font_owner = @import("fonts.zig");
 const pages = @import("settings_pages.zig");
 const root = @import("main.zig");

@@ -10,7 +10,7 @@ const widgets = @import("widgets.zig");
 const layout = @import("layout.zig");
 const discovery = @import("discovery.zig");
 const keybindings = @import("keybindings.zig");
-const input = @import("input.zig");
+const input = @import("sdl_input.zig");
 const pages = @import("settings_pages.zig");
 const allocator = std.heap.smp_allocator;
 const SettingsHeaderAction = pages.SettingsHeaderAction;
@@ -792,7 +792,7 @@ pub fn ForHost(comptime Host: type) type {
                     key == c.SDLK_LALT or key == c.SDLK_RALT or key == c.SDLK_LGUI or key == c.SDLK_RGUI) return;
                 self.keyboard.suppress_text = true;
                 var buffer: [64]u8 = undefined;
-                const shortcut = try keybindings.format(key, event_value.mod, &buffer);
+                const shortcut = try keybindings.format(input.shortcutKey(key), mods, &buffer);
                 @memcpy(e.buffer[0..shortcut.len], shortcut);
                 e.len = shortcut.len;
                 e.edit = .{ .editor = try @import("wattle_ui_editor").Editor.init(shortcut, shortcut.len, null) };

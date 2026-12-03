@@ -14,6 +14,7 @@ const chrome = @import("chrome.zig");
 const layout = @import("layout.zig");
 const keybindings = @import("keybindings.zig");
 const input = @import("input.zig");
+const sdl_input = @import("sdl_input.zig");
 const pointer = @import("pointer.zig");
 const composition = @import("composition.zig");
 const config = @import("config.zig");
@@ -242,7 +243,7 @@ pub const App = struct {
     tabs: [tab_limit]?*Tab = @splat(null),
     tab_count: u8 = 0,
     active: u8 = 0,
-    keyboard: input.Keyboard = .{},
+    keyboard: input.Keyboard(c.SDL_SCANCODE_COUNT) = .{},
     preedit: composition.Composition = .{},
     input_timestamp: u64 = 0,
     capture: ?PointerCapture = null,
@@ -1247,7 +1248,7 @@ pub const App = struct {
     /// Apply UTF-8 keyboard edits to a caller-owned bounded text buffer.
     pub fn textKey(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, event_value: c.SDL_KeyboardEvent) !bool {
         const key = event_value.key;
-        const mods = input.semanticModifiers(event_value.mod);
+        const mods = sdl_input.semanticModifiers(event_value.mod);
         if (mods.control and key == c.SDLK_A) {
             try edit.editor.selectAll(buffer[0..len.*]);
             self.keyboard.suppress_text = true;
@@ -1562,7 +1563,7 @@ pub const App = struct {
             c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                 const press = value.type == c.SDL_EVENT_KEY_DOWN;
                 if (press) self.cancelDrag();
-                const mapping = self.bindings.find(value.key.key, value.key.mod);
+                const mapping = self.bindings.find(sdl_input.shortcutKey(value.key.key), sdl_input.semanticModifiers(value.key.mod));
                 const command = if (mapping) |index| blk: {
                     const target = keybindings.definitions[index].target;
                     if (self.chooser != null or self.rename_editor != null) break :blk null;
@@ -1571,7 +1572,7 @@ pub const App = struct {
                     }
                     break :blk target;
                 } else null;
-                const route = try self.keyboard.route(value.key, press, self.pane().owner, command, self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null);
+                const route = try self.keyboard.route(sdl_input.transition(value.key, press), self.pane().owner, command, self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null);
                 switch (route) {
                     .handled => {},
                     .command => |target| try self.dispatch(target),
@@ -1600,7 +1601,7 @@ pub const App = struct {
                 } else if (self.pane().finder != null) try self.findAppend(text) else try self.pane().submit(.{ .input = .{ .committed_text = text } });
             },
             c.SDL_EVENT_MOUSE_BUTTON_DOWN => if (mouseButton(value.button.button)) |button|
-                try self.pointerDown(value.button.x, value.button.y, button, input.semanticModifiers(c.SDL_GetModState()), value.button.clicks),
+                try self.pointerDown(value.button.x, value.button.y, button, sdl_input.semanticModifiers(c.SDL_GetModState()), value.button.clicks),
             c.SDL_EVENT_MOUSE_BUTTON_UP => {
                 const button = mouseButton(value.button.button) orelse return;
                 if (button == .left and self.settings_scroll_grab != null) {
@@ -1629,7 +1630,7 @@ pub const App = struct {
                     try self.selectPoint(p, value.button.x, value.button.y, .extend, true);
                     return;
                 }
-                if (self.capture != null) try self.pointerRelease(button, value.button.x, value.button.y, input.semanticModifiers(c.SDL_GetModState()));
+                if (self.capture != null) try self.pointerRelease(button, value.button.x, value.button.y, sdl_input.semanticModifiers(c.SDL_GetModState()));
                 if (button == .left) self.drag = .none;
             },
             c.SDL_EVENT_MOUSE_MOTION => {
@@ -1646,7 +1647,7 @@ pub const App = struct {
                     self.selectionEdge();
                 } else if (self.capture) |*held| {
                     const point = self.pointerLocation(held.pane, value.motion.x, value.motion.y, true) orelse held.last;
-                    try held.pane.submit(.{ .input = point.event(.move, .none, input.semanticModifiers(c.SDL_GetModState()), held.buttons) });
+                    try held.pane.submit(.{ .input = point.event(.move, .none, sdl_input.semanticModifiers(c.SDL_GetModState()), held.buttons) });
                     held.last = point;
                 } else if (self.drag == .divider) {
                     self.tab().tree.drag(self.drag.divider, value.motion.x, value.motion.y);
@@ -1662,7 +1663,7 @@ pub const App = struct {
                         const frame = p.canvas.frame() orelse return;
                         if (frame.history_offset != 0) return;
                         const point = self.pointerLocation(p, value.motion.x, value.motion.y, false) orelse return;
-                        try p.submit(.{ .input = point.event(.move, .none, input.semanticModifiers(c.SDL_GetModState()), 0) });
+                        try p.submit(.{ .input = point.event(.move, .none, sdl_input.semanticModifiers(c.SDL_GetModState()), 0) });
                     }
                 }
             },
@@ -2194,7 +2195,7 @@ pub const App = struct {
         const slot = self.pointerPane(wheel.mouse_x, wheel.mouse_y) orelse return;
         const p = self.tab().panes[slot].?;
         const frame = p.canvas.frame() orelse return;
-        const mods = input.semanticModifiers(c.SDL_GetModState());
+        const mods = sdl_input.semanticModifiers(c.SDL_GetModState());
         const route = pointer.wheelRoute(frame.history_offset != 0, mods.shift, p.snapshot().interaction, frame.alternate_screen);
         const steps = p.wheel.consume(wheel.y * @as(f32, if (wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) -1 else 1), route);
         if (steps == 0) return;
@@ -3632,7 +3633,7 @@ test "SDL composition stays local, uses its caret area and clears before pane in
     var key_event: c.SDL_KeyboardEvent = std.mem.zeroes(c.SDL_KeyboardEvent);
     key_event.key = c.SDLK_A;
     key_event.scancode = c.SDL_SCANCODE_A;
-    try std.testing.expect((try app.keyboard.route(key_event, true, owner, null, false)) == .handled);
+    try std.testing.expect((try app.keyboard.route(sdl_input.transition(key_event, true), owner, null, false)) == .handled);
     try std.testing.expect(app.keyboard.pending_text != null);
     event_value.edit = .{ .type = c.SDL_EVENT_TEXT_EDITING, .reserved = 0, .timestamp = 302, .windowID = c.SDL_GetWindowID(window), .text = "é界", .start = 2, .length = 0 };
     try app.event(event_value);

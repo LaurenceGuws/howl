@@ -929,7 +929,6 @@ test "maximum saved catalogues fit the settings row budget with all editable env
 }
 
 test "saved shortcut text outlives registry iteration and the previous config" {
-    const c = @import("desktop");
     var candidate = owned: {
         var current = config.Config.defaults(std.testing.allocator);
         defer current.deinit();
@@ -938,12 +937,12 @@ test "saved shortcut text outlives registry iteration and the previous config" {
     defer candidate.deinit();
     try std.testing.expectEqualStrings("Ctrl+Alt+T", candidate.value.keybindings[0].shortcut);
     const loaded = try bindings.Bindings.fromOverrides(candidate.value.keybindings);
-    try std.testing.expectEqual(@as(?usize, 0), loaded.find(c.SDLK_T, c.SDL_KMOD_LCTRL | c.SDL_KMOD_LALT));
+    try std.testing.expectEqual(@as(?usize, 0), loaded.find(.{ .ascii = 't' }, .{ .control = true, .alt = true }));
     var second = try change(&candidate, std.testing.io, .{ .binding = 3 }, "Ctrl+Shift+G");
     defer second.deinit();
     const changed = try bindings.Bindings.fromOverrides(second.value.keybindings);
-    try std.testing.expectEqual(@as(?usize, 3), changed.find(c.SDLK_G, c.SDL_KMOD_LCTRL | c.SDL_KMOD_LSHIFT));
-    try std.testing.expectEqual(@as(?usize, 0), changed.find(c.SDLK_T, c.SDL_KMOD_LCTRL | c.SDL_KMOD_LALT));
+    try std.testing.expectEqual(@as(?usize, 3), changed.find(.{ .ascii = 'g' }, .{ .control = true, .shift = true }));
+    try std.testing.expectEqual(@as(?usize, 0), changed.find(.{ .ascii = 't' }, .{ .control = true, .alt = true }));
 }
 
 test "Profiles interleaves selected recipe details while global search sees all recipes" {

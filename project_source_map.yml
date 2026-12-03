@@ -56,6 +56,13 @@ experimental:
     nonblocking eventfd primitives and the selected notification contract.
     The incumbent SDL host selects sdl_wake.zig; a Wattle host can select
     an app-owned eventfd without an SDL import or relay thread.
+    input.zig owns backend-independent held-key routing and text
+    association; keybindings.zig owns the persisted typed shortcut
+    vocabulary. sdl_input.zig translates the incumbent's reported facts
+    and retains its integration witnesses. Retired terminal/overlay holds
+    remain consumed until physical release, without retaining a worker
+    pointer. The Wattle host will supply its own admitted key facts to
+    this same owner; no synthetic SDL events or second router.
     SDL currently consumes immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,

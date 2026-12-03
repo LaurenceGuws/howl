@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("desktop");
+const VT = @import("howl_vt").Terminal;
 const layout = @import("layout.zig");
 
 /// Daily action vocabulary; execution and contextual availability stay in the app.
@@ -108,28 +108,37 @@ pub const definitions = [_]Definition{
     .{ .target = .{ .pane_swap = .down }, .id = "swap_pane_down", .label = "Swap pane down", .default_shortcut = "", .category = .pane_navigation },
 };
 
-/// Only application modifier bits participate; lock state never changes a shortcut.
-pub fn modifiers(mod: c.SDL_Keymod) u8 {
-    return @as(u8, if (mod & c.SDL_KMOD_SHIFT != 0) 1 else 0) |
-        @as(u8, if (mod & c.SDL_KMOD_CTRL != 0) 2 else 0) |
-        @as(u8, if (mod & c.SDL_KMOD_ALT != 0) 4 else 0) |
-        @as(u8, if (mod & c.SDL_KMOD_GUI != 0) 8 else 0);
+/// The persisted shortcut vocabulary is ASCII or a named functional
+/// key. Null is deliberately unbound, not a fabricated keycode.
+pub const Key = union(enum) { ascii: u7, named: VT.NamedKey };
+
+/// Only application modifier bits participate; locks never affect a chord.
+pub fn modifiers(mod: VT.InputModifier) u8 {
+    return @as(u8, if (mod.shift) 1 else 0) |
+        @as(u8, if (mod.control) 2 else 0) |
+        @as(u8, if (mod.alt) 4 else 0) |
+        @as(u8, if (mod.super) 8 else 0);
 }
 
-/// One normalized chord; key zero represents deliberately unbound.
+fn plusKey(key: Key, shifted: bool) bool {
+    return key == .ascii and (key.ascii == '+' or (key.ascii == '=' and shifted));
+}
+
+/// One normalized, backend-independent chord.
 pub const Shortcut = struct {
-    key: c.SDL_Keycode = 0,
+    key: ?Key = null,
     mods: u8 = 0,
 
-    /// Matches physical SDL keys, treating shifted equals as the Plus key.
-    pub fn matches(self: Shortcut, key: c.SDL_Keycode, mod: c.SDL_Keymod) bool {
-        if (self.key == 0) return false;
+    /// Treat shifted equals as the persisted Plus alias.
+    pub fn matches(self: Shortcut, candidate: ?Key, mod: VT.InputModifier) bool {
+        const wanted = self.key orelse return false;
+        const key = candidate orelse return false;
         var actual = modifiers(mod);
-        if (self.key == c.SDLK_PLUS and (key == c.SDLK_PLUS or (key == c.SDLK_EQUALS and actual & 1 != 0))) {
+        if (wanted == .ascii and wanted.ascii == '+' and plusKey(key, mod.shift)) {
             if (self.mods & 1 == 0) actual &= ~@as(u8, 1);
             return actual == self.mods;
         }
-        return self.key == key and self.mods == actual;
+        return std.meta.eql(wanted, key) and self.mods == actual;
     }
 };
 
@@ -147,11 +156,10 @@ pub fn parse(text: []const u8) error{InvalidShortcut}!Shortcut {
             result.mods |= bit;
             continue;
         }
-        if (result.key != 0) return error.InvalidShortcut;
+        if (result.key != null) return error.InvalidShortcut;
         result.key = try parseKey(token);
-        if (result.key == c.SDLK_UNKNOWN) return error.InvalidShortcut;
     }
-    if (result.key == 0) return error.InvalidShortcut;
+    if (result.key == null) return error.InvalidShortcut;
     return result;
 }
 
@@ -198,7 +206,7 @@ pub const Bindings = struct {
     }
 
     /// Returns the one mapping matching a physical chord.
-    pub fn find(self: *const Bindings, key: c.SDL_Keycode, mod: c.SDL_Keymod) ?usize {
+    pub fn find(self: *const Bindings, key: ?Key, mod: VT.InputModifier) ?usize {
         for (self.rows, 0..) |binding, index| if (binding.shortcut.matches(key, mod)) return index;
         return null;
     }
@@ -207,7 +215,7 @@ pub const Bindings = struct {
     pub fn set(self: *Bindings, index: usize, text: []const u8) SetError!void {
         if (index >= self.rows.len) return error.InvalidMapping;
         const shortcut = try parse(text);
-        if (shortcut.key != 0) for (self.rows, 0..) |binding, other| {
+        if (shortcut.key != null) for (self.rows, 0..) |binding, other| {
             if (other != index and overlaps(binding.shortcut, shortcut)) return error.BindingConflict;
         };
         var next: Binding = .{ .shortcut = shortcut, .len = @intCast(text.len), .customized = !std.mem.eql(u8, text, definitions[index].default_shortcut) };
@@ -227,15 +235,15 @@ test "daily defaults preserve Local mappings, unbound Alt directions and shifted
     try std.testing.expectEqual(@as(usize, 54), definitions.len);
     for (definitions, bindings.rows) |definition, binding| {
         if (definition.target == .pane_focus or definition.target == .pane_resize or definition.target == .pane_swap)
-            try std.testing.expectEqual(@as(c.SDL_Keycode, 0), binding.shortcut.key);
+            try std.testing.expectEqual(@as(?Key, null), binding.shortcut.key);
     }
     for ([_][]const u8{ "rename_tab", "reset_tab_title" }) |id| {
         const index = indexForId(id) orelse return error.MissingBinding;
-        try std.testing.expectEqual(@as(c.SDL_Keycode, 0), bindings.rows[index].shortcut.key);
+        try std.testing.expectEqual(@as(?Key, null), bindings.rows[index].shortcut.key);
     }
     const plus = try parse("Ctrl+Plus");
-    try std.testing.expect(plus.matches(c.SDLK_EQUALS, c.SDL_KMOD_CTRL | c.SDL_KMOD_SHIFT));
-    try std.testing.expect(!plus.matches(c.SDLK_EQUALS, c.SDL_KMOD_SHIFT));
+    try std.testing.expect(plus.matches(.{ .ascii = '=' }, .{ .control = true, .shift = true }));
+    try std.testing.expect(!plus.matches(.{ .ascii = '=' }, .{ .shift = true }));
 }
 
 test "pane actions retain persisted mapping ids while exposing their current meaning" {
@@ -259,8 +267,8 @@ test "pane actions retain persisted mapping ids while exposing their current mea
         .{ .action = "split_down", .shortcut = "F8" },
     };
     const loaded = try Bindings.fromOverrides(&overrides);
-    try std.testing.expectEqual(indexForId("split_right"), loaded.find(c.SDLK_F7, 0));
-    try std.testing.expectEqual(indexForId("split_down"), loaded.find(c.SDLK_F8, 0));
+    try std.testing.expectEqual(indexForId("split_right"), loaded.find(.{ .named = .f7 }, .{}));
+    try std.testing.expectEqual(indexForId("split_down"), loaded.find(.{ .named = .f8 }, .{}));
 }
 
 test "invalid or conflicting saved bindings leave every registry row unchanged" {
@@ -271,70 +279,72 @@ test "invalid or conflicting saved bindings leave every registry row unchanged" 
     try std.testing.expectError(error.InvalidShortcut, bindings.set(2, "Ctrl+"));
     try std.testing.expectEqualDeep(before, bindings);
     try bindings.set(2, "");
-    try std.testing.expectEqual(@as(c.SDL_Keycode, 0), bindings.rows[2].shortcut.key);
+    try std.testing.expectEqual(@as(?Key, null), bindings.rows[2].shortcut.key);
     try std.testing.expect(indexForId("no_such_mapping") == null);
 }
 
-/// Formats one physical recording into the same validated shortcut vocabulary used by dispatch.
-pub fn format(key: c.SDL_Keycode, mod: c.SDL_Keymod, buffer: []u8) ![]const u8 {
+const Named = struct { label: []const u8, key: VT.NamedKey };
+const named_keys = [_]Named{
+    .{ .label = "Enter", .key = .enter },    .{ .label = "Tab", .key = .tab },
+    .{ .label = "Escape", .key = .escape },  .{ .label = "Backspace", .key = .backspace },
+    .{ .label = "Delete", .key = .delete },  .{ .label = "Insert", .key = .insert },
+    .{ .label = "Home", .key = .home },      .{ .label = "End", .key = .end },
+    .{ .label = "PageUp", .key = .page_up }, .{ .label = "PageDown", .key = .page_down },
+    .{ .label = "Left", .key = .left },      .{ .label = "Right", .key = .right },
+    .{ .label = "Up", .key = .up },          .{ .label = "Down", .key = .down },
+};
+
+/// Formats one recording into the same persisted vocabulary as dispatch.
+pub fn format(candidate: ?Key, mod: VT.InputModifier, buffer: []u8) ![]const u8 {
+    const key = candidate orelse return error.InvalidShortcut;
     var name_buffer: [16]u8 = undefined;
-    const plus = key == c.SDLK_PLUS or (key == c.SDLK_EQUALS and mod & c.SDL_KMOD_SHIFT != 0);
+    const plus = plusKey(key, mod.shift);
     const name = if (plus) "Plus" else switch (key) {
-        c.SDLK_SPACE => "Space",
-        c.SDLK_RETURN => "Enter",
-        c.SDLK_TAB => "Tab",
-        c.SDLK_ESCAPE => "Escape",
-        c.SDLK_BACKSPACE => "Backspace",
-        c.SDLK_DELETE => "Delete",
-        c.SDLK_INSERT => "Insert",
-        c.SDLK_HOME => "Home",
-        c.SDLK_END => "End",
-        c.SDLK_PAGEUP => "PageUp",
-        c.SDLK_PAGEDOWN => "PageDown",
-        c.SDLK_LEFT => "Left",
-        c.SDLK_RIGHT => "Right",
-        c.SDLK_UP => "Up",
-        c.SDLK_DOWN => "Down",
-        else => blk: {
-            if (key >= c.SDLK_F1 and key <= c.SDLK_F12) break :blk try std.fmt.bufPrint(&name_buffer, "F{d}", .{key - c.SDLK_F1 + 1});
-            if (key < 0x21 or key > 0x7e) return error.InvalidShortcut;
-            name_buffer[0] = std.ascii.toUpper(@intCast(key));
+        .ascii => |value| blk: {
+            if (value == ' ') break :blk "Space";
+            if (value < 0x21 or value > 0x7e) return error.InvalidShortcut;
+            name_buffer[0] = std.ascii.toUpper(value);
             break :blk name_buffer[0..1];
         },
+        .named => |value| blk: {
+            for (named_keys) |entry| if (entry.key == value) break :blk entry.label;
+            if (@backingInt(value) >= @backingInt(VT.NamedKey.f1) and @backingInt(value) <= @backingInt(VT.NamedKey.f12))
+                break :blk try std.fmt.bufPrint(&name_buffer, "F{d}", .{@backingInt(value) - @backingInt(VT.NamedKey.f1) + 1});
+            return error.InvalidShortcut;
+        },
     };
-    const text = try std.fmt.bufPrint(buffer, "{s}{s}{s}{s}{s}", .{
-        if (mod & c.SDL_KMOD_CTRL != 0) "Ctrl+" else "",
-        if (mod & c.SDL_KMOD_ALT != 0) "Alt+" else "",
-        if (mod & c.SDL_KMOD_GUI != 0) "Super+" else "",
-        if (!plus and mod & c.SDL_KMOD_SHIFT != 0) "Shift+" else "",
+    const result = try std.fmt.bufPrint(buffer, "{s}{s}{s}{s}{s}", .{
+        if (mod.control) "Ctrl+" else "",
+        if (mod.alt) "Alt+" else "",
+        if (mod.super) "Super+" else "",
+        if (!plus and mod.shift) "Shift+" else "",
         name,
     });
-    const shortcut = try parse(text);
-    std.debug.assert(shortcut.key != 0);
-    return text;
+    const shortcut = try parse(result);
+    std.debug.assert(shortcut.key != null);
+    return result;
 }
 
-fn parseKey(token: []const u8) error{InvalidShortcut}!c.SDL_Keycode {
-    if (token.len == 1 and token[0] >= 0x20 and token[0] <= 0x7e and token[0] != '+') return std.ascii.toLower(token[0]);
-    const names = [_][]const u8{ "Space", "Plus", "Enter", "Tab", "Escape", "Esc", "Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown", "Left", "Right", "Up", "Down" };
-    const keys = [_]c.SDL_Keycode{ c.SDLK_SPACE, c.SDLK_PLUS, c.SDLK_RETURN, c.SDLK_TAB, c.SDLK_ESCAPE, c.SDLK_ESCAPE, c.SDLK_BACKSPACE, c.SDLK_DELETE, c.SDLK_INSERT, c.SDLK_HOME, c.SDLK_END, c.SDLK_PAGEUP, c.SDLK_PAGEDOWN, c.SDLK_LEFT, c.SDLK_RIGHT, c.SDLK_UP, c.SDLK_DOWN };
-    for (names, keys) |name, key| if (std.ascii.eqlIgnoreCase(token, name)) return key;
+fn parseKey(token: []const u8) error{InvalidShortcut}!Key {
+    if (token.len == 1 and token[0] >= 32 and token[0] <= 126 and token[0] != '+') return .{ .ascii = @intCast(std.ascii.toLower(token[0])) };
+    if (std.ascii.eqlIgnoreCase(token, "Space")) return .{ .ascii = ' ' };
+    if (std.ascii.eqlIgnoreCase(token, "Plus")) return .{ .ascii = '+' };
+    if (std.ascii.eqlIgnoreCase(token, "Esc")) return .{ .named = .escape };
+    for (named_keys) |entry| if (std.ascii.eqlIgnoreCase(token, entry.label)) return .{ .named = entry.key };
     if (token.len >= 2 and (token[0] == 'F' or token[0] == 'f')) {
         const number = std.fmt.parseInt(u8, token[1..], 10) catch return error.InvalidShortcut;
-        if (number >= 1 and number <= 12) return c.SDLK_F1 + number - 1;
+        if (number >= 1 and number <= 12) return .{ .named = @fromBackingInt(@intCast(@backingInt(VT.NamedKey.f1) + number - 1)) };
     }
     return error.InvalidShortcut;
 }
 
 fn overlaps(a: Shortcut, b: Shortcut) bool {
-    if (a.key == 0 or b.key == 0) return false;
-    for ([_]c.SDL_Keycode{ a.key, b.key, c.SDLK_PLUS, c.SDLK_EQUALS }) |key| {
+    const first = a.key orelse return false;
+    const second = b.key orelse return false;
+    for ([_]Key{ first, second, .{ .ascii = '+' }, .{ .ascii = '=' } }) |key| {
         for (0..16) |bits| {
-            const mods: c.SDL_Keymod = (if (bits & 1 != 0) @as(c.SDL_Keymod, c.SDL_KMOD_SHIFT) else 0) |
-                (if (bits & 2 != 0) @as(c.SDL_Keymod, c.SDL_KMOD_CTRL) else 0) |
-                (if (bits & 4 != 0) @as(c.SDL_Keymod, c.SDL_KMOD_ALT) else 0) |
-                (if (bits & 8 != 0) @as(c.SDL_Keymod, c.SDL_KMOD_GUI) else 0);
-            if (a.matches(key, mods) and b.matches(key, mods)) return true;
+            const mod: VT.InputModifier = .{ .shift = bits & 1 != 0, .control = bits & 2 != 0, .alt = bits & 4 != 0, .super = bits & 8 != 0 };
+            if (a.matches(key, mod) and b.matches(key, mod)) return true;
         }
     }
     return false;
@@ -346,7 +356,7 @@ test "Plus aliases cannot shadow another active binding and legacy modifier orde
     try std.testing.expectError(error.BindingConflict, bindings.set(2, "Ctrl+Shift+="));
     try std.testing.expectEqualDeep(before, bindings);
     const legacy = try parse("F5+Meta");
-    try std.testing.expect(legacy.matches(c.SDLK_F5, c.SDL_KMOD_GUI));
+    try std.testing.expect(legacy.matches(.{ .named = .f5 }, .{ .super = true }));
     try std.testing.expectError(error.InvalidShortcut, parse("Ctrl+F13"));
 }
 
@@ -356,8 +366,8 @@ test "saved mapping tables permit complete chord swaps but reject duplicate and 
         .{ .action = "toggle_fullscreen", .shortcut = "Ctrl+T" },
     };
     const swapped = try Bindings.fromOverrides(&values);
-    try std.testing.expectEqual(@as(?usize, 0), swapped.find(c.SDLK_F11, 0));
-    try std.testing.expectEqual(indexForId("toggle_fullscreen"), swapped.find(c.SDLK_T, c.SDL_KMOD_CTRL));
+    try std.testing.expectEqual(@as(?usize, 0), swapped.find(.{ .named = .f11 }, .{}));
+    try std.testing.expectEqual(indexForId("toggle_fullscreen"), swapped.find(.{ .ascii = 't' }, .{ .control = true }));
     try std.testing.expectError(error.BindingConflict, Bindings.fromOverrides(values[0..1]));
     try std.testing.expectError(error.DuplicateMapping, Bindings.fromOverrides(&.{ values[0], values[0] }));
     try std.testing.expectError(error.InvalidMapping, Bindings.fromOverrides(&.{.{ .action = "missing", .shortcut = "" }}));
@@ -365,13 +375,41 @@ test "saved mapping tables permit complete chord swaps but reject duplicate and 
 
 test "physical shortcut recording preserves semantic Plus and named modifier chords" {
     var buffer: [64]u8 = undefined;
-    const plus = try format(c.SDLK_EQUALS, c.SDL_KMOD_CTRL | c.SDL_KMOD_SHIFT, &buffer);
+    const plus = try format(.{ .ascii = '=' }, .{ .control = true, .shift = true }, &buffer);
     try std.testing.expectEqualStrings("Ctrl+Plus", plus);
-    try std.testing.expect((try parse(plus)).matches(c.SDLK_EQUALS, c.SDL_KMOD_CTRL | c.SDL_KMOD_SHIFT));
-    try std.testing.expectEqualStrings("Alt+Shift+F5", try format(c.SDLK_F5, c.SDL_KMOD_ALT | c.SDL_KMOD_SHIFT, &buffer));
-    try std.testing.expectEqualStrings("Ctrl+Alt+T", try format(c.SDLK_T, c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, &buffer));
-    try std.testing.expectEqualStrings("Ctrl+Shift+G", try format(c.SDLK_G, c.SDL_KMOD_CTRL | c.SDL_KMOD_SHIFT, &buffer));
-    try std.testing.expectError(error.InvalidShortcut, format(c.SDLK_LCTRL, c.SDL_KMOD_CTRL, &buffer));
+    try std.testing.expect((try parse(plus)).matches(.{ .ascii = '=' }, .{ .control = true, .shift = true }));
+    try std.testing.expectEqualStrings("Alt+Shift+F5", try format(.{ .named = .f5 }, .{ .alt = true, .shift = true }, &buffer));
+    try std.testing.expectEqualStrings("Ctrl+Alt+T", try format(.{ .ascii = 't' }, .{ .control = true, .alt = true }, &buffer));
+    try std.testing.expectEqualStrings("Ctrl+Shift+G", try format(.{ .ascii = 'g' }, .{ .control = true, .shift = true }, &buffer));
+    try std.testing.expectError(error.InvalidShortcut, format(.{ .named = .left_control }, .{ .control = true }, &buffer));
     var tiny: [2]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, format(c.SDLK_LEFT, c.SDL_KMOD_CTRL, &tiny));
+    try std.testing.expectError(error.NoSpaceLeft, format(.{ .named = .left }, .{ .control = true }, &tiny));
+}
+
+test "persisted shortcut recording round trips every supported normalized key and modifier combination" {
+    var buffer: [64]u8 = undefined;
+    var keys: [128]Key = undefined;
+    var count: usize = 0;
+    for (32..127) |value| {
+        if (value >= 'A' and value <= 'Z') continue; // normalized ASCII facts
+        keys[count] = .{ .ascii = @intCast(value) };
+        count += 1;
+    }
+    for (named_keys) |entry| {
+        keys[count] = .{ .named = entry.key };
+        count += 1;
+    }
+    for (0..12) |i| {
+        keys[count] = .{ .named = @fromBackingInt(@intCast(@backingInt(VT.NamedKey.f1) + i)) };
+        count += 1;
+    }
+    for (keys[0..count]) |key| {
+        for (0..16) |bits| {
+            const mod: VT.InputModifier = .{ .shift = bits & 1 != 0, .control = bits & 2 != 0, .alt = bits & 4 != 0, .super = bits & 8 != 0, .caps_lock = true, .num_lock = true };
+            const recorded = try format(key, mod, &buffer);
+            const chord = try parse(recorded);
+            try std.testing.expect(chord.matches(key, mod));
+        }
+    }
+    try std.testing.expectError(error.InvalidShortcut, format(null, .{}, &buffer));
 }

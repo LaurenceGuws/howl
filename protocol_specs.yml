@@ -9487,10 +9487,10 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
@@ -9499,7 +9499,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty additional functional keys preserve legacy navigation and modifier silence
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL extended functional key mapping preserves explicit keypad provenance
         relation: protocol-family
       evidence:
@@ -9556,16 +9556,16 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
         relation: protocol-family
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
@@ -9574,7 +9574,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: pending platform keys follow live negotiation and close at the SDL batch boundary
         relation: protocol-family
       evidence:
@@ -9647,13 +9647,13 @@ specifications:
       - file: howl-vt/src/input.zig
         test: Kitty alternate identity rejects non-Unicode scalars only in emitted fields
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: PC101 base identity is confined to standard printable positions
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
         relation: protocol-family
       evidence:
@@ -9704,7 +9704,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
         relation: protocol-family
       - file: howl-vt/src/input.zig
@@ -9719,19 +9719,19 @@ specifications:
       - file: howl-app/src/terminal.zig
         test: live maximum Kitty text commit reaches child intact before later input
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: PC101 base identity is confined to standard printable positions
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL extended functional key mapping preserves explicit keypad provenance
         relation: protocol-family
       - file: howl-vt/src/native.zig
@@ -9740,7 +9740,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: pending platform keys follow live negotiation and close at the SDL batch boundary
         relation: protocol-family
       evidence:
@@ -9845,7 +9845,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: platform key text admission rejects controls and invalid scalars without changing raw input
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: pending platform keys follow live negotiation and close at the SDL batch boundary
         relation: protocol-family
       evidence:
@@ -9924,7 +9924,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
@@ -9936,7 +9936,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty additional functional keys preserve legacy navigation and modifier silence
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL extended functional key mapping preserves explicit keypad provenance
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
@@ -9945,7 +9945,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: platform key text admission rejects controls and invalid scalars without changing raw input
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: pending platform keys follow live negotiation and close at the SDL batch boundary
         relation: protocol-family
       evidence:
@@ -10019,7 +10019,7 @@ specifications:
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
@@ -10037,16 +10037,16 @@ specifications:
       - file: howl-app/src/terminal.zig
         test: live maximum Kitty text commit reaches child intact before later input
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL extended functional key mapping preserves explicit keypad provenance
         relation: protocol-family
       - file: howl-vt/src/native.zig
@@ -10055,7 +10055,7 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: pending platform keys follow live negotiation and close at the SDL batch boundary
         relation: protocol-family
       evidence:
@@ -10125,13 +10125,13 @@ specifications:
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
         relation: protocol-family
-      - file: howl-app/src/input.zig
+      - file: howl-app/src/sdl_input.zig
         test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
