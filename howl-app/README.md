@@ -354,7 +354,20 @@ picker model, ranked search, geometry, navigation, painting and exact
 recipe/action dispatch. Their search
 fields use the same retained Wattle editor and provider occurrence; category
 selection, pointer hits, scrolling and menu retirement stay app-owned.
-Provider popup placement and terminal IME remain separate qualification scope.
+Terminal IME uses the same exact Window provider lifecycle but owns no
+surrounding editor. Only the focused live terminal worker at the accepted
+lattice admits provider commits; preedit is transient UI ink at its
+canonical cursor, not VT cells. The terminal advertises terminal content
+purpose and a bounded surface-local candidate rectangle, never prompt,
+history or echoed text. Provider byte deletion is refused atomically.
+Complete committed text takes the existing VT text-only input lane,
+including negotiated Kitty keyboard encoding, without fabricated keys.
+Logical owner/field retirement, history navigation, local composition
+cancellation and focus transitions disable the old occurrence before
+enabling another. Physical delivered keys retain the existing input
+route; enabling IME does not imply a provider keyboard grab. Popup
+placement across compositors, fractional density and per-pane preedit
+font sizing remain separate qualification scope.
 The shared configuration transaction stages the selected host painter and
 worker geometry before atomic persistence, with preview and rollback
 through the same owner. Wattle's transaction has actual worker/painter

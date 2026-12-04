@@ -175,10 +175,10 @@ pub fn applyEditor(current: ?window.ime.Field, transaction: *const window.ime.Tr
 pub fn applyTerminal(current: ?window.ime.Field, transaction: *const window.ime.Transaction, router: *keyboard.Keyboard, owner: *terminal.Terminal) !?Prepared {
     const value = (try prepare(current, transaction)) orelse return null;
     if (value.before != 0 or value.after != 0) return error.NoTerminalSurroundingText;
-    router.beginComposition();
     if (value.commit) |commit| {
         if (commit.len != 0) try owner.submit(.{ .input = .{ .committed_text = commit } });
     }
+    if (value.preedit.bytes.len != 0 or (value.commit != null and value.commit.?.len != 0)) router.beginComposition();
     return value;
 }
 

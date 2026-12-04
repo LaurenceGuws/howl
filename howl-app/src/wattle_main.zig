@@ -224,6 +224,7 @@ const HeaderCache = struct {
 // copied snapshot during synchronous publication, never a mutable draft.
 const FieldContext = struct {
     epoch: u64,
+    worker: ?u64 = null,
     surrounding: ime.Surrounding,
     rectangle: api.ime.Rectangle,
     cause: @FieldType(api.ime.Context, "cause"),
@@ -231,18 +232,34 @@ const FieldContext = struct {
     fn wire(self: *const FieldContext) api.ime.Context {
         return .{
             .surrounding = self.surrounding.wire(),
+            .content = if (self.worker != null) .{ .hint = .{}, .purpose = .terminal } else null,
             .rectangle = self.rectangle,
             .cause = self.cause,
         };
     }
 
-    fn capture(epoch: u64, bytes: []const u8, edit: widgets.Text, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) !FieldContext {
+    fn rectangleAt(rect: render.FractionalRect, scale: f32, width: f32, height: f32) api.ime.Rectangle {
         const x = std.math.clamp(@round(rect.x / scale), 0, @max(0, width - 1));
         const y = std.math.clamp(@round(rect.y / scale), 0, @max(0, height - 1));
+        return .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(1, @min(width - x, @round(rect.width / scale)))), .height = @intFromFloat(@max(1, @min(height - y, @round(rect.height / scale)))) };
+    }
+
+    fn capture(epoch: u64, bytes: []const u8, edit: widgets.Text, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) !FieldContext {
         return .{
             .epoch = epoch,
             .surrounding = try ime.Surrounding.capture(bytes, edit),
-            .rectangle = .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(1, @min(width - x, @round(rect.width / scale)))), .height = @intFromFloat(@max(1, @min(height - y, @round(rect.height / scale)))) },
+            .rectangle = rectangleAt(rect, scale, width, height),
+            .cause = cause,
+        };
+    }
+
+    fn captureTerminal(epoch: u64, worker: u64, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) FieldContext {
+        return .{
+            .epoch = epoch,
+            .worker = worker,
+            // No terminal-owned surrounding text or edit offsets.
+            .surrounding = .{ .source_len = 0, .cursor = 0, .anchor = 0 },
+            .rectangle = rectangleAt(rect, scale, width, height),
             .cause = cause,
         };
     }
@@ -307,7 +324,7 @@ pub const App = struct {
     preedit: field_view.Preedit = .{},
     painted_context: ?FieldContext = null,
     published_context: ?FieldContext = null,
-    ime_field: ?struct { field: api.ime.Field, epoch: u64 } = null,
+    ime_field: ?struct { field: api.ime.Field, epoch: u64, worker: ?u64 = null } = null,
     context_cause: @FieldType(api.ime.Context, "cause") = .other,
 
     capture: ?Gestures.PointerCapture = null,
@@ -612,7 +629,12 @@ pub const App = struct {
             self.scrolling = null;
         };
         if (self.wheel.target == p) self.wheel.reset();
-        if (p.owner) |owner| self.keyboard.forget(owner);
+        if (p.owner) |owner| {
+            if (self.ime_field) |held| {
+                if (held.epoch == self.field_epoch and held.worker == owner.occurrenceIdentity()) self.retireFieldPresentation();
+            }
+            self.keyboard.forget(owner);
+        }
     }
     /// Retire the old logical input owner.
     pub fn loseKeyboard(self: *App) !void {
@@ -862,6 +884,7 @@ pub const App = struct {
     pub fn dispatch(self: *App, action: bindings_module.Target) !void {
         if (self.chooser != null) return error.FontChooserActive;
         if (!self.targetEnabled(action)) return;
+        if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation();
         self.notice_len = 0;
         if (!(action == .action and action.action == .rename_tab)) try self.finishRename(false);
         if (self.settings_editor != null and !(action == .action and action.action == .open_settings)) {
@@ -972,6 +995,7 @@ pub const App = struct {
             // No finish for invalid data or a refused worker admission.
             try clipboard.finishDrop(drop.id);
             self.drop_choice = null;
+            if (self.ime_field != null) self.retireFieldPresentation();
             self.window.invalidate();
             return;
         }
@@ -1092,6 +1116,8 @@ pub const App = struct {
         }
         if (fact.transition.action != .release) self.cancelClipboardRead();
         if (fact.transition.action == .press) {
+            if (!self.overlay() and self.preedit.len != 0 and
+                (fact.transition.named == null or !VT.isModifierKey(fact.transition.named.?))) self.retireFieldPresentation();
             const before = self.settingsFieldOwner();
             self.color_drag = null;
             if (self.settings_scroll_grab != null) {
@@ -1345,6 +1371,76 @@ pub const App = struct {
         if (active and self.focused and std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) self.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.context_cause);
     }
 
+    // Terminal input is a worker occurrence, not an editor over echoed
+    // PTY output. Never offer history, prompt bytes or screen contents.
+    fn terminalImeOwner(self: *App) ?*terminal.Terminal {
+        if (!self.focused or !self.workspace.running or self.window.closed or self.workspace.tab_count == 0 or
+            self.overlay() or ClipboardUI.prompt(self) != null) return null;
+        const p = self.pane();
+        const owner = p.owner orelse return null;
+        const status = owner.snapshot();
+        if (status.closed or status.child_exit != null or status.failure != null or status.presentation_failure != null or p.graphics_failure != null) return null;
+        const cut = p.canvas.frame() orelse return null;
+        if (cut.history_offset != 0 or cut.surface.width == 0 or cut.surface.height == 0) return null;
+        return owner;
+    }
+
+    fn paintTerminalIme(self: *App, sink: HeaderSink, p: *Pane, cut: @import("frame_info.zig").Info, status: terminal.Status, bounds: render.Rect) !void {
+        const owner = self.terminalImeOwner() orelse return;
+        if (p.owner != owner or bounds.width == 0 or bounds.height == 0 or cut.cell_size.width == 0 or cut.cell_size.height == 0) return;
+        // Visible cursor geometry belongs to the accepted cut, not its
+        // animated cursor effect. A hidden cursor may use copied canonical
+        // coordinates only when they identify the same accepted revision.
+        const cell: @import("howl_vt_output_commands").Rect = if (cut.cursor) |cursor| cursor.rect else blk: {
+            if (status.revision != cut.terminal_revision) return;
+            const x: u32 = @as(u32, status.cursor_col) * cut.cell_size.width;
+            const y: u32 = @as(u32, status.cursor_row) * cut.cell_size.height;
+            if (x >= cut.surface.width or y >= cut.surface.height) return;
+            break :blk .{ .x = @intCast(x), .y = @intCast(y), .width = @intCast(cut.cell_size.width), .height = @intCast(cut.cell_size.height) };
+        };
+        if (cell.x < 0 or cell.y < 0 or @as(u32, @intCast(cell.x)) >= bounds.width or @as(u32, @intCast(cell.y)) >= bounds.height) return;
+        const available: render.Rect = .{
+            .x = bounds.x + cell.x,
+            .y = bounds.y + cell.y,
+            .width = bounds.width - @as(u32, @intCast(cell.x)),
+            .height = @min(cut.cell_size.height, bounds.height - @as(u32, @intCast(cell.y))),
+        };
+        const visible = available.intersect(sink.canvas.bounds) orelse return;
+        var anchor: render.FractionalRect = .{
+            .x = @floatFromInt(visible.x),
+            .y = @floatFromInt(visible.y),
+            .width = @min(@as(f64, @floatFromInt(visible.width)), @max(1, self.scale)),
+            .height = @floatFromInt(visible.height),
+        };
+        if (self.preedit.len != 0) {
+            self.field_used = true;
+            const retained = try self.fieldWorkspace();
+            const colors = try self.uiPalette();
+            var view: widgets.Text = .{};
+            const content = retained.content(self.ui_painter, "", view, &self.preedit) catch |failure| {
+                if (!field_view.isPresentationRefusal(failure)) return failure;
+                // Refusal leaves the canonical grid unchanged; keep a
+                // bounded visible diagnostic instead of a hidden commit.
+                const child = try sink.canvas.child(visible);
+                try child.fill(rgb(colors.panel));
+                try self.ui_painter.draw(child, @errorName(failure), rgb(colors.accent), 0, 0);
+                self.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.context_cause);
+                return;
+            };
+            const width = self.ui_painter.logicalPosition(try content.line.width());
+            const extent: render.Rect = .{
+                .x = visible.x,
+                .y = visible.y,
+                .width = @min(visible.width, @as(u32, @intFromFloat(@max(1, @ceil(@min(width + @max(1, self.scale), @as(f32, @floatFromInt(visible.width)))))))),
+                .height = visible.height,
+            };
+            const child = try sink.canvas.child(extent);
+            try child.fill(rgb(colors.panel));
+            anchor = try retained.paint(self.ui_painter, child, "", &view, &self.preedit, "", colors, self.scale, true, true);
+        }
+        self.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.context_cause);
+    }
+
     fn admitProviderEdit(self: *App, held: api.ime.Field, tx: *const api.ime.Transaction, edit: *widgets.Text, bytes: []u8, len: *usize) !?ime.Prepared {
         if (!std.meta.eql(held, tx.field)) return null;
         if (tx.batch.before != 0 or tx.batch.after != 0) {
@@ -1366,8 +1462,24 @@ pub const App = struct {
             },
             .transaction => |*tx| {
                 const held = self.ime_field orelse return;
-                if (held.epoch != self.field_epoch or !self.focused or !self.overlay()) return;
+                if (held.epoch != self.field_epoch or !self.focused or !std.meta.eql(held.field, tx.field)) return;
                 var next = self.preedit;
+                if (held.worker) |worker| {
+                    const owner = self.terminalImeOwner() orelse return;
+                    if (owner.occurrenceIdentity() != worker) return;
+                    const admitted = (try ime.applyTerminal(held.field, tx, &self.keyboard, owner)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const changed = next.len != self.preedit.len or !std.mem.eql(u8, next.bytes[0..next.len], self.preedit.bytes[0..self.preedit.len]) or !std.meta.eql(next.cursor, self.preedit.cursor);
+                    self.preedit = next;
+                    if (changed or (admitted.commit != null and admitted.commit.?.len != 0)) {
+                        self.display.input.cancelActiveRepeat();
+                        self.context_cause = .input_method;
+                        self.painted_context = null;
+                        self.window.invalidate();
+                    }
+                    return;
+                }
+                if (!self.overlay()) return;
                 var changed = false;
                 if (self.rename_editor) |*editor| {
                     var candidate = editor.*;
@@ -1448,12 +1560,18 @@ pub const App = struct {
 
     fn imeTurn(self: *App) !void {
         const focus = self.display.input.imeFocus();
+        const worker: ?u64 = if (self.terminalImeOwner()) |owner| owner.occurrenceIdentity() else null;
+        const eligible = self.focused and ClipboardUI.prompt(self) == null and (self.overlay() or worker != null);
         if (self.ime_field) |held| {
             if (focus == null or !std.meta.eql(held.field.focus, focus.?)) {
                 self.ime_field = null;
                 self.retireFieldPresentation();
                 self.window.invalidate();
-            } else if (held.epoch != self.field_epoch or !self.focused or !self.overlay()) {
+            } else if (held.epoch != self.field_epoch or !eligible or held.worker != worker) {
+                if (held.epoch == self.field_epoch) {
+                    self.retireFieldPresentation();
+                    self.window.invalidate();
+                }
                 self.display.disableIme(held.field) catch |failure| switch (failure) {
                     error.ImeTransitionPending => return,
                     else => return failure,
@@ -1462,10 +1580,10 @@ pub const App = struct {
                 self.published_context = null;
             }
         }
-        if (focus == null or !self.focused or !self.overlay() or self.display.input.imeTransitionPending() or self.window.dirty) return;
+        if (focus == null or !eligible or self.display.input.imeTransitionPending() or self.window.dirty) return;
         const context = self.painted_context orelse {
-            // No admitted visual geometry: do not leave provider authority
-            // attached to a field that can no longer publish its anchor.
+            // No admitted visual geometry: retire provider authority
+            // rather than inventing a candidate anchor.
             if (self.ime_field) |held| {
                 self.retireFieldPresentation();
                 self.display.disableIme(held.field) catch |failure| switch (failure) {
@@ -1477,7 +1595,7 @@ pub const App = struct {
             }
             return;
         };
-        if (context.epoch != self.field_epoch) return;
+        if (context.epoch != self.field_epoch or context.worker != worker) return;
         if (self.ime_field) |held| {
             if (self.published_context) |*published| {
                 if (std.meta.eql(published.*, context)) return;
@@ -1493,7 +1611,7 @@ pub const App = struct {
                 error.ImeTransitionPending => return,
                 else => return failure,
             };
-            self.ime_field = .{ .field = field, .epoch = self.field_epoch };
+            self.ime_field = .{ .field = field, .epoch = self.field_epoch, .worker = worker };
         }
         self.published_context = context;
     }
@@ -1509,7 +1627,9 @@ pub const App = struct {
     fn pointerFact(self: *App, event: api.input.Event) !void {
         if (self.clipboardPointer(event)) return;
         if (try self.axes.observe(event)) |batch| {
-            if (batch.samples.len != 0) self.cancelClipboardRead();
+            if (batch.samples.len != 0) {
+                if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
+            }
             if (batch.reset_before) self.wheel.reset();
             for (batch.samples) |scroll| {
                 if (self.rename_editor != null) self.wheel.reset() else if (self.chooser != null) ChooserUI.chooserScroll(self, scroll.detents()) else if (self.settings_editor != null) try InputUI.settingsWheel(self, scroll) else if (self.palette != null) try self.paletteScroll(scroll.detents()) else try self.wheelTerminal(scroll);
@@ -1568,7 +1688,7 @@ pub const App = struct {
                     return;
                 }
                 if (b.pressed) {
-                    self.cancelClipboardRead();
+                    if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
                     if (try self.fieldPointer(x, y, button, mods)) return;
                     if (try self.continueCapture(x, y, button, mods)) return;
                     if (button == .left and self.drag == .none) {
@@ -1637,7 +1757,11 @@ pub const App = struct {
             if (!self.workspace.running) return;
             const event = switch (delivery) {
                 .ime => |provider| {
-                    if (provider == .transaction) self.cancelClipboardRead();
+                    if (provider == .transaction) {
+                        const batch = &provider.transaction.batch;
+                        if (batch.before != 0 or batch.after != 0 or batch.commit.length != 0 or batch.preedit.text.length != 0 or self.preedit.len != 0)
+                            self.cancelClipboardRead();
+                    }
                     if (self.adapter.needsFence()) try self.finishModifier();
                     self.providerEvent(&provider) catch |failure| self.report(failure);
                     continue;
@@ -1664,7 +1788,7 @@ pub const App = struct {
                     self.focused = false;
                 },
                 .keyboard_map => |map| {
-                    self.cancelClipboardRead();
+                    self.retireFieldPresentation();
                     try self.adapter.replaceMap(&self.keyboard, map.modifiers);
                 },
                 .inherited_release => |m| {
@@ -1772,9 +1896,10 @@ pub const App = struct {
                 const focused = self.focused and place.pane == self.tab().tree.active and !self.overlay() and ClipboardUI.prompt(self) == null and !status.closed and p.graphics_failure == null;
                 const cfg = self.configuration.value;
                 const now = self.now / ms;
-                const show = p.blink.update(now, cut, focused, .{ .policy = cfg.cursor_blink, .interval_ms = cfg.cursor_blink_interval_ms, .idle_ms = cfg.cursor_blink_idle_ms });
-                const mode: policy.CursorDisplay = if (!focused) .outline else if (show) .shown else .hidden;
-                const visual = p.motion.update(now, cut, focused and show, .{ .enabled = cfg.cursor_motion, .duration_ms = cfg.cursor_motion_ms, .easing = cfg.cursor_easing, .effect = cfg.cursor_effect }, .{ placed.x, placed.y, placed.width, placed.height });
+                const composing = focused and self.preedit.len != 0;
+                const show = p.blink.update(now, cut, focused and !composing, .{ .policy = cfg.cursor_blink, .interval_ms = cfg.cursor_blink_interval_ms, .idle_ms = cfg.cursor_blink_idle_ms });
+                const mode: policy.CursorDisplay = if (!focused) .outline else if (show and !composing) .shown else .hidden;
+                const visual = p.motion.update(now, cut, focused and show and !composing, .{ .enabled = cfg.cursor_motion, .duration_ms = cfg.cursor_motion_ms, .easing = cfg.cursor_easing, .effect = cfg.cursor_effect }, .{ placed.x, placed.y, placed.width, placed.height });
                 if (p.blink.deadline) |d| self.cursor_deadline = @min(self.cursor_deadline orelse d, d);
                 if (p.motion.deadline) |d| self.cursor_deadline = @min(self.cursor_deadline orelse d, d);
                 const bounds = render.Rect{ .x = @intFromFloat(@round(placed.x * self.scale)), .y = @intFromFloat(@round(placed.y * self.scale)), .width = @intFromFloat(@floor(placed.width * self.scale)), .height = @intFromFloat(@floor(placed.height * self.scale)) };
@@ -1786,6 +1911,7 @@ pub const App = struct {
                     try sink.fill(bar.track, colors.idle);
                     try sink.fill(bar.thumb, colors.border);
                 };
+                if (focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
             }
             if (p.finder) |*editor| {
                 const field = gestures.findField(rect);
@@ -2028,6 +2154,17 @@ test "painted context keeps committed scalar offsets and clamps physical anchor 
     try std.testing.expectEqual(@as(i32, 1), wire.surrounding.?.cursor);
     try std.testing.expectEqual(@as(i32, 0), wire.surrounding.?.anchor);
     try std.testing.expectEqual(api.ime.Rectangle{ .x = 213, .y = 10, .width = 1, .height = 18 }, wire.rectangle.?);
+}
+
+test "terminal context exposes only the exact worker and bounded candidate geometry" {
+    const context = FieldContext.captureTerminal(9, 71, .{ .x = 321, .y = 15, .width = 1.5, .height = 27 }, 1.5, 214, 30, .other);
+    const wire = context.wire();
+    try std.testing.expectEqual(@as(?u64, 71), context.worker);
+    try std.testing.expectEqual(@as(u64, 9), context.epoch);
+    try std.testing.expect(wire.surrounding == null);
+    try std.testing.expectEqual(@as(u32, 13), @as(u32, @backingInt(wire.content.?.purpose)));
+    try std.testing.expectEqual(api.ime.Rectangle{ .x = 213, .y = 10, .width = 1, .height = 18 }, wire.rectangle.?);
+    try std.testing.expectError(error.NoImeSurroundingText, context.surrounding.guardDeletion("", .{}, &.{ .before = 1 }));
 }
 
 test "shared configuration transaction stages the actual Wattle painter and workers before persistence" {

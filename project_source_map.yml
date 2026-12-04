@@ -102,7 +102,12 @@ experimental:
     geometry and exact click hits; one lazy workspace retires with its
     fields. wattle_main.zig owns actual editable-field provider focus,
     ordered transactions, painted context and disable fences. Terminal
-    provider IME remains unadmitted. wattle_clipboard.zig composes
+    IME binds the exact focused live worker to that same provider
+    occurrence and publishes only accepted-lattice candidate geometry.
+    Preedit is clipped UI-local ink through field_presentation.zig;
+    wattle_ime.zig rejects terminal deletion and admits complete text
+    through the canonical committed_text lane, never an editable PTY
+    surrounding buffer. wattle_clipboard.zig composes
     the exact selected Wattle Platform ordinary clipboard lease, bounded
     text payload, destination occurrence and reactor pipe interests.
     wattle_main.zig admits real copy gestures and delivers complete paste
@@ -129,7 +134,7 @@ experimental:
     one URI argument to xdg-open. Wattle Window's optional serial-free
     attention service and deadline consume existing coalesced facts;
     no authorized activation fallback or visible urgency claim.
-    Outgoing drags and terminal provider IME remain unadmitted;
+    Outgoing drags remain unadmitted;
     no complete daily-driver parity claim.
     Both hosts consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
@@ -165,6 +170,8 @@ experimental:
     service. SDL preedit/caret/commit is proved; independent Wattle
     provider transaction admission is qualified. Actual Wattle rename
     and Find compose editable-field provider context from painted
-    geometry and exact source offsets; provider terminal IME and
-    candidate popup positioning remain separate qualification scope.
+    geometry and exact source offsets. Actual terminal provider IME
+    shares the occurrence boundary and canonical text input without
+    surrounding text. Cross-compositor popup positioning, fractional
+    density and per-pane preedit font sizing remain qualification scope.
     Its package check includes the complete ruleset-3 source audit.
