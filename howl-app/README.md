@@ -1,6 +1,6 @@
 # howl-app
 
-Local-only Zig desktop terminal beside Odin. SDL3 remains the default host; an opt-in Wattle CPU host composes the shared Local application. Each pane owns one canonical
+Local-only Zig desktop terminal beside Odin. SDL3 remains the default host; an opt-in Wattle host composes the shared Local application with CPU or Vulkan compute drawing. Each pane owns one canonical
 PTY/VT runtime and borrowed VT/Text output on an exclusive terminal worker.
 SDL consumes checked immutable direct-output cuts; presentation delay cannot
 throttle canonical PTY/VT progress. The app has no
@@ -82,9 +82,9 @@ replays the original immutable VT cut directly into the GPU target, and
 allocates no CPU-rasterized pane. GPU proof capture is explicit and never
 a presentation source. Run `zig build test:wattle-pane -Dgpu-pane-proof=true`
 from this package (or root `zig build check test -Dapp-gpu-pane-proof=true`).
-Hardware proof admission is separate from ordinary CPU builds. The current
-GPU selection has a bounded command/resource envelope; it is not a
-complete GPU window host, WSI integration, or fractional-density claim.
+Hardware proof admission is separate from ordinary CPU builds. The same compute specialization is selected by the opt-in GPU window
+host below; its bounded command/resource envelope is narrower than the
+full canonical VT projection. No fractional-density claim.
 `zig build test:wattle-pane` qualifies the CPU path without importing
 SDL, over actual VT cuts and the real terminal worker. Each CPU Wattle
 pane owns its immutable cut, exact atlas/image residency and bounded
@@ -97,8 +97,8 @@ failure does not terminate the canonical worker. XRGB explicitly uses
 a black matte for translucent source backgrounds, not a transparent
 window promise. The actual Wattle CPU host uses this backend for
 ordinary text, Kitty images, selection and cursor presentation. The
-live GPU host, fractional-density qualification and complete terminal
-performance rematch remain open.
+full GPU resource envelope, fractional-density qualification and
+complete terminal performance rematch remain open.
 
 Cursor shapes follow application DECSCUSR requests: block, bar and underline.
 Appearance → “Cursor blink” selects Off (the conservative default), Application
@@ -341,7 +341,31 @@ From this package use `-Dhost=wattle`. The default remains SDL. The
 selected artifact is `zig-out/bin/howl-app`; the option does not install
 a system binary or change Home's dogfood selection.
 
-The Wattle executable uses libwayland, retained CPU panes and header,
+Select the actual Vulkan compute window instead with:
+
+```sh
+zig build install -Dapp-host=wattle -Dapp-renderer=compute -Doptimize=ReleaseFast
+```
+
+The child spelling is `-Dhost=wattle -Drenderer=compute`. CPU remains
+the default Wattle renderer. Compute selects Wattle's existing Vulkan
+recorder and its scale-one libwayland WSI role for the process lifetime;
+no implicit fallback or runtime switch. Terminal content, chrome,
+rounded controls, icons and the path-backed UI painter record directly
+into the same GPU target; no CPU-rasterized pane or header upload.
+Completed images present through the exact Wattle surface pin, foreign
+turn and callback token; a rejected GPU operation ends this opt-in
+role, retiring GPU obligations before unpinning. This is an explicitly
+bounded first path: 4096 maximum side, 512 textures, 65536 commands,
+2 Mi mapping coordinates, 256 MiB explicit renderer allocation budget,
+4 MiB cold-upload arena, 64 MiB maximum texture payload and 256 MiB
+logical swapchain reservation (up to four images). These bounds do not
+describe total VRAM or driver memory. It refuses unsupported reported
+scale and does not negotiate fractional WSI. Full-envelope admission,
+recoverable surface/device loss, and the complete performance rematch
+are not yet qualified.
+
+The Wattle executable uses libwayland, the selected renderer,
 the shared workspace lifecycle and actions, existing saved profiles,
 Fontconfig discovery, the actual VT/PTy worker, and eventfd readiness.
 The app build composes one Text, Editor and Render identity; the Wattle
@@ -449,7 +473,7 @@ activation gesture. The existing reactor services its token deadline;
 focused windows suppress requests. Compositor urgency/focus behavior
 is not guaranteed. Outgoing drags remain unadmitted. Pointer
 click counting is currently single-click; minimize completion,
-fractional-density and GPU parity still require qualification.
+fractional-density and full GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic
 SDL events or alternate terminal worker are used.
 

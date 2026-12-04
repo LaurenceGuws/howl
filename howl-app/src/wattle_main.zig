@@ -1,10 +1,15 @@
-//! Opt-in Local host: selected libwayland Window and retained CPU panes.
+//! Opt-in Local host: selected libwayland Window and CPU or compute panes.
 //! Workspace, chrome, terminal input and gestures remain app-owned.
 const std = @import("std");
 const api = @import("wattle_window");
 const W = api.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
+const compute = @import("host_selection").compute;
+const gpu = if (compute) @import("wattle_render_vulkan_frame") else struct {};
+const Renderer = if (compute) gpu.Renderer else render.Renderer;
+const DrawingCanvas = if (compute) gpu.Canvas else render.Canvas;
+const Painter = ui.PainterFor(Renderer, DrawingCanvas);
 const icons = @import("wattle_icons");
 const Catalog = icons.Catalog(&.{ .lucide_x, .lucide_minus, .lucide_plus, .lucide_chevron_right, .lucide_ellipsis, .lucide_search, .lucide_chevron_up, .lucide_chevron_down, .lucide_pencil });
 const workspace = @import("workspace.zig");
@@ -45,7 +50,8 @@ const linux = std.os.linux;
 const Palette = @import("app_palette.zig").ForColor(Color);
 const Header = @import("header_paint.zig").ForColor(Color);
 const HeaderIcon = @import("header_paint.zig").Icon;
-const Types = workspace.Types(canvas.Canvas);
+const PaneCanvas = canvas.CanvasFor(Renderer, DrawingCanvas);
+const Types = workspace.Types(PaneCanvas);
 const Pane = Types.Pane;
 const Gestures = gestures.ForHost(App, Pane);
 const Work = workspace.ForHost(App, Types);
@@ -74,7 +80,7 @@ fn target(bytes: []u8, w: u32, h: u32, stride: usize) !render.Target {
 }
 
 // The same configured path recipe as the terminal and incumbent UI.
-fn painter(renderer: *render.Renderer, fonts: *const fonts_module.Fonts, scale: f32) !*ui.Painter {
+fn painter(renderer: *Renderer, fonts: *const fonts_module.Fonts, scale: f32) !*Painter {
     var fallbacks: [5][]const u8 = undefined;
     var count: usize = 0;
     for (fonts.paths[4..]) |path| {
@@ -82,12 +88,12 @@ fn painter(renderer: *render.Renderer, fonts: *const fonts_module.Fonts, scale: 
         fallbacks[count] = path;
         count += 1;
     }
-    return ui.Painter.initPath(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = fonts.paths[0], .fallbacks = fallbacks[0..count] });
+    return Painter.initPath(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = fonts.paths[0], .fallbacks = fallbacks[0..count] });
 }
 const HeaderSink = struct {
     app: *App,
-    canvas: render.Canvas,
-    painter: *ui.Painter,
+    canvas: DrawingCanvas,
+    painter: *Painter,
     scale: f32,
     /// Paint shared chrome fill at physical density.
     pub fn fill(self: HeaderSink, r: layout.Rect, c: Color) !void {
@@ -169,7 +175,14 @@ const HeaderSink = struct {
         for (icons.sizes[1..]) |candidate| if (@abs(@as(f32, @floatFromInt(candidate)) - desired) < @abs(@as(f32, @floatFromInt(size)) - desired)) {
             size = candidate;
         };
-        try self.canvas.drawMask(try Catalog.view(asset, size), .{ .destination = physical(square, self.scale), .filter = .linear }, rgb(c));
+        const sample: render.Sample = .{ .destination = physical(square, self.scale), .filter = .linear };
+        if (comptime compute) {
+            const index = std.mem.indexOfScalar(icons.Name, Catalog.included, asset) orelse return error.NotIncluded;
+            const density = std.mem.indexOfScalar(u16, &icons.sizes, size) orelse return error.UnsupportedSize;
+            const slot = &self.app.icon_textures[index][density];
+            if (slot.* == null) slot.* = try self.app.renderer.createTexture(try Catalog.view(asset, size));
+            try self.canvas.drawTextureMask(slot.*.?, sample, rgb(c));
+        } else try self.canvas.drawMask(try Catalog.view(asset, size), sample, rgb(c));
     }
 };
 const HeaderCache = struct {
@@ -182,6 +195,7 @@ const HeaderCache = struct {
         self.* = .{};
     }
     fn prepare(self: *HeaderCache, app: *App) !void {
+        if (comptime compute) return; // Direct chrome; no raster header upload.
         if (app.headerHeight() == 0) {
             self.deinit();
             return;
@@ -210,13 +224,15 @@ const HeaderCache = struct {
     }
     fn draw(self: *const HeaderCache, app: *App, sink: HeaderSink) !void {
         if (app.headerHeight() == 0) return;
-        if (self.picture != null) {
-            const view = try render.PixelView.init(self.pixels, .{ .extent = .{ .width = self.width, .height = self.height }, .stride_bytes = @as(usize, self.width) * 4, .max_bytes = self.pixels.len, .format = .xrgb8888 });
-            try sink.canvas.drawImage(view, .{ .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.width), .height = @floatFromInt(self.height) }, .filter = .nearest });
-        } else {
-            const picture = try Header.capture(app);
-            try Header.draw(sink, &picture);
+        if (comptime !compute) {
+            if (self.picture != null) {
+                const view = try render.PixelView.init(self.pixels, .{ .extent = .{ .width = self.width, .height = self.height }, .stride_bytes = @as(usize, self.width) * 4, .max_bytes = self.pixels.len, .format = .xrgb8888 });
+                try sink.canvas.drawImage(view, .{ .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.width), .height = @floatFromInt(self.height) }, .filter = .nearest });
+                return;
+            }
         }
+        const picture = try Header.capture(app);
+        try Header.draw(sink, &picture);
     }
 };
 
@@ -276,8 +292,8 @@ pub const App = struct {
     fonts: *fonts_module.Fonts,
     display: *W.Display,
     window: *W.Surface,
-    renderer: *render.Renderer,
-    ui_painter: *ui.Painter,
+    renderer: *Renderer,
+    ui_painter: *Painter,
     wake_fd: std.posix.fd_t,
     bindings: bindings_module.Bindings,
     width: f32 = 1000,
@@ -298,7 +314,7 @@ pub const App = struct {
     settings_draft: ?config.Config = null,
     chooser: ?*font_chooser.Chooser = null,
     chooser_preview_base: ?config.Config = null,
-    chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *ui.Painter } = null,
+    chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *Painter } = null,
     clipboard: ?selection_clipboard.Clipboard = null,
     primary: ?selection_clipboard.Primary = null,
     drop_choice: ?DropChoice = null,
@@ -346,6 +362,7 @@ pub const App = struct {
     toast_last_summary: host_status.Summary = .{},
     toast_done_until: u64 = 0,
     header: HeaderCache = .{},
+    icon_textures: if (compute) [Catalog.included.len][icons.sizes.len]?render.Texture else void = if (compute) @splat(@splat(null)) else {},
     /// Borrow the current active tab.
     pub const tab = Work.tab;
     /// Borrow the current active pane.
@@ -437,8 +454,8 @@ pub const App = struct {
     /// Shared app gesture or accepted-lattice operation.
     pub const resizePane = Gestures.resizePane;
     /// Selected retained pane resource owner.
-    pub fn makeCanvas(self: *App) canvas.Canvas {
-        return canvas.Canvas.init(allocator, self.renderer, 64 * 1024 * 1024);
+    pub fn makeCanvas(self: *App) PaneCanvas {
+        return PaneCanvas.init(allocator, self.renderer, 64 * 1024 * 1024);
     }
     /// Borrow eventfd until every pane joins.
     pub fn notification(self: *App) wake.Notification {
@@ -591,7 +608,7 @@ pub const App = struct {
         return self.now;
     }
     /// Stage the retained painter using the same candidate font recipe.
-    pub const ConfigurationPainter = *ui.Painter;
+    pub const ConfigurationPainter = *Painter;
     /// Acquire the new painter before any worker or persisted state changes.
     pub fn stageConfigurationPainter(self: *App, fonts: *const fonts_module.Fonts) !ConfigurationPainter {
         return painter(self.renderer, fonts, self.scale);
@@ -841,7 +858,7 @@ pub const App = struct {
         const identity = try chooser.sampleKey(self.scale);
         if (self.chooser_sample == null or !std.meta.eql(self.chooser_sample.?.key, identity)) {
             self.retireChooserSample();
-            const sample = try ui.Painter.initPath(allocator, self.renderer, .{ .font_size = @intFromFloat(@max(1, @round(18 * self.scale))), .primary = try chooser.selectedPath() });
+            const sample = try Painter.initPath(allocator, self.renderer, .{ .font_size = @intFromFloat(@max(1, @round(18 * self.scale))), .primary = try chooser.selectedPath() });
             self.chooser_sample = .{ .key = identity, .painter = sample };
         }
         const region = clip(ink, self.scale);
@@ -1854,9 +1871,11 @@ pub const App = struct {
             const p = self.tab().panes[place.pane].?;
             if (p.graphics_failure == null) if (p.owner) |owner| {
                 p.canvas.update(owner) catch |failure| {
+                    if (comptime compute) return failure;
                     p.graphics_failure = failure;
                 };
                 if (p.graphics_failure == null) p.canvas.prepare() catch |failure| {
+                    if (comptime compute) return failure;
                     p.graphics_failure = failure;
                 };
             };
@@ -1878,7 +1897,10 @@ pub const App = struct {
         // reason: Exact frame borrow ends at successful completion.
         errdefer drawing.abort() catch unreachable;
         try drawing.clear(rgb(colors.window));
-        const root = try drawing.canvas();
+        try self.paintScene(try drawing.canvas(), colors);
+        try drawing.end();
+    }
+    fn paintScene(self: *App, root: DrawingCanvas, colors: Palette.Palette) !void {
         const sink = HeaderSink{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         try self.header.draw(self, sink);
         self.cursor_deadline = null;
@@ -1906,6 +1928,7 @@ pub const App = struct {
                 const bounds = render.Rect{ .x = @intFromFloat(@round(placed.x * self.scale)), .y = @intFromFloat(@round(placed.y * self.scale)), .width = @intFromFloat(@floor(placed.width * self.scale)), .height = @intFromFloat(@floor(placed.height * self.scale)) };
                 if (p.graphics_failure == null and bounds.width != 0 and bounds.height != 0)
                     p.canvas.draw(root, bounds, mode, workspace.cursorStroke(@intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale)), cfg.cursor_outline_pixels), visual) catch |failure| {
+                        if (comptime compute) return failure;
                         p.graphics_failure = failure;
                     };
                 if (p.graphics_failure == null) if (scrollbar.Bar.fromFrame(placed, cut, self.scale)) |bar| {
@@ -1957,7 +1980,6 @@ pub const App = struct {
         if (!self.field_used) self.retireWorkspace();
         var consent_sink = sink;
         self.clipboard_painted = try ClipboardUI.draw(self, &consent_sink);
-        try drawing.end();
     }
     fn presented(self: *App) void {
         if (self.clipboard_painted) |consent| {
@@ -1997,12 +2019,16 @@ pub const App = struct {
             };
         }
     }
+    fn canPaint(self: *const App) bool {
+        if (comptime compute) return !self.window.closed and self.window.logical != null and self.window.callback == null;
+        return self.window.canDraw();
+    }
     fn deadline(self: *const App) u64 {
         var due = self.display.repeatDeadline() orelse std.math.maxInt(u64);
         if (self.display.activationDeadline()) |d| due = @min(due, d);
         // A dirty surface already requests the next available draw.
         // Do not spin on an expired paint clock behind a frame callback.
-        if (!self.window.dirty or self.window.canDraw()) {
+        if (!self.window.dirty or self.canPaint()) {
             if (self.cursor_deadline) |d| due = @min(due, d * ms);
             if (self.notice_len != 0) due = @min(due, self.notice_until * ms);
             if (self.toast_done_until != 0) due = @min(due, self.toast_done_until * ms);
@@ -2025,6 +2051,126 @@ pub const App = struct {
         self.header.deinit();
         self.retireWorkspace();
         self.ui_painter.deinit();
+        if (comptime compute) for (&self.icon_textures) |*sizes| for (sizes) |texture| {
+            if (texture) |value| {
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Each cache slot owns exactly one live texture identity.
+                self.renderer.destroyTexture(value) catch unreachable;
+            }
+        };
+    }
+};
+
+// Select one renderer and one presentation role for the process lifetime.
+// Wattle owns the Vulkan device, swapchain and exact foreign surface pin.
+const Presentation = struct {
+    renderer: *Renderer,
+    lease: if (compute) W.Surface.WsiLease else void = if (compute) undefined else {},
+
+    fn extent(surface: *W.Surface) !render.Extent {
+        const logical = surface.logical orelse return error.NotReady;
+        if (surface.scale != 120) return error.UnsupportedScale;
+        if (logical.width > 4096 or logical.height > 4096) return error.InvalidExtent;
+        return .{ .width = logical.width, .height = logical.height };
+    }
+
+    fn open(surface: *W.Surface) !Presentation {
+        if (comptime !compute) return .{ .renderer = try Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
+            .max_textures = 64 * 260 + 256,
+            .max_texture_bytes = 64 * 1024 * 1024,
+            .max_total_texture_bytes = 256 * 1024 * 1024,
+        } }) };
+        const size = try extent(surface);
+        const lease = try surface.acquireWsi();
+        errdefer surface.releaseWsi(lease) catch |failure| std.debug.panic("WSI pin retirement: {t}", .{failure});
+        const turn = try surface.beginWsiTurn(lease);
+        const constructed = Renderer.init(allocator, .{
+            .extent = size,
+            .max_textures = 512,
+            .max_texture_bytes = 64 * 1024 * 1024,
+            .max_commands = 65536,
+            .mapping_coordinates = 2 * 1024 * 1024,
+            .max_allocation_bytes = 256 * 1024 * 1024,
+            .cold_upload_bytes = 4 * 1024 * 1024,
+            .rounded_geometry = true,
+            .composite = true,
+            .compute_tiles = true,
+            .wayland = .{
+                // zig-audit: acknowledge ptr_cast
+                // reason: Exact pinned wl_display ABI object.
+                .display = @ptrCast(lease.handles.display),
+                // zig-audit: acknowledge ptr_cast
+                // reason: Exact pinned wl_surface ABI object.
+                .surface = @ptrCast(lease.handles.surface),
+                .limits = .{ .max_images = 4, .max_live_payload_bytes = 256 * 1024 * 1024 },
+            },
+        });
+        const progress = surface.endWsiTurn(lease, turn);
+        const renderer = try constructed;
+        errdefer retireGpu(surface, lease, renderer);
+        switch (try progress) {
+            .idle, .transferred, .blocked, .interrupted => {},
+        }
+        return .{ .renderer = renderer, .lease = lease };
+    }
+
+    fn retireGpu(surface: *W.Surface, lease: W.Surface.WsiLease, renderer: *Renderer) void {
+        const turn = surface.beginWsiRetirement(lease) catch |failure| std.debug.panic("WSI retirement admission: {t}", .{failure});
+        // Never unpin live foreign resources after a failed GPU retirement.
+        renderer.deinit() catch |failure| std.debug.panic("GPU retirement: {t}", .{failure});
+        if (surface.endWsiTurn(lease, turn)) |progress| {
+            switch (progress) {
+                .idle, .transferred, .blocked, .interrupted => {},
+            }
+        } else |failure| switch (failure) {
+            error.ConnectionFailed, error.LibwaylandError => std.log.warn("WSI retirement transport: {t}", .{failure}),
+            else => std.debug.panic("WSI retirement: {t}", .{failure}),
+        }
+    }
+
+    fn deinit(self: Presentation, surface: *W.Surface) void {
+        if (comptime compute) {
+            retireGpu(surface, self.lease, self.renderer);
+            surface.releaseWsi(self.lease) catch |failure| std.debug.panic("WSI pin retirement: {t}", .{failure});
+        } else self.renderer.deinit();
+    }
+
+    fn draw(self: Presentation, app: *App) !void {
+        if (comptime !compute) {
+            if (try app.window.draw(app, App.paint) == .presented) app.presented();
+            return;
+        }
+        const size = try extent(app.window);
+        try self.renderer.resize(size);
+        {
+            const drawing = try self.renderer.begin(null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact recording lease until completion.
+            errdefer drawing.abort() catch unreachable;
+            const colors = try app.uiPalette();
+            try drawing.clear(rgb(colors.window));
+            try app.paintScene(try drawing.canvas(), colors);
+            try drawing.end();
+        }
+        // Only a completed image may acquire the Window frame token.
+        // GPU failure is terminal for this opt-in role; teardown retires
+        // any exact pending foreign obligation before releasing the pin.
+        const frame = try app.window.prepareWsi(self.lease);
+        const turn = try app.window.beginWsiTurn(self.lease);
+        const outcome = self.renderer.presentWsi();
+        const progress = app.window.endWsiTurn(self.lease, turn);
+        switch (try progress) {
+            .idle, .transferred, .blocked, .interrupted => {},
+        }
+        switch (try outcome) {
+            .accepted => {},
+            .rejected => |receipt| {
+                std.log.err("WSI present rejected: {t}", .{receipt.reason});
+                return error.PresentationRejected;
+            },
+        }
+        try app.window.presentedWsi(self.lease, frame);
+        app.presented();
     }
 };
 
@@ -2072,7 +2218,7 @@ pub fn main(initial: std.process.Init) !void {
     var init = initial;
     const args = init.minimal.args.vector;
     if (args.len == 2 and std.mem.eql(u8, std.mem.span(args[1]), "--version")) {
-        std.debug.print("Howl 0.1.9-dev (Zig Wattle CPU app, opt-in)\n", .{});
+        std.debug.print("Howl 0.1.9-dev (Zig Wattle {s} app, opt-in)\n", .{if (compute) "Vulkan compute WSI" else "CPU"});
         return;
     }
     if (args.len != 1) return error.InvalidArguments;
@@ -2098,10 +2244,19 @@ pub fn main(initial: std.process.Init) !void {
     while (!display.ready()) {
         if (try waitFor(display, fd, startup_deadline, null, null) == .timer) return error.DisplayTimeout;
     }
-    const surface = try W.Surface.create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
+    const create = if (compute) W.Surface.createWsi else W.Surface.create;
+    const surface = try create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
     defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
-    const renderer = try render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{ .max_textures = 64 * 260 + 256, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 256 * 1024 * 1024 } });
-    defer renderer.deinit();
+    if (comptime compute) {
+        const configure_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
+        while (surface.logical == null and !surface.closed) {
+            if (try waitFor(display, fd, configure_deadline, null, null) == .timer) return error.ConfigureTimeout;
+        }
+        if (surface.closed) return;
+    }
+    const presentation = try Presentation.open(surface);
+    defer presentation.deinit(surface);
+    const renderer = presentation.renderer;
     var broker = clipboard_broker.Broker.init(init.io);
     defer broker.deinit();
     var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
@@ -2126,9 +2281,14 @@ pub fn main(initial: std.process.Init) !void {
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try app.selectionTick();
-        if (surface.canDraw() and surface.dirty) {
+        if (comptime compute) {
+            // Scale-one is the current Wattle driver WSI contract, not a
+            // silent fallback. Refuse before preparing any fractional cut.
+            if (surface.scale != 120) return error.UnsupportedScale;
+        }
+        if (app.canPaint() and surface.dirty) {
             try app.prepare();
-            if (try surface.draw(&app, App.paint) == .presented) app.presented();
+            try presentation.draw(&app);
         }
         try app.imeTurn();
         const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null);
@@ -2204,7 +2364,7 @@ test "shared configuration transaction stages the actual Wattle painter and work
             .columns = 20,
             .history_rows = 64,
         }, try fonts.config(io, size), null, true);
-        p.* = .{ .owner = owner, .recipe = recipe, .canvas = canvas.Canvas.init(a, renderer, 16 * 1024 * 1024), .font_size = size, .font_overridden = i != 0, .rows = 4, .columns = 20 };
+        p.* = .{ .owner = owner, .recipe = recipe, .canvas = PaneCanvas.init(a, renderer, 16 * 1024 * 1024), .font_size = size, .font_overridden = i != 0, .rows = 4, .columns = 20 };
         count += 1;
     }
     var tab_value: Types.Tab = .{ .recipe = try config.Recipe.copy(a, try current.profile(0)) };

@@ -91,15 +91,17 @@ experimental:
     command ordering and selection/cursor composition. The incumbent
     canvas.zig uses this policy with SDL residency and submission;
     wattle_canvas.zig provides one selected pane backend: retained CPU
-    content and an opt-in direct Vulkan compute replay proof use the
-    same immutable cut, atlas/image residency and ordered paint sink.
-    GPU proof has no CPU pane buffer; it does not yet select the live
-    window presenter. Both executions enforce independent resource and
-    content budgets. wattle_main.zig composes the CPU backend into a real
-    single-window Local app using libwayland, retained CPU panes and
-    header, Wattle labels/icons, and eventfd readiness. The root app-host
-    and child host options default to SDL; Wattle is opt-in and not yet
-    installed. Rename and Find use the shared field_policy.zig lifecycle and logical
+    content and opt-in direct Vulkan compute replay use the same
+    immutable cut, atlas/image residency and ordered paint sink. Both
+    executions enforce independent resource and content budgets.
+    wattle_main.zig selects the CPU or Vulkan Window role and renderer
+    for the same Local app, shared chrome and retained field painter.
+    Compute records pane content and chrome directly, owns retained icon
+    masks, and composes Wattle's exact scale-one WSI pin/foreign turns
+    and frame receipt. No CPU raster upload or hidden fallback; the
+    narrower GPU resource envelope and fractional WSI remain open.
+    Root app-host/child host default SDL; app-renderer/renderer default
+    CPU. Wattle is opt-in and not yet installed. Rename and Find use the shared field_policy.zig lifecycle and logical
     key policy. field_presentation.zig borrows the exact Wattle path-backed
     painter, retaining visual lines, source mapping, selection/preedit
     geometry and exact click hits; one lazy workspace retires with its

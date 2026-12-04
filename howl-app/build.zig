@@ -6,6 +6,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const host = b.option(enum { sdl, wattle }, "host", "Select the graphical host (Wattle is opt-in during migration)") orelse .sdl;
     const optimize = b.standardOptimizeOption(.{});
+    const renderer_selection = b.option(enum { cpu, compute }, "renderer", "Select Wattle Local CPU or opt-in Vulkan compute window") orelse .cpu;
+    const gpu_window = renderer_selection == .compute;
+    if (gpu_window and host != .wattle) {
+        std.log.err("Vulkan compute window requires -Dhost=wattle", .{});
+        std.process.exit(1);
+    }
     const gpu_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real Vulkan compute pane proof") orelse false;
     const static_gui = b.option(bool, "static-gui", "Build pinned SDL3/SDL3_ttf and FreeType/HarfBuzz statically (native Linux)") orelse false;
     const bundled_sdl = if (static_gui) b.dependency("sdl3", .{}) else null;
@@ -26,7 +32,7 @@ pub fn build(b: *std.Build) void {
     if (bundled_ttf) |ttf| translation.addIncludePath(ttf.path("include"));
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof) .all else .cpu), .@"text-bundled" = static_gui });
+    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof or gpu_window) .all else .cpu), .@"vulkan-wsi" = gpu_window, .@"text-bundled" = static_gui });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
@@ -173,7 +179,24 @@ pub fn build(b: *std.Build) void {
     wattle_root.addImport("wattle_ui", presentation);
     wattle_root.addImport("wattle_text_visual", visual);
     wattle_root.addImport("wattle_icons", ui.module("wattle_icons"));
-    const wattle_app = b.addExecutable(.{ .name = "howl-app", .root_module = wattle_root, .use_llvm = true, .use_lld = false });
+    const cpu_selection = b.addOptions();
+    cpu_selection.addOption(bool, "compute", false);
+    wattle_root.addOptions("host_selection", cpu_selection);
+    // Always keep the existing CPU proof graph. Only the executable's
+    // selected backend specializes these same application sources.
+    const selected_wattle_root = if (gpu_window) blk: {
+        const module = b.createModule(.{ .root_source_file = b.path("src/wattle_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        var imports = wattle_root.import_table.iterator();
+        while (imports.next()) |entry| {
+            if (!std.mem.eql(u8, entry.key_ptr.*, "host_selection")) module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        const selection = b.addOptions();
+        selection.addOption(bool, "compute", true);
+        module.addOptions("host_selection", selection);
+        module.addImport("wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
+        break :blk module;
+    } else wattle_root;
+    const wattle_app = b.addExecutable(.{ .name = "howl-app", .root_module = selected_wattle_root, .use_llvm = true, .use_lld = false });
     const field_tests = b.addTest(.{ .name = "howl-wattle-fields", .root_module = wattle_root, .use_llvm = true, .use_lld = false });
     const field_run = b.addRunArtifact(field_tests);
     b.step("test:wattle-fields", "Prove actual Wattle editable field ownership and paint").dependOn(&field_run.step);

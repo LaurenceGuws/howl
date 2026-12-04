@@ -105,7 +105,9 @@ pub const Workspace = struct {
 
     /// Prepare the exact display value, preserving a source/display map
     /// for missing graphemes. Unsupported controls remain explicit errors.
-    pub fn prepare(self: *Workspace, painter: *ui.Painter, source: []const u8) !visual.Line {
+    // zig-audit: acknowledge anytype
+    // reason: The compile-time selected painter owns its exact renderer and canvas.
+    pub fn prepare(self: *Workspace, painter: anytype, source: []const u8) !visual.Line {
         const options: visual.Options = .{ .missing_carets = .interpolate };
         if (self.value) |prior| {
             if (std.mem.eql(u8, source, self.cache_source[0..self.cache_len])) {
@@ -138,7 +140,9 @@ pub const Workspace = struct {
 
     /// Compose at exact scalar offsets. Presentation-only grapheme rounding
     /// never changes source selection, even after provider byte deletion.
-    pub fn content(self: *Workspace, painter: *ui.Painter, source: []const u8, edit: widgets.Text, preedit: ?*const Preedit) !Content {
+    // zig-audit: acknowledge anytype
+    // reason: The compile-time selected painter owns its exact renderer and canvas.
+    pub fn content(self: *Workspace, painter: anytype, source: []const u8, edit: widgets.Text, preedit: ?*const Preedit) !Content {
         const selected = try edit.editor.selected(source);
         if (preedit) |p| {
             if (p.len != 0) {
@@ -172,7 +176,9 @@ pub const Workspace = struct {
 
     /// Hit a visible committed caret, returning the original source byte.
     /// Caller must retire active preedit instead of reinterpreting its ink.
-    pub fn hit(self: *Workspace, painter: *ui.Painter, source: []const u8, physical_x: f32) !visual.Stop {
+    // zig-audit: acknowledge anytype
+    // reason: The compile-time selected painter owns its exact renderer and canvas.
+    pub fn hit(self: *Workspace, painter: anytype, source: []const u8, physical_x: f32) !visual.Stop {
         if (!std.math.isFinite(physical_x)) return error.InvalidGeometry;
         const line = try self.prepare(painter, source);
         var point = try line.hitTest(@intFromFloat(std.math.clamp(@as(f64, physical_x) * 64, -2147483648, 2147483647)));
@@ -183,7 +189,9 @@ pub const Workspace = struct {
     /// Draw one clipped physical field using the selected painter's
     /// retained glyph cache. Scroll remains in the existing logical units.
     /// Returned candidate anchor is physical root geometry.
-    pub fn paint(self: *Workspace, painter: *ui.Painter, inner: render.Canvas, source: []const u8, edit: *widgets.Text, preedit: ?*const Preedit, placeholder: []const u8, colors: Palette.Palette, scale: f32, active: bool, focused: bool) !render.FractionalRect {
+    // zig-audit: acknowledge anytype
+    // reason: The compile-time selected painter owns its exact renderer and canvas.
+    pub fn paint(self: *Workspace, painter: anytype, inner: @typeInfo(@TypeOf(painter)).pointer.child.Canvas, source: []const u8, edit: *widgets.Text, preedit: ?*const Preedit, placeholder: []const u8, colors: Palette.Palette, scale: f32, active: bool, focused: bool) !render.FractionalRect {
         if (!std.math.isFinite(scale) or scale <= 0 or !std.math.isFinite(edit.scroll)) return error.InvalidGeometry;
         const width: f32 = @floatFromInt(inner.bounds.width);
         const height: f32 = @floatFromInt(inner.bounds.height);
