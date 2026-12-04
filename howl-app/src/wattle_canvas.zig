@@ -1,5 +1,5 @@
-//! Wattle CPU pane backend: exact immutable worker cut, retained
-//! resource residency and opaque content pixels. App paint decisions
+//! Wattle pane backend: exact immutable worker cut, retained resource
+//! residency and selected content execution. App paint decisions
 //! live in pane_paint; no terminal semantics or window lifetime here.
 const std = @import("std");
 const render = @import("wattle_render");
@@ -27,283 +27,309 @@ fn pixelView(bytes: []const u8, size: commands.Size, format: render.PixelFormat)
     });
 }
 
+/// Default CPU retained pane owner.
+pub const Canvas = CanvasFor(render.Renderer, render.Canvas);
+
 /// One pane owns its exact cut, backend residency and retained content.
 /// The caller owns the selected renderer, which outlives all panes.
-pub const Canvas = struct {
-    allocator: std.mem.Allocator,
-    renderer: *render.Renderer,
-    max_content_bytes: usize,
-    lease: ?terminal.Frame = null,
-    owner: ?*terminal.Terminal = null,
-    selection_paint: selection.Paint = .{},
-    atlas: [2]?Slot = @splat(null),
-    images: []?Slot = &.{},
-    generation: u64 = 0,
-    pixels: []u8 = &.{},
-    size: commands.Size = .{ .width = 0, .height = 0 },
-    damage: policy.Damage = .{},
+pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
+    const cpu = Owner == render.Renderer;
+    return struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        renderer: *Owner,
+        max_content_bytes: usize,
+        lease: ?terminal.Frame = null,
+        owner: ?*terminal.Terminal = null,
+        selection_paint: selection.Paint = .{},
+        atlas: [2]?Slot = @splat(null),
+        images: []?Slot = &.{},
+        generation: u64 = 0,
+        pixels: []u8 = &.{},
+        size: commands.Size = .{ .width = 0, .height = 0 },
+        damage: policy.Damage = .{},
 
-    /// No allocation until the first admitted cut.
-    pub fn init(allocator: std.mem.Allocator, renderer: *render.Renderer, max_content_bytes: usize) Canvas {
-        return .{ .allocator = allocator, .renderer = renderer, .max_content_bytes = max_content_bytes };
-    }
-
-    /// Retire the live cut before its worker, then all owned render resources.
-    pub fn deinit(self: *Canvas) void {
-        if (self.lease) |lease| {
-            // zig-audit: acknowledge catch_unreachable
-            // reason: This owner holds the exact live immutable worker cut.
-            self.owner.?.releaseFrame(lease) catch unreachable;
+        /// No allocation until the first admitted cut.
+        pub fn init(allocator: std.mem.Allocator, renderer: *Owner, max_content_bytes: usize) Self {
+            return .{ .allocator = allocator, .renderer = renderer, .max_content_bytes = max_content_bytes };
         }
-        self.clearResources();
-        self.allocator.free(self.pixels);
-        self.* = undefined;
-    }
 
-    /// Copy input and presentation facts from the accepted prepared cut.
-    pub fn frame(self: *const Canvas) ?@import("frame_info.zig").Info {
-        if (self.lease) |*lease| return @import("frame_info.zig").Info.fromSnapshot(&lease.snapshot, lease.presentation_generation, lease.serial);
-        return null;
-    }
-
-    /// Adopt a new immutable cut before the window frame begins.
-    /// A backend failure never leaves a candidate cut pinned or accepted.
-    pub fn update(self: *Canvas, owner: *terminal.Terminal) !void {
-        if (self.owner != null and self.owner != owner) return error.WrongTerminal;
-        const cut = (try owner.replaceFrame(if (self.lease) |*previous| previous else null, &self.selection_paint)) orelse return;
-        self.lease = null;
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Candidate ownership transfers from this worker exactly once.
-        errdefer owner.releaseFrame(cut) catch unreachable;
-        try self.prepareCut(cut.presentation_generation, &cut.snapshot);
-        self.owner = owner;
-        self.lease = cut;
-    }
-
-    /// Paint a previously prepared cut in physical pixels. The caller
-    /// supplies the clipped physical pane and a live frame of this renderer.
-    /// All resource preparation must finish before that frame begins.
-    pub fn draw(self: *const Canvas, root: render.Canvas, pane: render.Rect, cursor: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
-        const cut = if (self.lease) |*lease| &lease.snapshot else return;
-        try self.drawCut(root, pane, cut, cursor, outline_pixels, motion);
-    }
-
-    /// Rebuild invalidated backend pixels from the exact held cut,
-    /// without asking the worker for another publication.
-    pub fn prepare(self: *Canvas) !void {
-        const cut = if (self.lease) |*lease| lease else return;
-        try self.prepareCut(cut.presentation_generation, &cut.snapshot);
-    }
-
-    /// Force the next accepted cut to reconstruct its retained content.
-    pub fn invalidateContent(self: *Canvas) void {
-        self.damage.invalidate();
-    }
-
-    fn retire(self: *Canvas, slot: *?Slot) void {
-        if (slot.*) |prior| {
-            // zig-audit: acknowledge catch_unreachable
-            // reason: The renderer outlives all pane resources; this exact slot owns its texture.
-            self.renderer.destroyTexture(prior.texture) catch unreachable;
-            slot.* = null;
-        }
-    }
-
-    fn clearResources(self: *Canvas) void {
-        for (&self.atlas) |*slot| self.retire(slot);
-        for (self.images) |*slot| self.retire(slot);
-        self.allocator.free(self.images);
-        self.images = &.{};
-        self.invalidateContent();
-    }
-
-    fn upload(self: *Canvas, slot: *?Slot, residency: commands.Residency, bytes: []const u8) !void {
-        try residency.resource.validate();
-        if (slot.*) |old| if (std.meta.eql(old.residency.resource, residency.resource)) {
-            if (!std.meta.eql(old.residency, residency)) return error.InvalidResidency;
-            return;
-        };
-        const format: render.PixelFormat = if (residency.format == .alpha8) .alpha8 else .rgba8;
-        const texture = try self.renderer.createTexture(try pixelView(bytes, residency.size, format));
-        self.retire(slot);
-        slot.* = .{ .residency = residency, .texture = texture };
-    }
-
-    fn syncResources(self: *Canvas, generation: u64, snapshot: *const Snapshot) !void {
-        try policy.validateResources(snapshot);
-        if (self.generation != generation) {
+        /// Retire the live cut before its worker, then all owned render resources.
+        pub fn deinit(self: *Self) void {
+            if (self.lease) |lease| {
+                // zig-audit: acknowledge catch_unreachable
+                // reason: This owner holds the exact live immutable worker cut.
+                self.owner.?.releaseFrame(lease) catch unreachable;
+            }
             self.clearResources();
-            self.generation = generation;
+            self.allocator.free(self.pixels);
+            self.* = undefined;
         }
-        const needed = snapshot.graphics.images.len;
-        if (needed > self.images.len) {
-            const previous = self.images.len;
-            self.images = try self.allocator.realloc(self.images, needed);
-            @memset(self.images[previous..], null);
-        }
-        if (self.atlas[1]) |old| {
-            if (snapshot.color_resource == null or !std.meta.eql(old.residency.resource, snapshot.color_resource.?)) self.retire(&self.atlas[1]);
-        }
-        for (self.images, 0..) |*slot, index| {
-            const existing = slot.* orelse continue;
-            if (index >= needed or !std.meta.eql(existing.residency.resource, snapshot.graphics.images[index].resource)) self.retire(slot);
-        }
-        if (needed == 0) {
-            self.allocator.free(self.images);
-            self.images = &.{};
-        }
-        try self.upload(&self.atlas[0], .{ .resource = snapshot.resource, .format = .alpha8, .size = .{ .width = snapshot.atlas_width, .height = snapshot.atlas_height } }, snapshot.atlas_pixels);
-        if (snapshot.color_resource) |ref| try self.upload(&self.atlas[1], .{ .resource = ref, .format = .rgba8, .size = .{ .width = snapshot.color_atlas_width, .height = snapshot.color_atlas_height } }, snapshot.color_atlas_pixels);
-        for (snapshot.graphics.images, 0..) |image, i| try self.upload(&self.images[i], .{ .resource = image.resource, .format = .rgba8, .size = image.size }, image.pixels);
-    }
 
-    fn lookup(self: *const Canvas, view: commands.ResourceView) !render.Texture {
-        try commands.validateResourceView(view);
-        const id = try view.resource.resource.identity();
-        const slot = if (id < limits.first_image_resource) self.atlas[@intCast(id - 1)] else blk: {
-            const index = id - limits.first_image_resource;
-            if (index >= self.images.len) return error.MissingTexture;
-            break :blk self.images[@intCast(index)];
-        };
-        const live = slot orelse return error.MissingTexture;
-        if (!std.meta.eql(live.residency, commands.Residency{ .resource = view.resource, .format = view.format, .size = view.size })) return error.StaleTexture;
-        return live.texture;
-    }
+        /// Copy input and presentation facts from the accepted prepared cut.
+        pub fn frame(self: *const Self) ?@import("frame_info.zig").Info {
+            if (self.lease) |*lease| return @import("frame_info.zig").Info.fromSnapshot(&lease.snapshot, lease.presentation_generation, lease.serial);
+            return null;
+        }
 
-    fn prepareCut(self: *Canvas, generation: u64, snapshot: *const Snapshot) !void {
-        if (snapshot.rows == 0 or snapshot.rows > limits.maximum_rows or snapshot.cols == 0 or snapshot.cols > limits.maximum_columns or
-            snapshot.cell_width == 0 or snapshot.cell_height == 0 or snapshot.surface.width != @as(u32, snapshot.cols) * snapshot.cell_width or
-            snapshot.surface.height != @as(u32, snapshot.rows) * snapshot.cell_height) return error.InvalidLattice;
-        const bytes = try std.math.mul(usize, @as(usize, snapshot.surface.width) * 4, snapshot.surface.height);
-        if (bytes > self.max_content_bytes) return error.ContentBudget;
-        errdefer self.damage.invalidate();
-        try self.syncResources(generation, snapshot);
-        if (!std.meta.eql(self.size, snapshot.surface)) {
-            self.pixels = try self.allocator.realloc(self.pixels, bytes);
-            self.size = snapshot.surface;
+        /// Adopt a new immutable cut before the window frame begins.
+        /// A backend failure never leaves a candidate cut pinned or accepted.
+        pub fn update(self: *Self, owner: *terminal.Terminal) !void {
+            if (self.owner != null and self.owner != owner) return error.WrongTerminal;
+            const cut = (try owner.replaceFrame(if (self.lease) |*previous| previous else null, &self.selection_paint)) orelse return;
+            self.lease = null;
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Candidate ownership transfers from this worker exactly once.
+            errdefer owner.releaseFrame(cut) catch unreachable;
+            try self.prepareCut(cut.presentation_generation, &cut.snapshot);
+            self.owner = owner;
+            self.lease = cut;
+        }
+
+        /// Paint a previously prepared cut in physical pixels. The caller
+        /// supplies the clipped physical pane and a live frame of this renderer.
+        /// All resource preparation must finish before that frame begins.
+        pub fn draw(self: *const Self, root: DrawingCanvas, pane: render.Rect, cursor: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
+            const cut = if (self.lease) |*lease| &lease.snapshot else return;
+            try self.drawCut(root, pane, cut, cursor, outline_pixels, motion);
+        }
+
+        /// Rebuild invalidated backend pixels from the exact held cut,
+        /// without asking the worker for another publication.
+        pub fn prepare(self: *Self) !void {
+            const cut = if (self.lease) |*lease| lease else return;
+            try self.prepareCut(cut.presentation_generation, &cut.snapshot);
+        }
+
+        /// Force the next accepted cut to reconstruct its retained content.
+        pub fn invalidateContent(self: *Self) void {
             self.damage.invalidate();
         }
-        if (!self.damage.needsRepair(snapshot)) return;
-        const target = try render.Target.init(self.pixels, .{
-            .width_px = self.size.width,
-            .height_px = self.size.height,
-            .stride_bytes = @as(usize, self.size.width) * 4,
-            .max_bytes = self.max_content_bytes,
-        });
-        const drawing = try self.renderer.begin(target, null);
-        // zig-audit: acknowledge catch_unreachable
-        // reason: This scope owns the exclusive frame until successful end.
-        errdefer drawing.abort() catch unreachable;
-        try self.damage.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
-        try drawing.end();
-    }
 
-    fn drawCut(self: *const Canvas, root: render.Canvas, pane: render.Rect, snapshot: *const Snapshot, mode: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
-        if (outline_pixels == 0 or outline_pixels > 16) return error.InvalidOutline;
-        if (self.damage.needsRepair(snapshot) or !std.meta.eql(self.size, snapshot.surface)) return error.UnpreparedContent;
-        try root.validateOwner(self.renderer);
-        const canvas = try root.child(pane);
-        try canvas.drawImage(try pixelView(self.pixels, self.size, .xrgb8888), .{ .destination = .{
-            .x = 0,
-            .y = 0,
-            .width = @floatFromInt(self.size.width),
-            .height = @floatFromInt(self.size.height),
-        }, .filter = .nearest });
-        const sink: Sink = .{ .owner = self, .canvas = canvas };
-        try policy.selected(sink, snapshot, &self.selection_paint);
-        try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
-    }
-};
+        fn retire(self: *Self, slot: *?Slot) void {
+            if (slot.*) |prior| {
+                // zig-audit: acknowledge catch_unreachable
+                // reason: The renderer outlives all pane resources; this exact slot owns its texture.
+                self.renderer.destroyTexture(prior.texture) catch unreachable;
+                slot.* = null;
+            }
+        }
 
-const Sink = struct {
-    owner: *const Canvas,
-    canvas: render.Canvas,
-    // Requested pane origin relative to a possibly narrower repair clip.
-    x: i32 = 0,
-    y: i32 = 0,
-    narrow_width: ?u16 = null,
+        fn clearResources(self: *Self) void {
+            for (&self.atlas) |*slot| self.retire(slot);
+            for (self.images) |*slot| self.retire(slot);
+            self.allocator.free(self.images);
+            self.images = &.{};
+            self.invalidateContent();
+        }
 
-    fn rect(self: Sink, value: commands.Rect, row: i32) !render.Rect {
-        return .{
-            .x = try std.math.add(i32, value.x, self.x),
-            .y = std.math.cast(i32, @as(i64, value.y) + self.y + row) orelse return error.ArithmeticOverflow,
-            .width = value.width,
-            .height = value.height,
-        };
-    }
-
-    /// Solid coverage, including translucent selection/ghosts, uses
-    /// Wattle's single encoded-domain source-over implementation.
-    pub fn fill(self: Sink, value: commands.Rect, color: commands.Color) !void {
-        const bounds = try self.rect(value, 0);
-        if (color.a == 255) try self.canvas.fillRect(bounds, rgb(color)) else try self.canvas.roundedRect(render.FractionalRect.fromRect(bounds), .{
-            .radius = 0,
-            .color = rgb(color),
-            .opacity = color.a,
-        });
-    }
-
-    /// Translate the original destination and clip without resampling a
-    /// clipped subrectangle. Atlas alpha stays alpha8, intrinsic RGB stays RGBA.
-    pub fn emit(self: Sink, row: i32, command: commands.Command) !void {
-        if (self.narrow_width) |width| {
-            const ink = switch (command) {
-                .solid => |solid| solid.rect,
-                .alpha_mask => |mask| mask.destination,
-                .rgba => |image| image.destination,
+        fn upload(self: *Self, slot: *?Slot, residency: commands.Residency, bytes: []const u8) !void {
+            try residency.resource.validate();
+            if (slot.*) |old| if (std.meta.eql(old.residency.resource, residency.resource)) {
+                if (!std.meta.eql(old.residency, residency)) return error.InvalidResidency;
+                return;
             };
-            const left = @as(i64, ink.x) + self.x;
-            if (left >= width or left + ink.width <= 0) return;
+            const format: render.PixelFormat = if (residency.format == .alpha8) .alpha8 else .rgba8;
+            const texture = try self.renderer.createTexture(try pixelView(bytes, residency.size, format));
+            self.retire(slot);
+            slot.* = .{ .residency = residency, .texture = texture };
         }
-        switch (command) {
-            .solid => |solid| {
-                var shifted = solid.rect;
-                shifted.y = try std.math.add(i32, shifted.y, row);
-                try self.fill(shifted, solid.color);
-            },
-            .alpha_mask => |mask| try self.sample(row, mask.destination, mask.clip, mask.resource, mask.color),
-            .rgba => |image| try self.sample(row, image.destination, image.clip, image.resource, null),
-        }
-    }
 
-    fn sample(self: Sink, row: i32, destination: commands.Rect, clip: commands.Rect, view: commands.ResourceView, tint: ?commands.Color) !void {
-        const texture = try self.owner.lookup(view);
-        const visible = try self.canvas.child(try self.rect(clip, row));
-        const local: render.Rect = .{
-            .x = try std.math.sub(i32, destination.x, clip.x),
-            .y = try std.math.sub(i32, destination.y, clip.y),
-            .width = destination.width,
-            .height = destination.height,
+        fn syncResources(self: *Self, generation: u64, snapshot: *const Snapshot) !void {
+            try policy.validateResources(snapshot);
+            if (self.generation != generation) {
+                self.clearResources();
+                self.generation = generation;
+            }
+            const needed = snapshot.graphics.images.len;
+            if (needed > self.images.len) {
+                const previous = self.images.len;
+                self.images = try self.allocator.realloc(self.images, needed);
+                @memset(self.images[previous..], null);
+            }
+            if (self.atlas[1]) |old| {
+                if (snapshot.color_resource == null or !std.meta.eql(old.residency.resource, snapshot.color_resource.?)) self.retire(&self.atlas[1]);
+            }
+            for (self.images, 0..) |*slot, index| {
+                const existing = slot.* orelse continue;
+                if (index >= needed or !std.meta.eql(existing.residency.resource, snapshot.graphics.images[index].resource)) self.retire(slot);
+            }
+            if (needed == 0) {
+                self.allocator.free(self.images);
+                self.images = &.{};
+            }
+            try self.upload(&self.atlas[0], .{ .resource = snapshot.resource, .format = .alpha8, .size = .{ .width = snapshot.atlas_width, .height = snapshot.atlas_height } }, snapshot.atlas_pixels);
+            if (snapshot.color_resource) |ref| try self.upload(&self.atlas[1], .{ .resource = ref, .format = .rgba8, .size = .{ .width = snapshot.color_atlas_width, .height = snapshot.color_atlas_height } }, snapshot.color_atlas_pixels);
+            for (snapshot.graphics.images, 0..) |image, i| try self.upload(&self.images[i], .{ .resource = image.resource, .format = .rgba8, .size = image.size }, image.pixels);
+        }
+
+        fn lookup(self: *const Self, view: commands.ResourceView) !render.Texture {
+            try commands.validateResourceView(view);
+            const id = try view.resource.resource.identity();
+            const slot = if (id < limits.first_image_resource) self.atlas[@intCast(id - 1)] else blk: {
+                const index = id - limits.first_image_resource;
+                if (index >= self.images.len) return error.MissingTexture;
+                break :blk self.images[@intCast(index)];
+            };
+            const live = slot orelse return error.MissingTexture;
+            if (!std.meta.eql(live.residency, commands.Residency{ .resource = view.resource, .format = view.format, .size = view.size })) return error.StaleTexture;
+            return live.texture;
+        }
+
+        fn prepareCut(self: *Self, generation: u64, snapshot: *const Snapshot) !void {
+            errdefer self.damage.invalidate();
+            if (snapshot.rows == 0 or snapshot.rows > limits.maximum_rows or snapshot.cols == 0 or snapshot.cols > limits.maximum_columns or
+                snapshot.cell_width == 0 or snapshot.cell_height == 0 or snapshot.surface.width != @as(u32, snapshot.cols) * snapshot.cell_width or
+                snapshot.surface.height != @as(u32, snapshot.rows) * snapshot.cell_height) return error.InvalidLattice;
+            const bytes = try std.math.mul(usize, @as(usize, snapshot.surface.width) * 4, snapshot.surface.height);
+            if (bytes > self.max_content_bytes) return error.ContentBudget;
+            try self.syncResources(generation, snapshot);
+            if (comptime !cpu) {
+                // GPU records the canonical draw list directly into the
+                // caller's selected target. Do not allocate or upload a
+                // CPU-rasterized pane. Only successful resource admission
+                // makes this cut drawable.
+                self.size = snapshot.surface;
+                self.damage.content_revision = snapshot.content_revision;
+                self.damage.text_blink_visible = snapshot.text_blink_visible;
+                return;
+            }
+            if (!std.meta.eql(self.size, snapshot.surface)) {
+                self.pixels = try self.allocator.realloc(self.pixels, bytes);
+                self.size = snapshot.surface;
+                self.damage.invalidate();
+            }
+            if (!self.damage.needsRepair(snapshot)) return;
+            const target = try render.Target.init(self.pixels, .{
+                .width_px = self.size.width,
+                .height_px = self.size.height,
+                .stride_bytes = @as(usize, self.size.width) * 4,
+                .max_bytes = self.max_content_bytes,
+            });
+            const drawing = try self.renderer.begin(target, null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: This scope owns the exclusive frame until successful end.
+            errdefer drawing.abort() catch unreachable;
+            try self.damage.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
+            try drawing.end();
+        }
+
+        fn drawCut(self: *const Self, root: DrawingCanvas, pane: render.Rect, snapshot: *const Snapshot, mode: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
+            if (outline_pixels == 0 or outline_pixels > 16) return error.InvalidOutline;
+            if (self.damage.needsRepair(snapshot) or !std.meta.eql(self.size, snapshot.surface)) return error.UnpreparedContent;
+            try root.validateOwner(self.renderer);
+            const canvas = try root.child(pane);
+            const sink: Sink = .{ .owner = self, .canvas = canvas };
+            if (comptime cpu) {
+                try canvas.drawImage(try pixelView(self.pixels, self.size, .xrgb8888), .{ .destination = .{
+                    .x = 0,
+                    .y = 0,
+                    .width = @floatFromInt(self.size.width),
+                    .height = @floatFromInt(self.size.height),
+                }, .filter = .nearest });
+            } else {
+                // Same opaque black matte and painter order as CPU repair.
+                // First GPU path replays complete content; damage retention
+                // and per-pane GPU target composition are not implied.
+                const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
+                try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
+                try policy.content(Sink{ .owner = self, .canvas = content }, snapshot, 0, snapshot.rows, false);
+            }
+            try policy.selected(sink, snapshot, &self.selection_paint);
+            try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
+        }
+
+        const Sink = struct {
+            owner: *const Self,
+            canvas: DrawingCanvas,
+            // Requested pane origin relative to a possibly narrower repair clip.
+            x: i32 = 0,
+            y: i32 = 0,
+            narrow_width: ?u16 = null,
+
+            fn rect(self: Sink, value: commands.Rect, row: i32) !render.Rect {
+                return .{
+                    .x = try std.math.add(i32, value.x, self.x),
+                    .y = std.math.cast(i32, @as(i64, value.y) + self.y + row) orelse return error.ArithmeticOverflow,
+                    .width = value.width,
+                    .height = value.height,
+                };
+            }
+
+            /// Solid coverage, including translucent selection/ghosts, uses
+            /// Wattle's single encoded-domain source-over implementation.
+            pub fn fill(self: Sink, value: commands.Rect, color: commands.Color) !void {
+                const bounds = try self.rect(value, 0);
+                if (color.a == 255) try self.canvas.fillRect(bounds, rgb(color)) else try self.canvas.roundedRect(render.FractionalRect.fromRect(bounds), .{
+                    .radius = 0,
+                    .color = rgb(color),
+                    .opacity = color.a,
+                });
+            }
+
+            /// Translate the original destination and clip without resampling a
+            /// clipped subrectangle. Atlas alpha stays alpha8, intrinsic RGB stays RGBA.
+            pub fn emit(self: Sink, row: i32, command: commands.Command) !void {
+                if (self.narrow_width) |width| {
+                    const ink = switch (command) {
+                        .solid => |solid| solid.rect,
+                        .alpha_mask => |mask| mask.destination,
+                        .rgba => |image| image.destination,
+                    };
+                    const left = @as(i64, ink.x) + self.x;
+                    if (left >= width or left + ink.width <= 0) return;
+                }
+                switch (command) {
+                    .solid => |solid| {
+                        var shifted = solid.rect;
+                        shifted.y = try std.math.add(i32, shifted.y, row);
+                        try self.fill(shifted, solid.color);
+                    },
+                    .alpha_mask => |mask| try self.sample(row, mask.destination, mask.clip, mask.resource, mask.color),
+                    .rgba => |image| try self.sample(row, image.destination, image.clip, image.resource, null),
+                }
+            }
+
+            fn sample(self: Sink, row: i32, destination: commands.Rect, clip: commands.Rect, view: commands.ResourceView, tint: ?commands.Color) !void {
+                const texture = try self.owner.lookup(view);
+                const visible = try self.canvas.child(try self.rect(clip, row));
+                const local: render.Rect = .{
+                    .x = try std.math.sub(i32, destination.x, clip.x),
+                    .y = try std.math.sub(i32, destination.y, clip.y),
+                    .width = destination.width,
+                    .height = destination.height,
+                };
+                const options: render.Sample = .{
+                    .destination = render.FractionalRect.fromRect(local),
+                    .source = if (view.source) |src| .{ .x = src.x, .y = src.y, .width = src.width, .height = src.height } else null,
+                    .filter = .nearest,
+                    .opacity = if (tint) |color| color.a else 255,
+                };
+                if (tint) |color| try visible.drawTextureMask(texture, options, rgb(color)) else try visible.drawTexture(texture, options);
+            }
         };
-        const options: render.Sample = .{
-            .destination = render.FractionalRect.fromRect(local),
-            .source = if (view.source) |src| .{ .x = src.x, .y = src.y, .width = src.width, .height = src.height } else null,
-            .filter = .nearest,
-            .opacity = if (tint) |color| color.a else 255,
+
+        const Repair = struct {
+            owner: *const Self,
+            canvas: DrawingCanvas,
+            snapshot: *const Snapshot,
+
+            /// Rebuild an admitted complete or damaged region. XRGB uses an
+            /// explicit black matte for translucent source backgrounds.
+            pub fn repairRange(self: Repair, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) !void {
+                var sink: Sink = .{ .owner = self.owner, .canvas = self.canvas };
+                if (region) |clip| {
+                    sink.canvas = try self.canvas.child(.{ .x = clip.x, .y = clip.y, .width = clip.width, .height = clip.height });
+                    sink.x = -clip.x;
+                    sink.y = -clip.y;
+                    if (narrow) sink.narrow_width = clip.width;
+                }
+                if (clear) try sink.canvas.fill(.{ .red = 0, .green = 0, .blue = 0 });
+                try policy.content(sink, self.snapshot, first, end, false);
+            }
         };
-        if (tint) |color| try visible.drawTextureMask(texture, options, rgb(color)) else try visible.drawTexture(texture, options);
-    }
-};
-
-const Repair = struct {
-    owner: *const Canvas,
-    canvas: render.Canvas,
-    snapshot: *const Snapshot,
-
-    /// Rebuild an admitted complete or damaged region. XRGB uses an
-    /// explicit black matte for translucent source backgrounds.
-    pub fn repairRange(self: Repair, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) !void {
-        var sink: Sink = .{ .owner = self.owner, .canvas = self.canvas };
-        if (region) |clip| {
-            sink.canvas = try self.canvas.child(.{ .x = clip.x, .y = clip.y, .width = clip.width, .height = clip.height });
-            sink.x = -clip.x;
-            sink.y = -clip.y;
-            if (narrow) sink.narrow_width = clip.width;
-        }
-        if (clear) try sink.canvas.fill(.{ .red = 0, .green = 0, .blue = 0 });
-        try policy.content(sink, self.snapshot, first, end, false);
-    }
-};
+    };
+}
 
 fn testRenderer(allocator: std.mem.Allocator, budget: usize) !*render.Renderer {
     return render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
@@ -326,6 +352,25 @@ fn testDraw(canvas: *Canvas, bytes: []u8, snapshot: *const Snapshot, mode: polic
     try frame.end();
 }
 
+const proof_cuts = [_][]const u8{
+    "alpha\r\nbeta\r\ngamma",
+    "\x1b[2;2H\x1b[31;44mZ",
+    "\x1b[4;1H\x1b[0mrow4",
+    "\x1b[2;1H\x1b[2Knew",
+    "\x1b[4;1H\nscroll",
+    "",
+    "\x1b[?1049h\x1b[H\x1b[32mALT",
+    "\x1b[?1049l",
+    "\x1b[2J\x1b[Hfinal",
+    "\x1b[1;3Ha",
+    "\x1b[1;4Hn",
+    "\x1b[2;1H界🙂e\u{0301}X",
+    "\x1b[2;9H界",
+    "\x1b[2;9He\u{0301}",
+    "\x1b[2;3H\x1b_Ga=T,i=3,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\",
+    "\x1b_Ga=d,d=I,i=3,q=2;\x1b\\",
+};
+
 test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
     const a = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
@@ -341,25 +386,8 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
     defer retained.deinit();
     var reference = Canvas.init(a, renderer, 4 * 1024 * 1024);
     defer reference.deinit();
-    const cuts = [_][]const u8{
-        "alpha\r\nbeta\r\ngamma",
-        "\x1b[2;2H\x1b[31;44mZ",
-        "\x1b[4;1H\x1b[0mrow4",
-        "\x1b[2;1H\x1b[2Knew",
-        "\x1b[4;1H\nscroll",
-        "",
-        "\x1b[?1049h\x1b[H\x1b[32mALT",
-        "\x1b[?1049l",
-        "\x1b[2J\x1b[Hfinal",
-        "\x1b[1;3Ha",
-        "\x1b[1;4Hn",
-        "\x1b[2;1H界🙂e\u{0301}X",
-        "\x1b[2;9H界",
-        "\x1b[2;9He\u{0301}",
-        "\x1b[2;3H\x1b_Ga=T,i=3,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\",
-        "\x1b_Ga=d,d=I,i=3,q=2;\x1b\\",
-    };
-    for (cuts, 0..) |bytes, index| {
+
+    for (proof_cuts, 0..) |bytes, index| {
         if (index == 5) owner.selectHistoryOffset(1);
         if (index == 6) {
             owner.selectHistoryOffset(0);
@@ -756,4 +784,183 @@ test "Wattle full canonical image inventory retires stale high identities withou
     try std.testing.expectEqual(@as(usize, 0), pane.images.len);
     try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
     try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+}
+
+test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
+    if (comptime !@import("pane_selection").gpu) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } });
+    defer font.deinit();
+    const owner = try output.Terminal.initConfig(a, font, .{ .history_capacity = 8 });
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Each held cut retires inside its exact loop scope.
+    defer owner.deinit() catch unreachable;
+    try owner.resize(4, 10);
+    const cpu_renderer = try testRenderer(a, 32 * 1024 * 1024);
+    defer cpu_renderer.deinit();
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = .{ .width = 320, .height = 200 },
+        .max_commands = 65536,
+        .max_textures = 512,
+        .max_texture_bytes = 8 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .composite = true,
+        .rounded_geometry = true,
+        .compute_tiles = true,
+        .max_allocation_bytes = 256 * 1024 * 1024,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("GPU proof retirement: {t}", .{failure});
+    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    var cpu = Canvas.init(a, cpu_renderer, 4 * 1024 * 1024);
+    defer cpu.deinit();
+    var direct = Direct.init(a, renderer, 4 * 1024 * 1024);
+    defer direct.deinit();
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    var checks: usize = 0;
+    for (proof_cuts, 0..) |bytes, index| {
+        if (index == 5) owner.selectHistoryOffset(1);
+        if (index == 6) {
+            owner.selectHistoryOffset(0);
+            try owner.resize(5, 12);
+        }
+        if (index == 10) {
+            try owner.feed("\x1b[1;5Ha");
+            try owner.flush();
+        }
+        try owner.feed(bytes);
+        try owner.flush();
+        const cut = try owner.hold();
+        // zig-audit: acknowledge catch_unreachable
+        // reason: This iteration holds exactly one immutable output lease.
+        defer owner.release(cut) catch unreachable;
+        const snap = &cut.snapshot;
+        const generation: u64 = if (index < 6) 1 else 2;
+        try cpu.prepareCut(generation, snap);
+        try direct.prepareCut(generation, snap);
+        try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
+        cpu.selection_paint = .{ .rows = snap.rows };
+        cpu.selection_paint.add(0, 0, 1);
+        direct.selection_paint = cpu.selection_paint;
+        const extent: render.Extent = .{ .width = snap.surface.width + 16, .height = snap.surface.height + 12 };
+        try renderer.resize(extent);
+        const byte_count = @as(usize, extent.width) * extent.height * 4;
+        const expected = try a.alloc(u8, byte_count);
+        defer a.free(expected);
+        const actual = try a.alloc(u8, byte_count);
+        defer a.free(actual);
+        const options: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = @as(usize, extent.width) * 4, .max_bytes = byte_count };
+        // Complete, clipped, oversized and offscreen placements preserve
+        // original sampling geometry. A non-black surround detects
+        // overpaint beyond the exact retained content extent.
+        const surround: render.Rgb = .{ .red = 17, .green = 29, .blue = 41 };
+        for ([_]render.Rect{
+            .{ .x = 7, .y = 5, .width = snap.surface.width, .height = snap.surface.height },
+            .{ .x = 7, .y = 5, .width = snap.surface.width - 3, .height = snap.surface.height - 2 },
+            .{ .x = 7, .y = 5, .width = snap.surface.width + 3, .height = snap.surface.height + 2 },
+            .{ .x = -3, .y = -2, .width = snap.surface.width, .height = snap.surface.height },
+        }) |rect| {
+            for ([_]policy.CursorDisplay{ .hidden, .shown, .outline }) |mode| {
+                const c = try cpu_renderer.begin(try render.Target.init(expected, options), null);
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Exact CPU frame lease until successful end.
+                errdefer c.abort() catch unreachable;
+                try c.clear(surround);
+                try cpu.drawCut(try c.canvas(), rect, snap, mode, 1, null);
+                try c.end();
+                const g = try renderer.begin(null);
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Exact GPU recording lease until successful end.
+                errdefer g.abort() catch unreachable;
+                try g.clear(surround);
+                try direct.drawCut(try g.canvas(), rect, snap, mode, 1, null);
+                try g.end();
+                try renderer.capture(try render.Target.init(actual, options));
+                try std.testing.expectEqualSlices(u8, expected, actual);
+                checks += 1;
+            }
+        }
+        if (index == 14) try std.testing.expectEqual(@as(usize, 1), direct.images.len);
+        if (index == 15) try std.testing.expectEqual(@as(usize, 0), direct.images.len);
+    }
+    // The first compute path is deliberately full replay. Compare it
+    // against the existing damage-retained CPU path on the same real
+    // immutable cuts at realistic extents.
+    const geometry = try owner.hold();
+    const cell_width = geometry.snapshot.cell_width;
+    const cell_height = geometry.snapshot.cell_height;
+    try owner.release(geometry);
+    cpu.max_content_bytes = 64 * 1024 * 1024;
+    direct.max_content_bytes = cpu.max_content_bytes;
+    for ([_]render.Extent{ .{ .width = 800, .height = 540 }, .{ .width = 3840, .height = 2160 } }, 0..) |extent, lane| {
+        const cols: u16 = @intCast(@min(limits.maximum_columns, extent.width / cell_width));
+        const rows: u16 = @intCast(@min(limits.maximum_rows, extent.height / cell_height));
+        try owner.resize(rows, cols);
+        try owner.feed("\x1b[2J\x1b[H\x1b[0m");
+        const text_width = @min(cols - 1, 120);
+        var row_bytes: [512]u8 = undefined;
+        for (row_bytes[0..text_width], 0..) |*value, n| value.* = @as(u8, 'a') + @as(u8, @intCast(n % 26));
+        for (0..rows) |row| {
+            var escape: [32]u8 = undefined;
+            try owner.feed(try std.fmt.bufPrint(&escape, "\x1b[{d};1H", .{row + 1}));
+            try owner.feed(row_bytes[0..text_width]);
+        }
+        try owner.flush();
+        try renderer.resize(extent);
+        const byte_count = @as(usize, extent.width) * extent.height * 4;
+        const expected = try a.alloc(u8, byte_count);
+        defer a.free(expected);
+        const actual = try a.alloc(u8, byte_count);
+        defer a.free(actual);
+        const options: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = @as(usize, extent.width) * 4, .max_bytes = byte_count };
+        for (0..11) |step| {
+            var escape: [48]u8 = undefined;
+            try owner.feed(try std.fmt.bufPrint(&escape, "\x1b[{d};1H{s}", .{ step % rows + 1, if (step % 2 == 0) "changed" else "UPDATED" }));
+            try owner.flush();
+            const cut = try owner.hold();
+            // zig-audit: acknowledge catch_unreachable
+            // reason: The same immutable cut remains held across both completed renderings.
+            defer owner.release(cut) catch unreachable;
+            const snap = &cut.snapshot;
+            const rect: render.Rect = .{ .x = 0, .y = 0, .width = snap.surface.width, .height = snap.surface.height };
+            cpu.selection_paint = .{};
+            direct.selection_paint = .{};
+            try cpu.prepareCut(4 + lane, snap);
+            const c = try cpu_renderer.begin(try render.Target.init(expected, options), null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact CPU frame lease.
+            errdefer c.abort() catch unreachable;
+            try c.clear(black);
+            try cpu.drawCut(try c.canvas(), rect, snap, .shown, 1, null);
+            try c.end();
+            try direct.prepareCut(4 + lane, snap);
+            const g = try renderer.begin(null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact GPU recording lease.
+            errdefer g.abort() catch unreachable;
+            try g.clear(black);
+            try direct.drawCut(try g.canvas(), rect, snap, .shown, 1, null);
+            try g.end();
+            try renderer.capture(try render.Target.init(actual, options));
+            try std.testing.expectEqualSlices(u8, expected, actual);
+            checks += 1;
+        }
+        const usage = renderer.info();
+        std.debug.print("GPU_PANE_EXTENT {d}x{d} rows={d} cols={d} text_cols={d} cpu_pane_bytes={d} gpu_target_bytes={d} gpu_transfer_bytes={d} gpu_texture_bytes={d}\n", .{
+            extent.width, extent.height, rows, cols, text_width, cpu.pixels.len, usage.image_bytes, usage.transfer_bytes, usage.texture_bytes,
+        });
+    }
+    // A resource or logical admission refusal must leave no drawable
+    // stale cut; the same owner can subsequently repair it.
+    const bad = fixtureSnapshot();
+    direct.max_content_bytes = 1;
+    try std.testing.expectError(error.ContentBudget, direct.prepareCut(3, &bad));
+    try std.testing.expect(direct.damage.content_revision == null);
+    direct.max_content_bytes = 4096;
+    try direct.prepareCut(3, &bad);
+    try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
+    const info = renderer.info();
+    std.debug.print("GPU_PANE checks={d} device={s} textures={d} target_bytes={d} transfer_bytes={d} texture_bytes={d} cpu_pane_bytes={d}\n", .{
+        checks, std.mem.sliceTo(&info.name, 0), info.texture_count, info.image_bytes, info.transfer_bytes, info.texture_bytes, direct.pixels.len,
+    });
 }

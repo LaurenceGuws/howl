@@ -74,10 +74,19 @@ vocabulary. The bounded private two-pane witness is not the complete
 replacement host or qualification of arbitrary mixed gesture frames.
 
 The shared pane paint policy owns the exact immutable depth order, row
-damage, text blink repair, selected ink and cursor composition. Both
-the incumbent SDL canvas and the Wattle CPU pane backend use it.
-`zig build test:wattle-pane` qualifies the latter without importing
-SDL, over actual VT cuts and the real terminal worker. Each Wattle
+damage, text blink repair, selected ink and cursor composition. The
+incumbent SDL canvas and both selected Wattle pane executions use it.
+The default Wattle host keeps its damage-retained CPU path. The opt-in
+Vulkan compute pane proof specializes the same resource and command sink,
+replays the original immutable VT cut directly into the GPU target, and
+allocates no CPU-rasterized pane. GPU proof capture is explicit and never
+a presentation source. Run `zig build test:wattle-pane -Dgpu-pane-proof=true`
+from this package (or root `zig build check test -Dapp-gpu-pane-proof=true`).
+Hardware proof admission is separate from ordinary CPU builds. The current
+GPU selection has a bounded command/resource envelope; it is not a
+complete GPU window host, WSI integration, or fractional-density claim.
+`zig build test:wattle-pane` qualifies the CPU path without importing
+SDL, over actual VT cuts and the real terminal worker. Each CPU Wattle
 pane owns its immutable cut, exact atlas/image residency and bounded
 retained XRGB content. Preparation completes before the caller starts
 the window frame. Cursor and selection-only draws do not repair
@@ -86,11 +95,10 @@ held cut, without demanding a new terminal publication. A rejected
 candidate cut releases its lease; backend resource or content-budget
 failure does not terminate the canonical worker. XRGB explicitly uses
 a black matte for translucent source backgrounds, not a transparent
-window promise. A private two-pane witness now uses this actual
-backend for ordinary text, Kitty images, accepted selection and
-cursor presentation. It is not yet the full replacement host;
-GPU execution, the complete chrome/action/field/platform composition
-and the terminal performance rematch remain open.
+window promise. The actual Wattle CPU host uses this backend for
+ordinary text, Kitty images, selection and cursor presentation. The
+live GPU host, fractional-density qualification and complete terminal
+performance rematch remain open.
 
 Cursor shapes follow application DECSCUSR requests: block, bar and underline.
 Appearance → “Cursor blink” selects Off (the conservative default), Application
@@ -364,7 +372,9 @@ Complete committed text takes the existing VT text-only input lane,
 including negotiated Kitty keyboard encoding, without fabricated keys.
 Logical owner/field retirement, history navigation, local composition
 cancellation and focus transitions disable the old occurrence before
-enabling another. Physical delivered keys retain the existing input
+enabling another. Pending history navigation and the worker's applied
+viewport both gate terminal IME, so a stale live cut cannot re-enable it.
+Physical delivered keys retain the existing input
 route; enabling IME does not imply a provider keyboard grab. Popup
 placement across compositors, fractional density and per-pane preedit
 font sizing remain separate qualification scope.

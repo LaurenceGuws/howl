@@ -90,9 +90,12 @@ experimental:
     pane_paint.zig owns shared content damage decisions, immutable
     command ordering and selection/cursor composition. The incumbent
     canvas.zig uses this policy with SDL residency and submission;
-    wattle_canvas.zig provides the actual retained CPU pane backend
-    over the same accepted worker cuts, with independent resource and
-    content budgets. wattle_main.zig composes this backend into a real
+    wattle_canvas.zig provides one selected pane backend: retained CPU
+    content and an opt-in direct Vulkan compute replay proof use the
+    same immutable cut, atlas/image residency and ordered paint sink.
+    GPU proof has no CPU pane buffer; it does not yet select the live
+    window presenter. Both executions enforce independent resource and
+    content budgets. wattle_main.zig composes the CPU backend into a real
     single-window Local app using libwayland, retained CPU panes and
     header, Wattle labels/icons, and eventfd readiness. The root app-host
     and child host options default to SDL; Wattle is opt-in and not yet

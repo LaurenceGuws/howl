@@ -108,6 +108,10 @@ pub const Status = struct {
     interaction: ?vt.Terminal.InteractionState = null,
     cursor_row: u16 = 0,
     cursor_col: u16 = 0,
+    /// Exact worker viewport and admitted navigation still awaiting FIFO
+    /// retirement. A previous live frame cannot authorize IME during seek.
+    history_offset: u32 = 0,
+    history_pending: u8 = 0,
 };
 
 /// Typed ownership boundary. SDL cannot obtain the app-owned canonical Core.
@@ -547,6 +551,7 @@ const State = struct {
         if (self.count == queue_limit or bytes > input_byte_limit - self.input_bytes) return error.InputQueueFull;
         self.tasks[(self.head + self.count) % queue_limit] = work;
         self.count += 1;
+        if (work == .intent and historyIntent(work.intent)) self.status.history_pending += 1;
         self.input_bytes += bytes;
         self.wake();
     }
@@ -834,7 +839,15 @@ const State = struct {
         self.head = (self.head + 1) % queue_limit;
         self.count -= 1;
         if (task == .intent) self.input_bytes -= taskBytes(task.intent).len;
+        // Publish the applied offset before retiring the intent, under
+        // the same mutex as admission and status snapshots.
+        self.status.history_offset = self.viewport.offset;
         retry = self.visibility_retry;
+        if (task == .intent and historyIntent(task.intent)) {
+            std.debug.assert(self.status.history_pending != 0);
+            self.status.history_pending -= 1;
+            if (self.status.history_pending == 0) retry = true;
+        }
         self.visibility_retry = false;
         return task;
     }
@@ -1078,6 +1091,7 @@ const State = struct {
         self.status.interaction = observation.interactionState();
         self.status.cursor_row = live.cursor_row;
         self.status.cursor_col = live.cursor_col;
+        self.status.history_offset = self.viewport.offset;
         self.status.revision = observation.semanticSequence();
         const title = observation.title() orelse "";
         const title_len = @min(title.len, self.status.title.len);
@@ -1279,6 +1293,10 @@ const State = struct {
         };
     }
 };
+
+fn historyIntent(task: Task) bool {
+    return task == .seek or task == .scroll or task == .find;
+}
 
 fn taskBytes(task: Task) []const u8 {
     if (task != .input) return "";
@@ -3229,6 +3247,45 @@ test "visibility FIFO rejects overflow explicitly and resumes the latest rejecte
     for (0..queue_limit - 1) |_| try std.testing.expect(state.pop().? == .intent);
     try std.testing.expectEqual(vt.Terminal.Visibility.not_visible, state.pop().?.visibility);
     try std.testing.expect(state.pop() == null);
+}
+
+test "history admission and applied viewport retire atomically for host input ownership" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const fd = try host_wake.open();
+    defer host_wake.close(fd);
+    var state: State = .{
+        .allocator = std.testing.allocator,
+        .program_status_index = host_status.Index.init(std.testing.allocator),
+        .io = threaded.io(),
+        .core = undefined,
+        .projection = undefined,
+        .history_capacity = 8,
+        .wake_fd = fd,
+        .notification = null,
+    };
+    defer state.program_status_index.deinit();
+    defer state.cancelPending();
+    try state.admit(.{ .intent = .{ .seek = 8 } });
+    try std.testing.expectEqual(@as(u8, 1), state.snapshot().history_pending);
+    try std.testing.expectEqual(@as(u32, 0), state.snapshot().history_offset);
+    state.viewport.seek(8, 8, 0, false);
+    try std.testing.expectEqual(@as(u8, 1), state.snapshot().history_pending);
+    try std.testing.expect(state.pop().?.intent == .seek);
+    const historical = state.snapshot();
+    try std.testing.expectEqual(@as(u8, 0), historical.history_pending);
+    try std.testing.expectEqual(@as(u32, 8), historical.history_offset);
+    try state.admit(.{ .intent = .{ .seek = 0 } });
+    try state.admit(.{ .intent = .{ .scroll = 0 } });
+    state.viewport.reset();
+    try std.testing.expect(state.pop().?.intent == .seek);
+    const pending = state.snapshot();
+    try std.testing.expectEqual(@as(u8, 1), pending.history_pending);
+    try std.testing.expectEqual(@as(u32, 0), pending.history_offset);
+    try std.testing.expect(state.pop().?.intent == .scroll);
+    const live = state.snapshot();
+    try std.testing.expectEqual(@as(u8, 0), live.history_pending);
+    try std.testing.expectEqual(@as(u32, 0), live.history_offset);
 }
 
 test "visibility FIFO retains a transition under reply pressure before later input" {

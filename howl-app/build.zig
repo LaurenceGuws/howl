@@ -6,6 +6,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const host = b.option(enum { sdl, wattle }, "host", "Select the graphical host (Wattle is opt-in during migration)") orelse .sdl;
     const optimize = b.standardOptimizeOption(.{});
+    const gpu_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real Vulkan compute pane proof") orelse false;
     const static_gui = b.option(bool, "static-gui", "Build pinned SDL3/SDL3_ttf and FreeType/HarfBuzz statically (native Linux)") orelse false;
     const bundled_sdl = if (static_gui) b.dependency("sdl3", .{}) else null;
     const bundled_ttf = if (static_gui) b.dependency("sdl3_ttf", .{}) else null;
@@ -25,7 +26,7 @@ pub fn build(b: *std.Build) void {
     if (bundled_ttf) |ttf| translation.addIncludePath(ttf.path("include"));
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = .cpu, .@"text-bundled" = static_gui });
+    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof) .all else .cpu), .@"text-bundled" = static_gui });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
@@ -132,6 +133,10 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts", "wattle_text" }) |name|
         pane_proof.addImport(name, root.import_table.get(name).?);
     pane_proof.addImport("wattle_render", render.module("wattle_render"));
+    const pane_selection = b.addOptions();
+    pane_selection.addOption(bool, "gpu", gpu_proof);
+    pane_proof.addOptions("pane_selection", pane_selection);
+    if (gpu_proof) pane_proof.addImport("wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
     const pane_tests = b.addTest(.{ .name = "howl-wattle-pane", .root_module = pane_proof, .use_llvm = true, .use_lld = false });
     const pane_run = b.addRunArtifact(pane_tests);
     b.step("test:wattle-pane", "Prove the retained Wattle pane backend over actual VT cuts").dependOn(&pane_run.step);
@@ -161,6 +166,10 @@ pub fn build(b: *std.Build) void {
     const platform = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"platform"}) });
     wattle_root.addImport("wattle_platform", platform.module("wattle_platform"));
     wattle_root.addImport("wattle_render", render.module("wattle_render"));
+    // The installed host is still CPU; hardware proof is explicit only.
+    const cpu_pane_selection = b.addOptions();
+    cpu_pane_selection.addOption(bool, "gpu", false);
+    wattle_root.addOptions("pane_selection", cpu_pane_selection);
     wattle_root.addImport("wattle_ui", presentation);
     wattle_root.addImport("wattle_text_visual", visual);
     wattle_root.addImport("wattle_icons", ui.module("wattle_icons"));

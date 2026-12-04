@@ -1380,6 +1380,7 @@ pub const App = struct {
         const owner = p.owner orelse return null;
         const status = owner.snapshot();
         if (status.closed or status.child_exit != null or status.failure != null or status.presentation_failure != null or p.graphics_failure != null) return null;
+        if (status.history_pending != 0 or status.history_offset != 0) return null;
         const cut = p.canvas.frame() orelse return null;
         if (cut.history_offset != 0 or cut.surface.width == 0 or cut.surface.height == 0) return null;
         return owner;

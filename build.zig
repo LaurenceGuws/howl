@@ -5,6 +5,7 @@ const vt_build = @import("howl_vt");
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const app_host = b.option(enum { sdl, wattle }, "app-host", "Select the Local app host (Wattle is opt-in)") orelse .sdl;
+    const gpu_pane_proof = b.option(bool, "app-gpu-pane-proof", "Execute the opt-in real Vulkan compute pane proof") orelse false;
     const target = b.standardTargetOptions(.{});
     const check = b.step("check", "Compile every maintained Zig package and audit the workspace");
     const tests = b.step("test", "Run the complete maintained Zig test graph");
@@ -16,7 +17,7 @@ pub fn build(b: *std.Build) void {
         const child = if (std.mem.eql(u8, name, "wattle"))
             b.dependency(name, .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-line-layout" = false })
         else if (std.mem.eql(u8, name, "howl_app"))
-            b.dependency(name, .{ .target = target, .optimize = optimize, .host = app_host })
+            b.dependency(name, .{ .target = target, .optimize = optimize, .host = app_host, .@"gpu-pane-proof" = gpu_pane_proof })
         else
             b.dependency(name, .{ .target = target, .optimize = optimize });
         forward(b, name, child, check, tests, true);
