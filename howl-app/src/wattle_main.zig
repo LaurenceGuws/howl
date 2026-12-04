@@ -1282,12 +1282,17 @@ pub const App = struct {
         self.localFieldChange();
     }
 
-    fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier) !bool {
+    fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier, clicks: u8) !bool {
         if (self.rename_editor) |*editor| {
             if (button == .middle) return true;
             const rect = try self.renameField();
             if (button == .left and rect.contains(x, y)) {
-                try self.fieldHit(rect, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
+                if (clicks >= 2 and self.preedit.len == 0) {
+                    try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
+                    editor.edit.affinity = .downstream;
+                    self.localFieldChange();
+                    self.consume_left_release = true;
+                } else try self.fieldHit(rect, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
                 return true;
             }
             try self.finishRename(true);
@@ -1325,7 +1330,7 @@ pub const App = struct {
                     },
                     .none => {},
                 }
-                try InputUI.settingsClick(self, x, y, 1);
+                try InputUI.settingsClick(self, x, y, clicks);
             }
             return true;
         }
@@ -1707,7 +1712,7 @@ pub const App = struct {
                 }
                 if (b.pressed) {
                     if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
-                    if (try self.fieldPointer(x, y, button, mods)) return;
+                    if (try self.fieldPointer(x, y, button, mods, b.clicks)) return;
                     if (try self.continueCapture(x, y, button, mods)) return;
                     if (button == .left and self.drag == .none) {
                         const hit = chrome.hit(x, y, self.width, self.height, self.headerTabs(self.width), .{ .maximized = self.window.toplevel_state.maximized, .fullscreen = self.window.toplevel_state.fullscreen }, self.headerHeight() != 0);
@@ -1732,7 +1737,7 @@ pub const App = struct {
                             if (self.chrome_pressed != .none) return;
                         }
                     }
-                    if (self.chrome_pressed == .none) try self.pointerBodyDown(x, y, button, mods, 1);
+                    if (self.chrome_pressed == .none) try self.pointerBodyDown(x, y, button, mods, b.clicks);
                 } else {
                     if (self.chrome_pressed != .none) {
                         if (button == .left) {

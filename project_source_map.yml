@@ -127,8 +127,10 @@ experimental:
     owner. Primary selection specializes the same Wattle transfer owner
     with a separate lease, byte budget and reactor interests. Shared
     gesture routing chooses local highlight release/middle paste only
-    outside terminal mouse reporting (Shift overrides); Wattle publishes
-    the exact worker selection serial on primary, never ordinary. Legacy
+    outside terminal mouse reporting (Shift overrides); Wattle seat
+    reception counts consecutive presses for shared word/row selection,
+    tab rename and Settings gestures. Wattle publishes the exact worker
+    selection serial on primary, never ordinary. Legacy
     OSC 52 writes on Wattle, terminal payload reads, primary-channel
     Kitty writes remain refused. Incoming copy drops share the ordinary
     receive owner, with exact hover/drop/pane occurrence and geometry

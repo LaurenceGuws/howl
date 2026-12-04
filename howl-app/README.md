@@ -492,9 +492,17 @@ and other retained attention facts coalesce per host turn and use the
 optional Wattle XDG serial-free attention hint, never an authorized
 activation gesture. The existing reactor services its token deadline;
 focused windows suppress requests. Compositor urgency/focus behavior
-is not guaranteed. Outgoing drags remain unadmitted. Pointer
-click counting is currently single-click; minimize completion
-and full GPU parity still require qualification.
+is not guaranteed. Outgoing drags remain unadmitted. Wattle supplies
+seat-local consecutive pointer-press counts to the common word/row
+selection, tab rename and Settings policy. Rename double-click selects
+all committed title text; active preedit keeps its existing field
+handling. Terminal mouse reporting still receives each real transition.
+Minimize is a compositor-dependent XDG request, not an inferred local
+visibility state. Actual private KWin Vulkan minimize/restore preserves
+the worker, drains canonical output while minimized, and resumes
+painting when the compositor resumes callbacks. Snowman's current
+capability policy does not offer minimization. Full GPU parity remains
+to be qualified.
 Unsupported dispatched effects report explicit notices. No synthetic
 SDL events or alternate terminal worker are used.
 
