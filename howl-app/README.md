@@ -359,8 +359,10 @@ and sampling it directly before selection/cursor/IME/chrome composition.
 Splits use direct replay; zoomed single-pane layouts may retain.
 No CPU-rasterized pane or header upload.
 Completed images present through the exact Wattle surface pin, foreign
-turn and callback token; a rejected GPU operation ends this opt-in
-role, retiring GPU obligations before unpinning. This is an explicitly
+turn and callback token. Deterministic pane preparation resource
+refusals are pane-local; uncertain GPU execution or rejected WSI
+presentation remains terminal for this role, retiring GPU obligations
+before unpinning. This is an explicitly
 bounded first path: 4096 maximum side, 510 ordinary textures plus two
 reserved target descriptors, 65536 commands, 2 Mi mapping coordinates,
 256 MiB explicit renderer allocation budget,
@@ -378,7 +380,17 @@ direct replay. Geometry/font changes, visibility and target readiness
 invalidate the witness; no hidden-tab target is retained. Optional
 allocation refusal keeps direct replay without retrying on every draw.
 A pre-submission pane texture MemoryBudget refusal returns the
-cache before one retry; uncertain GPU work is terminal. Window extent
+optional cache before one retry. ContentBudget, TextureLimit,
+TextureBudget and MemoryBudget from pane preparation retire the
+refused cut and its residency, display the exact failure, and leave
+the canonical worker alive. A later worker publication can recover
+the pane; ordinary projection credit does not republish unchanged
+refused content. Hidden panes return GPU residency before visible
+admission while keeping their exact immutable cuts for reconstruction
+on reveal. Physical texture retirement is drained before another
+admission. No implicit backend fallback; uncertain GPU work remains
+terminal. Whole-scene command/coordinate admission and recoverable WSI
+failures are separate, still-open gates. Window extent
 changes retire optional targets and explicitly resize the sole live
 output and its shared execution scratch, not reserve maximum-size
 scratch at launch. Window negotiates fractional density, owns the

@@ -1878,12 +1878,17 @@ pub const App = struct {
         return if (result.panes == 1 and self.pane().graphics_failure == null) self.pane() else null;
     }
 
-    // Retire other caches before resource admission or output scratch resize.
+    // Return hidden GPU residency before admission or output resize.
+    // The worker and immutable cut remain independently owned.
     fn retainOnly(self: *App, keep: ?*Pane) !void {
         if (comptime compute) {
-            for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |maybe| if (maybe) |p| {
-                if (p != keep) try p.canvas.releaseRetention();
+            var retired = false;
+            for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |t, index| for (t.?.panes, 0..) |maybe, slot| if (maybe) |p| {
+                if (!self.panePotentiallyVisible(index, slot)) {
+                    if (try p.canvas.releaseResidency()) retired = true;
+                } else if (p != keep) try p.canvas.releaseRetention();
             };
+            if (retired) try self.renderer.flushUploads();
         }
     }
 
@@ -1894,16 +1899,28 @@ pub const App = struct {
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
         for (places[0..result.panes]) |place| {
             const p = self.tab().panes[place.pane].?;
-            if (p.graphics_failure == null) if (p.owner) |owner| {
-                p.canvas.update(owner) catch |failure| {
-                    if (comptime compute) return failure;
-                    p.graphics_failure = failure;
-                };
-                if (p.graphics_failure == null) p.canvas.prepare() catch |failure| {
-                    if (comptime compute) return failure;
-                    p.graphics_failure = failure;
-                };
-            };
+            if (p.owner) |owner| {
+                if (comptime compute) {
+                    switch (try p.canvas.prepareVisible(owner)) {
+                        .waiting => {},
+                        .ready => p.graphics_failure = null,
+                        .refused => |failure| {
+                            if (p.graphics_failure == null or p.graphics_failure.? != @as(Types.GraphicsFailure, failure)) {
+                                self.retirePane(p);
+                                std.log.warn("GPU pane admission: {t}", .{failure});
+                            }
+                            p.graphics_failure = failure;
+                        },
+                    }
+                } else if (p.graphics_failure == null) {
+                    p.canvas.update(owner) catch |failure| {
+                        p.graphics_failure = failure;
+                    };
+                    if (p.graphics_failure == null) p.canvas.prepare() catch |failure| {
+                        p.graphics_failure = failure;
+                    };
+                }
+            }
             if (self.selecting) |dragging| if (dragging.pane == p and dragging.edge != 0) try self.selectPoint(p, dragging.x, dragging.y, .extend, true);
             if (p.owner) |owner| if (owner.takeInputActivity()) p.blink.reset();
             const status = p.snapshot();
@@ -2021,7 +2038,9 @@ pub const App = struct {
             self.clipboard_candidate = null;
         }
         for (self.tab().panes, 0..) |maybe, i| if (maybe) |p| {
-            if (self.panePotentiallyVisible(self.workspace.active, i) and p.graphics_failure == null) if (p.owner) |owner| owner.requestFrame();
+            // A GPU admission banner earns normal credit for subsequent
+            // canonical changes. The worker only publishes pending output.
+            if (self.panePotentiallyVisible(self.workspace.active, i) and (compute or p.graphics_failure == null)) if (p.owner) |owner| owner.requestFrame();
         };
     }
     fn consequences(self: *App) !void {

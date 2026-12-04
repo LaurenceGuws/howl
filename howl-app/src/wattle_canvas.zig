@@ -172,6 +172,55 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             }
         }
 
+        /// Return GPU residency while retaining the exact immutable cut.
+        /// A reveal can prepare that cut again even without new VT output.
+        pub fn releaseResidency(self: *Self) !bool {
+            if (comptime cpu) return false;
+            const had_target = self.retention.target != null;
+            try self.releaseRetention();
+            if (self.atlas[0] == null and self.atlas[1] == null and self.images.len == 0) return had_target;
+            self.clearResources();
+            return true;
+        }
+
+        const AdmissionFailure = error{ MemoryBudget, TextureBudget, TextureLimit, ContentBudget };
+        const Prepared = union(enum) { waiting, ready, refused: AdmissionFailure };
+
+        /// Prepare one visible GPU pane outside a window recording.
+        /// Deterministic resource admission failures retire the refused
+        /// cut, not its canonical worker. A future publication can recover.
+        pub fn prepareVisible(self: *Self, owner: *terminal.Terminal) !Prepared {
+            self.update(owner) catch |failure| return self.refuseAdmission(failure);
+            if (self.lease == null) return .waiting;
+            self.prepare() catch |failure| return self.refuseAdmission(failure);
+            return .ready;
+        }
+
+        // zig-audit: acknowledge anytype
+        // reason: Preserve the exact inferred error set of update/prepare.
+        fn refuseAdmission(self: *Self, failure: anytype) !Prepared {
+            if (comptime cpu) return failure;
+            const refused: AdmissionFailure = switch (failure) {
+                error.MemoryBudget => error.MemoryBudget,
+                error.TextureBudget => error.TextureBudget,
+                error.TextureLimit => error.TextureLimit,
+                error.ContentBudget => error.ContentBudget,
+                else => return failure,
+            };
+            if (self.lease) |held| {
+                try self.owner.?.releaseFrame(held);
+                self.lease = null;
+            }
+            // Both exact logical and physical resources must retire before
+            // another pane's admission. Never consume an unknown GPU job.
+            // zig-audit: acknowledge discard
+            // reason: The returned bool is useful for hidden-pane scans only.
+            _ = try self.releaseResidency();
+            try self.renderer.flushUploads();
+            self.invalidateContent();
+            return .{ .refused = refused };
+        }
+
         /// The host admits retention only for its chosen visible pane.
         /// All other panes keep the ordinary checked direct replay.
         pub fn prepareRetention(self: *Self) !void {
@@ -1251,4 +1300,155 @@ test "active pane retention follows damage admits one target and returns to repl
     try std.testing.expectEqual(window_target, renderer.currentTarget());
     try renderer.resizeWithExecution(extent);
     std.debug.print("ADAPTIVE_PANE checks={d} targets={d} cpu_pane_bytes={d}\n", .{ checks, renderer.info().target_count, candidate.pixels.len });
+}
+
+test "GPU visible pane retires refused residency and recovers the same worker" {
+    if (comptime !@import("pane_selection").gpu) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command =
+        \\stty -echo; printf '\033[?2026hHELLO\033]0;READY\007\033[?2026l'; read line; printf '\033[?2026h\033[2;1H\033_Ga=T,i=1,C=1,q=2,s=1,v=1;/wAA/w==\033\\\033[2;3H\033_Ga=T,i=2,C=1,q=2,s=1,v=1;AP8A/w==\033\\\033]0;PRESSURE\007\033[?2026l'; read line; printf '\033[?2026h\033_Ga=d,d=A,q=2;\033\\\033[2J\033[HWORLD\033]0;CONTINUED\007\033[?2026l'; sleep 30
+        ,
+        .rows = 4,
+        .columns = 20,
+    }, .{
+        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
+        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
+        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
+        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
+        .shaped_capacity = 128,
+        .raster_bytes = 256 * 256,
+    }, null, true);
+    defer owner.destroy();
+
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = .{ .width = 800, .height = 540 },
+        .max_targets = 2,
+        .sample_targets = true,
+        .max_commands = 65536,
+        .max_textures = 2,
+        .max_texture_bytes = 16 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .max_allocation_bytes = 128 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("GPU pressure retirement: {t}", .{failure});
+    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    var pane = Direct.init(a, renderer, 64 * 1024 * 1024);
+    defer pane.deinit();
+    const Wait = struct {
+        fn title(t: *terminal.Terminal, io: std.Io, expected: []const u8) !u64 {
+            for (0..5000) |_| {
+                const status = t.snapshot();
+                if (status.failure) |failure| return failure;
+                if (status.presentation_failure) |failure| return failure;
+                if (std.mem.eql(u8, status.title[0..status.title_len], expected)) return status.revision;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+
+    const ready = try Wait.title(owner, threaded.io(), "READY");
+    owner.requestFrame();
+    for (0..5000) |_| {
+        const result = try pane.prepareVisible(owner);
+        try std.testing.expect(result != .refused);
+        if (result == .ready and pane.frame().?.terminal_revision >= ready) break;
+        owner.requestFrame();
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    const initial = pane.frame() orelse return error.MissingFrame;
+    const identity = owner.occurrenceIdentity();
+    try std.testing.expect(initial.terminal_revision >= ready);
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+    // Returning hidden residency preserves the exact accepted lease.
+    try std.testing.expect(try pane.releaseResidency());
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(initial, pane.frame().?);
+    try std.testing.expect(!(try pane.releaseResidency()));
+    try std.testing.expect((try pane.prepareVisible(owner)) == .ready);
+    try std.testing.expectEqual(initial, pane.frame().?);
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+
+    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+    const pressure = try Wait.title(owner, threaded.io(), "PRESSURE");
+    try std.testing.expect(pressure > ready);
+    owner.requestFrame();
+    var refused = false;
+    for (0..5000) |_| {
+        const outcome = try pane.prepareVisible(owner);
+        if (outcome == .refused) {
+            try std.testing.expectEqual(error.TextureLimit, outcome.refused);
+            refused = true;
+            break;
+        }
+        if (outcome == .ready and pane.frame().?.terminal_revision >= pressure) return error.ExpectedTextureLimit;
+        owner.requestFrame();
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(refused);
+    try std.testing.expect(pane.frame() == null and pane.lease == null);
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
+    // Projection credit is not a request to republish a refused cut.
+    owner.requestFrame();
+    for (0..32) |_| {
+        try std.testing.expect((try pane.prepareVisible(owner)) == .waiting);
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(owner.snapshot().failure == null);
+    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+    const continued = try Wait.title(owner, threaded.io(), "CONTINUED");
+    try std.testing.expect(continued > pressure);
+    owner.requestFrame();
+    for (0..5000) |_| {
+        const result = try pane.prepareVisible(owner);
+        try std.testing.expect(result != .refused);
+        if (result == .ready and pane.frame().?.terminal_revision >= continued) break;
+        owner.requestFrame();
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    const info = pane.frame() orelse return error.MissingFrame;
+    try std.testing.expect(info.terminal_revision >= continued);
+    try std.testing.expectEqual(identity, owner.occurrenceIdentity());
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, 0), pane.pixels.len);
+
+    const cr = try testRenderer(a, 8 * 1024 * 1024);
+    defer cr.deinit();
+    var reference = Canvas.init(a, cr, 64 * 1024 * 1024);
+    defer reference.deinit();
+    const held = &pane.lease.?;
+    try reference.prepareCut(held.presentation_generation, &held.snapshot);
+    const extent = renderer.extent();
+    const bytes = @as(usize, extent.width) * extent.height * 4;
+    const expected = try a.alloc(u8, bytes);
+    defer a.free(expected);
+    const actual = try a.alloc(u8, bytes);
+    defer a.free(actual);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
+    const c = try cr.begin(try render.Target.init(expected, opts), null);
+    try c.clear(.{ .red = 11, .green = 23, .blue = 37 });
+    const rect: render.Rect = .{ .x = 0, .y = 0, .width = info.surface.width, .height = info.surface.height };
+    try reference.drawCut(try c.canvas(), rect, &held.snapshot, .hidden, 1, null);
+    try c.end();
+    const g = try renderer.begin(null);
+    try g.clear(.{ .red = 11, .green = 23, .blue = 37 });
+    try pane.draw(try g.canvas(), rect, .hidden, 1, null);
+    try g.end();
+    try renderer.capture(try render.Target.init(actual, opts));
+    try std.testing.expectEqualSlices(u8, expected, actual);
+    try std.testing.expect(owner.snapshot().failure == null);
+    std.debug.print("GPU_PRESSURE_PASS same_worker=true hidden_lease=true refused=TextureLimit waiting=32 recovered_pixels=true textures={d}\n", .{renderer.usage().textures});
 }
