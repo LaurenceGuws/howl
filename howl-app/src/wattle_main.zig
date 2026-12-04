@@ -1862,6 +1862,26 @@ pub const App = struct {
             self.configureFont(p, p.font_size, true) catch |failure| self.report(failure);
         };
     }
+    // The first bounded retention lane admits only a sole visible pane.
+    // Splits retain direct replay, so no optional cache can interfere
+    // with another visible pane's canonical texture admission.
+    fn retentionPane(self: *App) ?*Pane {
+        if (comptime !compute) return null;
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        return if (result.panes == 1 and self.pane().graphics_failure == null) self.pane() else null;
+    }
+
+    // Retire other caches before resource admission or output scratch resize.
+    fn retainOnly(self: *App, keep: ?*Pane) !void {
+        if (comptime compute) {
+            for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |maybe| if (maybe) |p| {
+                if (p != keep) try p.canvas.releaseRetention();
+            };
+        }
+    }
+
     fn prepare(self: *App) !void {
         try self.configure();
         var places: [layout.pane_limit]layout.Placement = undefined;
@@ -2085,8 +2105,11 @@ const Presentation = struct {
         const turn = try surface.beginWsiTurn(lease);
         const constructed = Renderer.init(allocator, .{
             .extent = size,
-            .max_textures = 512,
-            // A texture is one image, not the entire retained VT inventory.
+            .max_targets = 2,
+            .sample_targets = true,
+            .max_textures = 510,
+            // Two descriptors are reserved for the window and optional
+            // active pane target. A texture is one image, not the entire retained VT inventory.
             // Canonical images are bounded at 16 MiB; the admitted terminal
             // and UI atlases are smaller. Keep the aggregate device budget.
             .max_texture_bytes = VT.maximum_image_bytes,
@@ -2143,7 +2166,9 @@ const Presentation = struct {
             return;
         }
         const size = try extent(app.window);
-        try self.renderer.resize(size);
+        const retained_pane = app.retentionPane();
+        try app.retainOnly(retained_pane);
+        if (retained_pane) |pane| try pane.canvas.prepareRetention();
         {
             const drawing = try self.renderer.begin(null);
             // zig-audit: acknowledge catch_unreachable
@@ -2285,9 +2310,13 @@ pub fn main(initial: std.process.Init) !void {
         try app.selectionTick();
         if (app.canPaint() and surface.dirty) {
             if (comptime compute) {
-                // zig-audit: acknowledge discard
-                // reason: Admit the exact physical extent before any worker resize.
-                _ = try Presentation.extent(surface);
+                const size = try Presentation.extent(surface);
+                if (!std.meta.eql(renderer.extent(), size)) {
+                    try app.retainOnly(null);
+                    try renderer.resizeWithExecution(size);
+                } else {
+                    try app.retainOnly(app.retentionPane());
+                }
             }
             try app.prepare();
             try presentation.draw(&app);

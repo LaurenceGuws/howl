@@ -78,9 +78,10 @@ damage, text blink repair, selected ink and cursor composition. The
 incumbent SDL canvas and both selected Wattle pane executions use it.
 The default Wattle host keeps its damage-retained CPU path. The opt-in
 Vulkan compute pane proof specializes the same resource and command sink,
-replays the original immutable VT cut directly into the GPU target, and
-allocates no CPU-rasterized pane. GPU proof capture is explicit and never
-a presentation source. Run `zig build test:wattle-pane -Dgpu-pane-proof=true`
+can replay the original immutable VT cut directly or repair a retained
+GPU target using the same damage policy. The retained path is sampled
+directly into the window scene. Neither allocates a CPU-rasterized pane.
+GPU proof capture is explicit and never a presentation source. Run `zig build test:wattle-pane -Dgpu-pane-proof=true`
 from this package (or root `zig build check test -Dapp-gpu-pane-proof=true`).
 Hardware proof admission is separate from ordinary CPU builds. The same compute specialization is selected by the opt-in GPU window
 host below; its bounded command/resource envelope is narrower than the
@@ -350,20 +351,38 @@ zig build install -Dapp-host=wattle -Dapp-renderer=compute -Doptimize=ReleaseFas
 The child spelling is `-Dhost=wattle -Drenderer=compute`. CPU remains
 the default Wattle renderer. Compute selects Wattle's existing Vulkan
 recorder and its libwayland WSI role for the process lifetime;
-no implicit fallback or runtime switch. Terminal content, chrome,
-rounded controls, icons and the path-backed UI painter record directly
-into the same GPU target; no CPU-rasterized pane or header upload.
+no implicit renderer fallback or runtime switch. Terminal content,
+chrome, rounded controls, icons and the path-backed UI painter share
+the window GPU scene. With a sole visible pane, the host may retain one
+additional completed content target, repairing only the damage ranges
+and sampling it directly before selection/cursor/IME/chrome composition.
+Splits use direct replay; zoomed single-pane layouts may retain.
+No CPU-rasterized pane or header upload.
 Completed images present through the exact Wattle surface pin, foreign
 turn and callback token; a rejected GPU operation ends this opt-in
 role, retiring GPU obligations before unpinning. This is an explicitly
-bounded first path: 4096 maximum side, 512 textures, 65536 commands,
-2 Mi mapping coordinates, 256 MiB explicit renderer allocation budget,
+bounded first path: 4096 maximum side, 510 ordinary textures plus two
+reserved target descriptors, 65536 commands, 2 Mi mapping coordinates,
+256 MiB explicit renderer allocation budget,
 4 MiB cold-upload arena, the canonical 16 MiB individual image bound
 (which also covers the smaller font atlases), and 256 MiB
 logical swapchain reservation (up to four images). These bounds do not
-describe total VRAM or driver memory. Window negotiates fractional
-density, owns the viewport and supplies the checked physical image
-extent. Non-unit density without viewport support refuses. Full-envelope admission,
+describe total VRAM or driver memory. The optional cache shares the
+aggregate allocation budget. Damage predicts canonical command visits
+from the same repair policy, requiring two consecutive favorable
+observations before allocating (at least one-quarter of full command
+visits avoided and one avoided visit per 256 content pixels). This
+initial conservative model derives from the R54/R56 measurements,
+not a device-independent guarantee. Expensive/dense repair returns to
+direct replay. Geometry/font changes, visibility and target readiness
+invalidate the witness; no hidden-tab target is retained. Optional
+allocation refusal keeps direct replay without retrying on every draw.
+A pre-submission pane texture MemoryBudget refusal returns the
+cache before one retry; uncertain GPU work is terminal. Window extent
+changes retire optional targets and explicitly resize the sole live
+output and its shared execution scratch, not reserve maximum-size
+scratch at launch. Window negotiates fractional density, owns the
+viewport and supplies the checked physical image extent. Non-unit density without viewport support refuses. Full-envelope admission,
 recoverable surface/device loss, and the complete performance rematch
 are not yet qualified.
 

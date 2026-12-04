@@ -91,9 +91,11 @@ experimental:
     command ordering and selection/cursor composition. The incumbent
     canvas.zig uses this policy with SDL residency and submission;
     wattle_canvas.zig provides one selected pane backend: retained CPU
-    content and opt-in direct Vulkan compute replay use the same
-    immutable cut, atlas/image residency and ordered paint sink. Both
-    executions enforce independent resource and content budgets.
+    content and opt-in Vulkan compute replay/conditional target repair
+    use the same immutable cut, atlas/image residency and ordered paint
+    sink. Both executions enforce resource and content budgets.
+    Compute may retain one sole visible pane target; damage admission,
+    optional pressure retirement and output resize are explicit.
     wattle_main.zig selects the CPU or Vulkan Window role and renderer
     for the same Local app, shared chrome and retained field painter.
     Compute records pane content and chrome directly, owns retained icon

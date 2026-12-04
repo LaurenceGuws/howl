@@ -27,6 +27,38 @@ fn pixelView(bytes: []const u8, size: commands.Size, format: render.PixelFormat)
     });
 }
 
+// Prospective canonical command visits, using the existing Damage owner.
+// Narrow clips and blink rejection may make real repair cheaper. Counting
+// whole row lists conservatively avoids walking the individual commands.
+const RepairWork = struct {
+    snapshot: *const Snapshot,
+    visits: u64 = 0,
+
+    fn range(snapshot: *const Snapshot, first: u16, end: u16) u64 {
+        var result: u64 = 1 + snapshot.graphics.deep.len + snapshot.graphics.negative.len + snapshot.graphics.positive.len;
+        for (first..end) |row| result += snapshot.backgrounds[row].len + snapshot.decorations[row].len + snapshot.glyphs[row].len;
+        return result;
+    }
+
+    /// Count the upper-bound work of an existing damage repair range.
+    pub fn repairRange(self: *RepairWork, first: u16, end: u16, _: ?commands.Rect, _: bool, clear: bool) error{}!void {
+        self.visits += range(self.snapshot, first, end) + @intFromBool(clear);
+    }
+
+    fn worthwhile(self: RepairWork) bool {
+        const full = range(self.snapshot, 0, self.snapshot.rows) + 1;
+        if (self.visits >= full) return false;
+        const avoided = full - self.visits;
+        const pixels = @as(u64, self.snapshot.surface.width) * self.snapshot.surface.height;
+        // R54/R56: about 0.1us per avoided visit on the large ASCII
+        // scenes, with ~0.2ms typical 1080p composition. Require at
+        // least a quarter of full work and 1 saved visit per 256 pixels
+        // (~0.8ms estimated saving at 1080p). Conservative initial
+        // policy, not a device-independent timing guarantee.
+        return avoided * 4 >= full and avoided * 256 >= pixels;
+    }
+};
+
 /// Default CPU retained pane owner.
 pub const Canvas = CanvasFor(render.Renderer, render.Canvas);
 
@@ -36,6 +68,16 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
     const cpu = Owner == render.Renderer;
     return struct {
         const Self = @This();
+        const TargetId = if (cpu) void else @typeInfo(@TypeOf(Owner.currentTarget)).@"fn".return_type.?;
+        const Retention = struct {
+            target: ?TargetId = null,
+            // Last observed cut when replaying, actual completed repair
+            // witness when a target is retained.
+            witness: policy.Damage = .{},
+            favorable: u8 = 0,
+            denied: bool = false,
+            drawable: bool = false,
+        };
         allocator: std.mem.Allocator,
         renderer: *Owner,
         max_content_bytes: usize,
@@ -48,6 +90,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pixels: []u8 = &.{},
         size: commands.Size = .{ .width = 0, .height = 0 },
         damage: policy.Damage = .{},
+        retention: if (cpu) void else Retention = if (cpu) {} else .{},
 
         /// No allocation until the first admitted cut.
         pub fn init(allocator: std.mem.Allocator, renderer: *Owner, max_content_bytes: usize) Self {
@@ -61,6 +104,12 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 // reason: This owner holds the exact live immutable worker cut.
                 self.owner.?.releaseFrame(lease) catch unreachable;
             }
+            if (comptime !cpu) self.releaseRetention() catch |failure| switch (failure) {
+                // A fatal submission failure can still own the execution
+                // lane. Renderer teardown owns all remaining target storage.
+                error.GpuBusy, error.BackendFailed => {},
+                else => std.debug.panic("retained pane retirement: {t}", .{failure}),
+            };
             self.clearResources();
             self.allocator.free(self.pixels);
             self.* = undefined;
@@ -104,6 +153,109 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         /// Force the next accepted cut to reconstruct its retained content.
         pub fn invalidateContent(self: *Self) void {
             self.damage.invalidate();
+            if (comptime !cpu) {
+                self.retention.witness.invalidate();
+                self.retention.drawable = false;
+                self.retention.favorable = 0;
+                self.retention.denied = false;
+            }
+        }
+
+        /// Return the optional cache; the selected window target is not
+        /// owned by a pane. Called outside all recording leases.
+        pub fn releaseRetention(self: *Self) !void {
+            if (comptime !cpu) {
+                if (self.retention.target) |id| {
+                    try self.renderer.destroyTarget(id);
+                } else if (self.retention.witness.content_revision == null and !self.retention.denied and self.retention.favorable == 0) return;
+                self.retention = .{};
+            }
+        }
+
+        /// The host admits retention only for its chosen visible pane.
+        /// All other panes keep the ordinary checked direct replay.
+        pub fn prepareRetention(self: *Self) !void {
+            if (comptime !cpu) {
+                const lease = if (self.lease) |*value| value else {
+                    try self.releaseRetention();
+                    return;
+                };
+                try self.prepareRetainedCut(&lease.snapshot);
+            }
+        }
+
+        fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
+            if (comptime cpu) return;
+            const state = &self.retention;
+            state.drawable = false;
+            const size: render.Extent = .{ .width = snapshot.surface.width, .height = snapshot.surface.height };
+            const output_size = self.renderer.extent();
+            // A pending worker resize may temporarily exceed the window.
+            // Direct replay clips this old cut without creating a new target.
+            if (size.width > output_size.width or size.height > output_size.height) {
+                try self.releaseRetention();
+                return;
+            }
+            if (state.target) |id| {
+                const info = try self.renderer.targetInfo(id);
+                if (!std.meta.eql(size, info.extent) or !info.ready) {
+                    try self.releaseRetention();
+                }
+            }
+            if (!state.witness.needsRepair(snapshot)) {
+                state.drawable = state.target != null;
+                return;
+            }
+            var next = state.witness;
+            var work: RepairWork = .{ .snapshot = snapshot };
+            try next.repair(snapshot, &work);
+            if (state.denied or !work.worthwhile()) {
+                if (state.target) |id| try self.renderer.destroyTarget(id);
+                state.target = null;
+                state.favorable = 0;
+                state.witness = next;
+                return;
+            }
+            if (state.target == null) {
+                // One favorable cut is not enough to justify allocation
+                // and a full initial repair. Avoid admission churn.
+                state.favorable = @min(state.favorable + 1, 2);
+                if (state.favorable < 2) {
+                    state.witness = next;
+                    return;
+                }
+                state.target = self.renderer.createTarget(size) catch |failure| switch (failure) {
+                    error.MemoryBudget, error.MappingBudget, error.TargetLimit, error.OutOfMemory, error.DeviceMemoryExhausted, error.HostMemoryExhausted, error.FormatUnavailable => {
+                        state.denied = true;
+                        state.witness = next;
+                        return;
+                    },
+                    else => return failure,
+                };
+                state.witness.invalidate();
+            }
+            const window_target = self.renderer.currentTarget();
+            try self.renderer.selectTarget(state.target.?);
+            errdefer self.renderer.selectTarget(window_target) catch |failure| switch (failure) {
+                error.GpuBusy, error.BackendFailed => {},
+                else => std.debug.panic("restore window target: {t}", .{failure}),
+            };
+            // Only a completed repair may advance the witness. Failures
+            // are terminal to this host, not a replay of uncertain work.
+            errdefer state.witness.invalidate();
+            var repaired = state.witness;
+            {
+                const drawing = try self.renderer.begin(null);
+                // zig-audit: acknowledge catch_unreachable
+                // reason: This scope owns the exact repair recording until end.
+                errdefer drawing.abort() catch unreachable;
+                if (repaired.content_revision == null) try drawing.clear(.{ .red = 0, .green = 0, .blue = 0 }) else try drawing.preserve();
+                try repaired.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
+                try drawing.end();
+            }
+            try self.renderer.selectTarget(window_target);
+            state.witness = repaired;
+            state.drawable = true;
         }
 
         fn retire(self: *Self, slot: *?Slot) void {
@@ -130,7 +282,21 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 return;
             };
             const format: render.PixelFormat = if (residency.format == .alpha8) .alpha8 else .rgba8;
-            const texture = try self.renderer.createTexture(try pixelView(bytes, residency.size, format));
+            const view = try pixelView(bytes, residency.size, format);
+            const texture = self.renderer.createTexture(view) catch |failure| blk: {
+                if (comptime !cpu) {
+                    // The optional cache never takes priority over an
+                    // admitted canonical resource. MemoryBudget is the
+                    // pre-submission allocation refusal; retry once
+                    // after returning our exact optional target.
+                    if (failure == error.MemoryBudget and self.retention.target != null) {
+                        try self.releaseRetention();
+                        self.retention.denied = true;
+                        break :blk try self.renderer.createTexture(view);
+                    }
+                }
+                return failure;
+            };
             self.retire(slot);
             slot.* = .{ .residency = residency, .texture = texture };
         }
@@ -177,18 +343,20 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         }
 
         fn prepareCut(self: *Self, generation: u64, snapshot: *const Snapshot) !void {
-            errdefer self.damage.invalidate();
+            errdefer self.invalidateContent();
             if (snapshot.rows == 0 or snapshot.rows > limits.maximum_rows or snapshot.cols == 0 or snapshot.cols > limits.maximum_columns or
                 snapshot.cell_width == 0 or snapshot.cell_height == 0 or snapshot.surface.width != @as(u32, snapshot.cols) * snapshot.cell_width or
                 snapshot.surface.height != @as(u32, snapshot.rows) * snapshot.cell_height) return error.InvalidLattice;
             const bytes = try std.math.mul(usize, @as(usize, snapshot.surface.width) * 4, snapshot.surface.height);
             if (bytes > self.max_content_bytes) return error.ContentBudget;
+            if (comptime !cpu) {
+                if (self.generation != generation or !std.meta.eql(self.size, snapshot.surface)) try self.releaseRetention();
+            }
             try self.syncResources(generation, snapshot);
             if (comptime !cpu) {
-                // GPU records the canonical draw list directly into the
-                // caller's selected target. Do not allocate or upload a
-                // CPU-rasterized pane. Only successful resource admission
-                // makes this cut drawable.
+                // Only successful resource admission makes this cut
+                // drawable. Optional target repair is admitted by the host
+                // after output geometry and the active pane are selected.
                 self.size = snapshot.surface;
                 self.damage.content_revision = snapshot.content_revision;
                 self.damage.text_blink_visible = snapshot.text_blink_visible;
@@ -227,10 +395,14 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                     .width = @floatFromInt(self.size.width),
                     .height = @floatFromInt(self.size.height),
                 }, .filter = .nearest });
+            } else if (self.retention.drawable) {
+                if (self.retention.witness.needsRepair(snapshot)) return error.UnpreparedContent;
+                try canvas.drawTarget(self.retention.target orelse return error.UnpreparedContent, .{
+                    .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.size.width), .height = @floatFromInt(self.size.height) },
+                    .filter = .nearest,
+                });
             } else {
                 // Same opaque black matte and painter order as CPU repair.
-                // First GPU path replays complete content; damage retention
-                // and per-pane GPU target composition are not implied.
                 const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
                 try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
                 try policy.content(Sink{ .owner = self, .canvas = content }, snapshot, 0, snapshot.rows, false);
@@ -963,4 +1135,120 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
     std.debug.print("GPU_PANE checks={d} device={s} textures={d} target_bytes={d} transfer_bytes={d} texture_bytes={d} cpu_pane_bytes={d}\n", .{
         checks, std.mem.sliceTo(&info.name, 0), info.texture_count, info.image_bytes, info.transfer_bytes, info.texture_bytes, direct.pixels.len,
     });
+}
+
+test "active pane retention follows damage admits one target and returns to replay" {
+    if (comptime !@import("pane_selection").gpu) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 10 } });
+    defer font.deinit();
+    const owner = try output.Terminal.initConfig(a, font, .{ .history_capacity = 8 });
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Each exact lease retires within its iteration.
+    defer owner.deinit() catch unreachable;
+    try owner.resize(24, 80);
+    const extent: render.Extent = .{ .width = 1000, .height = 650 };
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = extent,
+        .max_targets = 2,
+        .sample_targets = true,
+        .max_commands = 65536,
+        .max_textures = 510,
+        .max_texture_bytes = 16 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .max_allocation_bytes = 128 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("adaptive proof retirement: {t}", .{failure});
+    const window_target = renderer.currentTarget();
+    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    var candidate = Direct.init(a, renderer, 64 * 1024 * 1024);
+    defer candidate.deinit();
+    const reference_renderer = try testRenderer(a, 64 * 1024 * 1024);
+    defer reference_renderer.deinit();
+    var reference = Canvas.init(a, reference_renderer, 64 * 1024 * 1024);
+    defer reference.deinit();
+    const bytes = @as(usize, extent.width) * extent.height * 4;
+    const expected = try a.alloc(u8, bytes);
+    defer a.free(expected);
+    const actual = try a.alloc(u8, bytes);
+    defer a.free(actual);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
+    const surround: render.Rgb = .{ .red = 11, .green = 23, .blue = 37 };
+    const row_a: [79]u8 = @splat('a');
+    const row_b: [79]u8 = @splat('b');
+    var escaped: [64]u8 = undefined;
+    var blocker: ?gpu.TargetId = null;
+    var checks: usize = 0;
+    for (0..14) |step| {
+        if (step == 0 or step == 5 or step == 11) {
+            try owner.feed("\x1b[2J\x1b[H");
+            for (0..24) |row| {
+                try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H", .{row + 1}));
+                try owner.feed(if (step == 5) &row_b else &row_a);
+            }
+        } else if (step == 4) {
+            // Cursor-only changes may retain the same content target.
+            try owner.feed("\x1b[12;12H");
+        } else {
+            try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H{s}", .{ step + 1, if (step % 2 == 0) "UPDATED" else "changed" }));
+        }
+        if (step == 6) blocker = try renderer.createTarget(.{ .width = 1, .height = 1 });
+        if (step == 9) {
+            try renderer.destroyTarget(blocker.?);
+            blocker = null;
+        }
+        if (step == 11) candidate.invalidateContent();
+        try owner.flush();
+        const cut = try owner.hold();
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Both completed comparisons share this exact immutable cut.
+        defer owner.release(cut) catch unreachable;
+        const snap = &cut.snapshot;
+        try std.testing.expect(snap.surface.width <= extent.width and snap.surface.height <= extent.height);
+        try candidate.prepareCut(1, snap);
+        try candidate.prepareRetainedCut(snap);
+        try reference.prepareCut(1, snap);
+        try std.testing.expectEqual(window_target, renderer.currentTarget());
+        // At least two favorable cuts are required for cold admission.
+        if (step == 0 or step == 1 or step == 5 or step == 6 or step == 7 or step == 8 or step == 9 or step == 10 or step == 11 or step == 12) {
+            try std.testing.expect(candidate.retention.target == null);
+        } else {
+            try std.testing.expect(candidate.retention.drawable);
+            try std.testing.expect(candidate.retention.target != null);
+        }
+        if (step >= 7 and step <= 10) try std.testing.expect(candidate.retention.denied);
+        candidate.selection_paint = .{ .rows = snap.rows };
+        candidate.selection_paint.add(0, 0, 2);
+        reference.selection_paint = candidate.selection_paint;
+        const pane: render.Rect = .{ .x = -3, .y = 5, .width = snap.surface.width, .height = snap.surface.height };
+        const mode: policy.CursorDisplay = if (step % 3 == 0) .shown else if (step % 3 == 1) .outline else .hidden;
+        const cpu_frame = try reference_renderer.begin(try render.Target.init(expected, opts), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: The exact comparison frame is live until end.
+        errdefer cpu_frame.abort() catch unreachable;
+        try cpu_frame.clear(surround);
+        try reference.drawCut(try cpu_frame.canvas(), pane, snap, mode, 1, null);
+        try cpu_frame.end();
+        const gpu_frame = try renderer.begin(null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact recording is owned until successful end.
+        errdefer gpu_frame.abort() catch unreachable;
+        try gpu_frame.clear(surround);
+        try candidate.drawCut(try gpu_frame.canvas(), pane, snap, mode, 1, null);
+        try gpu_frame.end();
+        try renderer.capture(try render.Target.init(actual, opts));
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        try std.testing.expectEqual(@as(usize, 0), candidate.pixels.len);
+        checks += 1;
+    }
+    try candidate.releaseRetention();
+    try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
+    try renderer.resizeWithExecution(.{ .width = 1920, .height = 1080 });
+    try std.testing.expectEqual(window_target, renderer.currentTarget());
+    try renderer.resizeWithExecution(extent);
+    std.debug.print("ADAPTIVE_PANE checks={d} targets={d} cpu_pane_bytes={d}\n", .{ checks, renderer.info().target_count, candidate.pixels.len });
 }
