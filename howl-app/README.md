@@ -84,7 +84,7 @@ a presentation source. Run `zig build test:wattle-pane -Dgpu-pane-proof=true`
 from this package (or root `zig build check test -Dapp-gpu-pane-proof=true`).
 Hardware proof admission is separate from ordinary CPU builds. The same compute specialization is selected by the opt-in GPU window
 host below; its bounded command/resource envelope is narrower than the
-full canonical VT projection. No fractional-density claim.
+full canonical VT projection.
 `zig build test:wattle-pane` qualifies the CPU path without importing
 SDL, over actual VT cuts and the real terminal worker. Each CPU Wattle
 pane owns its immutable cut, exact atlas/image residency and bounded
@@ -97,8 +97,8 @@ failure does not terminate the canonical worker. XRGB explicitly uses
 a black matte for translucent source backgrounds, not a transparent
 window promise. The actual Wattle CPU host uses this backend for
 ordinary text, Kitty images, selection and cursor presentation. The
-full GPU resource envelope, fractional-density qualification and
-complete terminal performance rematch remain open.
+full GPU resource envelope and complete terminal performance rematch
+remain open.
 
 Cursor shapes follow application DECSCUSR requests: block, bar and underline.
 Appearance → “Cursor blink” selects Off (the conservative default), Application
@@ -349,7 +349,7 @@ zig build install -Dapp-host=wattle -Dapp-renderer=compute -Doptimize=ReleaseFas
 
 The child spelling is `-Dhost=wattle -Drenderer=compute`. CPU remains
 the default Wattle renderer. Compute selects Wattle's existing Vulkan
-recorder and its scale-one libwayland WSI role for the process lifetime;
+recorder and its libwayland WSI role for the process lifetime;
 no implicit fallback or runtime switch. Terminal content, chrome,
 rounded controls, icons and the path-backed UI painter record directly
 into the same GPU target; no CPU-rasterized pane or header upload.
@@ -358,10 +358,12 @@ turn and callback token; a rejected GPU operation ends this opt-in
 role, retiring GPU obligations before unpinning. This is an explicitly
 bounded first path: 4096 maximum side, 512 textures, 65536 commands,
 2 Mi mapping coordinates, 256 MiB explicit renderer allocation budget,
-4 MiB cold-upload arena, 64 MiB maximum texture payload and 256 MiB
+4 MiB cold-upload arena, the canonical 16 MiB individual image bound
+(which also covers the smaller font atlases), and 256 MiB
 logical swapchain reservation (up to four images). These bounds do not
-describe total VRAM or driver memory. It refuses unsupported reported
-scale and does not negotiate fractional WSI. Full-envelope admission,
+describe total VRAM or driver memory. Window negotiates fractional
+density, owns the viewport and supplies the checked physical image
+extent. Non-unit density without viewport support refuses. Full-envelope admission,
 recoverable surface/device loss, and the complete performance rematch
 are not yet qualified.
 
@@ -472,8 +474,8 @@ optional Wattle XDG serial-free attention hint, never an authorized
 activation gesture. The existing reactor services its token deadline;
 focused windows suppress requests. Compositor urgency/focus behavior
 is not guaranteed. Outgoing drags remain unadmitted. Pointer
-click counting is currently single-click; minimize completion,
-fractional-density and full GPU parity still require qualification.
+click counting is currently single-click; minimize completion
+and full GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic
 SDL events or alternate terminal worker are used.
 

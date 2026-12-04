@@ -2068,10 +2068,9 @@ const Presentation = struct {
     lease: if (compute) W.Surface.WsiLease else void = if (compute) undefined else {},
 
     fn extent(surface: *W.Surface) !render.Extent {
-        const logical = surface.logical orelse return error.NotReady;
-        if (surface.scale != 120) return error.UnsupportedScale;
-        if (logical.width > 4096 or logical.height > 4096) return error.InvalidExtent;
-        return .{ .width = logical.width, .height = logical.height };
+        const dimensions = (try surface.wsiLayout()).extent;
+        if (dimensions.width > 4096 or dimensions.height > 4096) return error.InvalidExtent;
+        return .{ .width = dimensions.width, .height = dimensions.height };
     }
 
     fn open(surface: *W.Surface) !Presentation {
@@ -2087,7 +2086,10 @@ const Presentation = struct {
         const constructed = Renderer.init(allocator, .{
             .extent = size,
             .max_textures = 512,
-            .max_texture_bytes = 64 * 1024 * 1024,
+            // A texture is one image, not the entire retained VT inventory.
+            // Canonical images are bounded at 16 MiB; the admitted terminal
+            // and UI atlases are smaller. Keep the aggregate device budget.
+            .max_texture_bytes = VT.maximum_image_bytes,
             .max_commands = 65536,
             .mapping_coordinates = 2 * 1024 * 1024,
             .max_allocation_bytes = 256 * 1024 * 1024,
@@ -2155,7 +2157,7 @@ const Presentation = struct {
         // Only a completed image may acquire the Window frame token.
         // GPU failure is terminal for this opt-in role; teardown retires
         // any exact pending foreign obligation before releasing the pin.
-        const frame = try app.window.prepareWsi(self.lease);
+        const frame = try app.window.prepareWsi(self.lease, .{ .width = size.width, .height = size.height });
         const turn = try app.window.beginWsiTurn(self.lease);
         const outcome = self.renderer.presentWsi();
         const progress = app.window.endWsiTurn(self.lease, turn);
@@ -2163,7 +2165,7 @@ const Presentation = struct {
             .idle, .transferred, .blocked, .interrupted => {},
         }
         switch (try outcome) {
-            .accepted => {},
+            .accepted => |receipt| if (!std.meta.eql(receipt.extent, size)) return error.PresentationExtent,
             .rejected => |receipt| {
                 std.log.err("WSI present rejected: {t}", .{receipt.reason});
                 return error.PresentationRejected;
@@ -2281,12 +2283,12 @@ pub fn main(initial: std.process.Init) !void {
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try app.selectionTick();
-        if (comptime compute) {
-            // Scale-one is the current Wattle driver WSI contract, not a
-            // silent fallback. Refuse before preparing any fractional cut.
-            if (surface.scale != 120) return error.UnsupportedScale;
-        }
         if (app.canPaint() and surface.dirty) {
+            if (comptime compute) {
+                // zig-audit: acknowledge discard
+                // reason: Admit the exact physical extent before any worker resize.
+                _ = try Presentation.extent(surface);
+            }
             try app.prepare();
             try presentation.draw(&app);
         }
