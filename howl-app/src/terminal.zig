@@ -43,8 +43,8 @@ pub const Select = struct {
 /// Noncanonical selection failures never stop process/VT service.
 pub const SelectionError = error{ InvalidSelection, SelectionContextChanged, SelectionEvicted };
 /// Bounded canonical extraction and FIFO admission failures.
-pub const CopyError = vt.Terminal.TextError || SelectionError || error{ NoSelection, StaleSelection, NoHyperlink, HyperlinkLimit, CopyLimit, TerminalStopped, InputQueueFull, InputBackpressured };
-const Link = struct { context: selection.Context, point: vt.Terminal.TextPoint };
+pub const CopyError = vt.Terminal.TextError || SelectionError || error{ NoSelection, StaleSelection, NoHyperlink, StaleHyperlink, HyperlinkLimit, CopyLimit, TerminalStopped, InputQueueFull, InputBackpressured };
+const Link = struct { context: selection.Context, point: vt.Terminal.TextPoint, displayed_revision: ?u64 = null };
 const Copy = struct {
     link: ?Link = null,
     selection_serial: ?u64 = null,
@@ -206,6 +206,11 @@ pub const Terminal = opaque {
     /// Copies one clicked canonical OSC 8 URI through the same bounded FIFO completion.
     pub fn copyHyperlink(self: *Terminal, allocator: std.mem.Allocator, context: selection.Context, point: vt.Terminal.TextPoint) CopyError![]const u8 {
         return self.state().copy(allocator, desktop.uri_limit, .{ .context = context, .point = point }, null);
+    }
+    /// A graphical hit may extract only content represented by the accepted
+    /// frame. Refuse any later canonical non-cursor mutation before lookup.
+    pub fn copyHyperlinkAt(self: *Terminal, allocator: std.mem.Allocator, context: selection.Context, point: vt.Terminal.TextPoint, displayed_revision: u64) CopyError![]const u8 {
+        return self.state().copy(allocator, desktop.uri_limit, .{ .context = context, .point = point, .displayed_revision = displayed_revision }, null);
     }
     /// Takes one coalesced copied attention fact without blocking canonical service.
     pub fn takeAttention(self: *Terminal) bool {
@@ -661,6 +666,11 @@ const State = struct {
         return .{ .view = view, .row = @intCast(row_index) };
     }
     fn linkText(self: *State, link: Link, allocator: std.mem.Allocator, max_bytes: usize) CopyError![]const u8 {
+        if (link.displayed_revision) |revision| {
+            const observation = self.observe();
+            if (revision == 0 or revision > observation.semanticSequence() or observation.contentSequence() > revision)
+                return error.StaleHyperlink;
+        }
         const resolved = try self.resolve(link.context, link.point);
         const cell = resolved.view.cellInfoAt(resolved.row, link.point.col);
         if (cell.attrs.link_id == 0) return error.NoHyperlink;
@@ -2361,6 +2371,12 @@ test "canonical hyperlink copy owns UTF8 and resolves retained rows while refusi
     const uri = try owner.copyHyperlink(std.testing.allocator, context, .{ .row = 0, .col = 0 });
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqualStrings("https://howl.example/owned?q=1", uri);
+    const displayed_revision = owner.snapshot().revision;
+    const current = try owner.copyHyperlinkAt(std.testing.allocator, context, .{ .row = 0, .col = 0 }, displayed_revision);
+    defer std.testing.allocator.free(current);
+    try std.testing.expectEqualStrings(uri, current);
+    try std.testing.expectError(error.StaleHyperlink, owner.copyHyperlinkAt(std.testing.allocator, context, .{ .row = 0, .col = 0 }, 0));
+    try std.testing.expectError(error.StaleHyperlink, owner.copyHyperlinkAt(std.testing.allocator, context, .{ .row = 0, .col = 0 }, std.math.maxInt(u64)));
     const continuation = try owner.copyHyperlink(std.testing.allocator, context, .{ .row = 0, .col = 1 });
     defer std.testing.allocator.free(continuation);
     try std.testing.expectEqualStrings(uri, continuation);
@@ -2373,6 +2389,7 @@ test "canonical hyperlink copy owns UTF8 and resolves retained rows while refusi
     try std.testing.expectError(error.SelectionContextChanged, owner.copyHyperlink(std.testing.allocator, changed, .{ .row = 0, .col = 0 }));
     try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
     try waitTitle(owner, "SCROLLED");
+    try std.testing.expectError(error.StaleHyperlink, owner.copyHyperlinkAt(std.testing.allocator, context, .{ .row = 0, .col = 0 }, displayed_revision));
     const retained = try owner.copyHyperlink(std.testing.allocator, context, .{ .row = 0, .col = 0 });
     defer std.testing.allocator.free(retained);
     try std.testing.expectEqualStrings(uri, retained);

@@ -765,11 +765,7 @@ pub const App = struct {
         try self.drawPickerListRow(HeaderSink{ .app = self }, rect, selected, hovered, focused);
     }
     fn newWindow(self: *App) !void {
-        // Linux fork/exec resolves this exact running image even after an on-disk upgrade.
-        var child = try std.process.spawn(self.init.io, .{ .argv = &.{"/proc/self/exe"} });
-        errdefer child.kill(self.init.io);
-        const thread = try std.Thread.spawn(.{}, reapWindow, .{child.id.?});
-        thread.detach();
+        try desktop.newWindow(self.init.io);
     }
     fn cancelDrag(self: *App) void {
         self.color_drag = null;
@@ -1027,14 +1023,11 @@ pub const App = struct {
         }
         try self.pointerBodyDown(x, y, button, mods, clicks);
     }
-    /// Dispatch a resolved hyperlink through the incumbent platform.
-    pub fn openHyperlink(self: *App, p: *Pane, x: f32, y: f32) !void {
-        const frame = p.canvas.frame() orelse return;
-        const location = self.pointerLocation(p, x, y, false) orelse return;
-        const context = try selection.Context.fromFrame(frame);
-        const bytes = try (try p.requireOwner()).copyHyperlink(allocator, context, .{ .row = try context.row(@intCast(location.row)), .col = location.col });
-        defer allocator.free(bytes);
-        if (!desktop.uriAllowed(bytes)) return error.InvalidHyperlink;
+    /// Shared canonical hyperlink extraction and admission.
+    pub const openHyperlink = Gestures.openHyperlink;
+
+    /// Dispatch the already admitted URI through the incumbent platform.
+    pub fn launchHyperlink(_: *App, bytes: []const u8) !void {
         const uri = try allocator.dupeSentinel(u8, bytes, 0);
         defer allocator.free(uri);
         if (!c.SDL_OpenURL(uri)) return error.SDLBrowser;
@@ -1808,17 +1801,6 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len > haystack.len) return false;
     for (0..haystack.len - needle.len + 1) |i| if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
     return false;
-}
-fn reapWindow(pid: std.posix.pid_t) void {
-    var status: c_int = 0;
-    while (true) {
-        const result = std.posix.system.waitpid(pid, &status, 0);
-        switch (std.posix.errno(result)) {
-            .INTR => continue,
-            .SUCCESS, .CHILD => return,
-            else => return,
-        }
-    }
 }
 
 test {

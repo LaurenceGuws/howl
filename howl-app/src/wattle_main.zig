@@ -26,6 +26,7 @@ const VT = @import("howl_vt").Terminal;
 const gestures = @import("workspace_pointer.zig");
 const canvas = @import("wattle_canvas.zig");
 const config = @import("config.zig");
+const desktop = @import("desktop.zig");
 const fonts_module = @import("fonts.zig");
 const wake = @import("host_wake.zig");
 const key = @import("wattle_input.zig");
@@ -831,9 +832,12 @@ pub const App = struct {
             try self.chooser_sample.?.painter.draw(child, line, rgb(colors.text), origin_x, y * self.scale - @as(f32, @floatFromInt(region.y)));
         }
     }
-    /// No hyperlink activation until platform integration.
-    pub fn openHyperlink(_: *App, _: *Pane, _: f32, _: f32) !void {
-        return error.HyperlinkUnavailable;
+    /// Shared canonical hyperlink extraction and admission.
+    pub const openHyperlink = Gestures.openHyperlink;
+
+    /// Delegate the admitted URI to the ordinary desktop handler.
+    pub fn launchHyperlink(self: *App, bytes: []const u8) !void {
+        try desktop.openUri(self.init.io, bytes);
     }
     /// Record a bounded visible notice.
     pub fn setNotice(self: *App, message: []const u8) void {
@@ -870,7 +874,7 @@ pub const App = struct {
         switch (action) {
             .action => |a| switch (a) {
                 .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
-                .new_window => return error.NewWindowUnavailable,
+                .new_window => try desktop.newWindow(self.init.io),
                 .rename_tab => try self.beginRename(),
                 .open_command_palette => try self.openPalette(false),
                 .open_profile_menu => try self.openPalette(true),
@@ -1847,17 +1851,28 @@ pub const App = struct {
         };
     }
     fn consequences(self: *App) !void {
+        try self.display.serviceActivation();
+        var attention = false;
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
             if (try owner.takeClipboardSet(allocator)) |bytes| {
                 allocator.free(bytes);
                 self.clipboardSuperseded();
                 self.report(error.ClipboardUnavailable);
             }
-            if (owner.takeAttention() and !self.focused) self.report(error.AttentionUnavailable);
+            if (owner.takeAttention()) attention = true;
         };
+        if (attention and !self.focused) {
+            // zig-audit: acknowledge discard
+            // reason: Window owns the exact pending/coalesced token receipt; no caller serial or focus grant.
+            _ = self.display.requestAttention(self.window.surface) catch |failure| {
+                self.report(failure);
+                return;
+            };
+        }
     }
     fn deadline(self: *const App) u64 {
         var due = self.display.repeatDeadline() orelse std.math.maxInt(u64);
+        if (self.display.activationDeadline()) |d| due = @min(due, d);
         // A dirty surface already requests the next available draw.
         // Do not spin on an expired paint clock behind a frame callback.
         if (!self.window.dirty or self.window.canDraw()) {
@@ -1950,7 +1965,7 @@ pub fn main(initial: std.process.Init) !void {
     // zig-audit: acknowledge catch_unreachable
     // reason: Display retirement releases the only connection in the domain.
     defer domain.deinit() catch unreachable;
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true });
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
     defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
     const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
     while (!display.ready()) {

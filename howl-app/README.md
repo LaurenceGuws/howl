@@ -411,8 +411,20 @@ remote references refuse the whole drop without fallback. Complete
 validated text or the quoted path batch enters canonical terminal paste
 framing. No pre-drop receive, file opening, move action or finish before
 local worker admission. Modal/editor/header targets and retired
-destinations refuse. Outgoing drags, hyperlink activation and additional
-windows remain unavailable or unadmitted. Pointer
+destinations refuse. Ctrl-click OSC 8 uses the shared canonical worker
+and accepted-frame context, refusing subsequent non-cursor semantic
+mutations rather than substituting a newer link. HTTP(S)-only bounded
+URIs dispatch through the selected desktop handler (SDL_OpenURL or
+xdg-open with one literal URI argv). A successful launch is process
+admission, not proof of browser navigation. New Window reexecutes
+/proc/self/exe on both hosts; each child owns its independent workspace.
+The shared launcher bounds outstanding reaped children to sixteen per
+parent process and retains no borrowed app or I/O state. Background BEL
+and other retained attention facts coalesce per host turn and use the
+optional Wattle XDG serial-free attention hint, never an authorized
+activation gesture. The existing reactor services its token deadline;
+focused windows suppress requests. Compositor urgency/focus behavior
+is not guaranteed. Outgoing drags remain unadmitted. Pointer
 click counting is currently single-click; minimize completion,
 fractional-density and GPU parity still require qualification.
 Unsupported dispatched effects report explicit notices. No synthetic

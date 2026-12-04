@@ -20,6 +20,71 @@ pub fn uriAllowed(uri: []const u8) bool {
         if (uri.len > prefix.len and std.ascii.eqlIgnoreCase(uri[0..prefix.len], prefix)) return true;
     return false;
 }
+// Both hosts share the established independent-process New Window policy.
+// Reaping owns only the exact child PID, not a borrowed App or Io lifetime.
+// Bound outstanding launch/reaper occurrences; a long-lived browser or
+// child window must not cause unbounded per-process helper allocation.
+const Launch = enum { window, hyperlink };
+const launch_limit = 16;
+var live_launches: std.atomic.Value(u32) = .init(0);
+
+fn launch(io: std.Io, argv: []const []const u8, kind: Launch) !void {
+    const prior = live_launches.fetchAdd(1, .acq_rel);
+    errdefer {
+        const held = live_launches.fetchSub(1, .acq_rel);
+        std.debug.assert(held != 0);
+    }
+    if (prior >= launch_limit) return error.DesktopLaunchLimit;
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = if (kind == .hyperlink) .ignore else .inherit,
+        .stderr = if (kind == .hyperlink) .ignore else .inherit,
+    });
+    errdefer child.kill(io);
+    const thread = try std.Thread.spawn(.{}, reap, .{ child.id.?, kind });
+    thread.detach();
+}
+
+fn reap(pid: std.posix.pid_t, kind: Launch) void {
+    defer {
+        const held = live_launches.fetchSub(1, .acq_rel);
+        std.debug.assert(held != 0);
+    }
+    var status: c_int = 0;
+    while (true) {
+        const result = std.posix.system.waitpid(pid, &status, 0);
+        switch (std.posix.errno(result)) {
+            .INTR => continue,
+            .SUCCESS => {
+                const value: u32 = @bitCast(status);
+                if (!std.posix.W.IFEXITED(value) or std.posix.W.EXITSTATUS(value) != 0)
+                    std.log.warn("desktop {t} child failed (wait status {d})", .{ kind, value });
+                return;
+            },
+            .CHILD => return,
+            else => {
+                std.log.warn("desktop {t} child reap failed", .{kind});
+                return;
+            },
+        }
+    }
+}
+
+/// Reexec this exact running Linux image, not an installed pathname
+/// that might have been replaced. The new window owns its own workspace.
+pub fn newWindow(io: std.Io) !void {
+    try launch(io, &.{"/proc/self/exe"}, .window);
+}
+
+/// Delegate only an admitted HTTP(S) URI to the user's desktop handler.
+/// One argv element, no shell command construction. Launch acceptance
+/// is not a guarantee that the browser subsequently opens the page.
+pub fn openUri(io: std.Io, uri: []const u8) !void {
+    if (!uriAllowed(uri)) return error.InvalidHyperlink;
+    try launch(io, &.{ "xdg-open", uri }, .hyperlink);
+}
+
 /// Quotes one path as terminal paste text, keeping a trailing argument separator.
 pub fn quoteFile(path: []const u8, output: []u8) DropError![]const u8 {
     if (path.len > file_limit) return error.DropLimit;
@@ -107,6 +172,21 @@ test "desktop HTTP policy rejects nonbrowser schemes whitespace controls malform
         try std.testing.expect(!uriAllowed(uri));
     const too_long: [uri_limit + 1]u8 = @splat('x');
     try std.testing.expect(!uriAllowed(&too_long));
+}
+test "desktop launch rejects before spawn and rolls back refused child admission" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try std.testing.expectEqual(@as(u32, 0), live_launches.load(.acquire));
+    try std.testing.expectError(error.InvalidHyperlink, openUri(io, "file:///not-a-browser-link"));
+    try std.testing.expectError(error.FileNotFound, launch(io, &.{"/proc/self/howl-nonexistent-launch-target"}, .hyperlink));
+    try std.testing.expectEqual(@as(u32, 0), live_launches.load(.acquire));
+    // Exercise the exact limit before any external process can start.
+    live_launches.store(launch_limit, .release);
+    defer live_launches.store(0, .release);
+    try std.testing.expectError(error.DesktopLaunchLimit, newWindow(io));
+    try std.testing.expectError(error.DesktopLaunchLimit, openUri(io, "https://example.invalid/limit"));
+    try std.testing.expectEqual(@as(u32, launch_limit), live_launches.load(.acquire));
 }
 test "file and text drop preserve exact paste spelling while rejecting invalid and bounded inputs" {
     var output: [quoted_limit]u8 = undefined;

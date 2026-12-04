@@ -10,6 +10,7 @@ const layout = @import("layout.zig");
 const pointer = @import("pointer.zig");
 const scrollbar = @import("scrollbar.zig");
 const selection = @import("selection.zig");
+const desktop = @import("desktop.zig");
 const SelectionHit = @import("workspace.zig").SelectionHit;
 
 /// Active logical chrome or divider gesture.
@@ -62,6 +63,19 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
             try p.submit(.{ .select = .{ .serial = serial, .kind = kind, .context = context, .point = hit.point } });
             p.selection_serial = serial;
             p.selection_hit = hit;
+        }
+
+        /// Extract the actual clicked canonical OSC 8 cell, then hand off
+        /// only a validated URI to the selected desktop effect.
+        pub fn openHyperlink(self: *Host, p: *Pane, x: f32, y: f32) !void {
+            const frame = p.canvas.frame() orelse return;
+            const location = self.pointerLocation(p, x, y, false) orelse return;
+            const context = try selection.Context.fromFrame(frame);
+            const allocator = std.heap.smp_allocator;
+            const bytes = try (try p.requireOwner()).copyHyperlinkAt(allocator, context, .{ .row = try context.row(@intCast(location.row)), .col = location.col }, frame.terminal_revision);
+            defer allocator.free(bytes);
+            if (!desktop.uriAllowed(bytes)) return error.InvalidHyperlink;
+            try self.launchHyperlink(bytes);
         }
 
         /// Shared app gesture or accepted-lattice operation.
@@ -196,7 +210,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                 }
                 if (button == .left and mods.control) {
                     self.consume_left_release = true;
-                    try self.openHyperlink(p, x, y);
+                    try openHyperlink(self, p, x, y);
                     return;
                 }
                 const state = p.snapshot().interaction orelse return;
