@@ -360,9 +360,15 @@ Splits use direct replay; zoomed single-pane layouts may retain.
 No CPU-rasterized pane or header upload.
 Completed images present through the exact Wattle surface pin, foreign
 turn and callback token. Deterministic pane preparation resource
-refusals are pane-local; uncertain GPU execution or rejected WSI
-presentation remains terminal for this role, retiring GPU obligations
-before unpinning. This is an explicitly
+refusals are pane-local. A transient WSI admission failure (out-of-date,
+timeout or allocation refusal) gets one recovery of its exact
+outstanding phase, followed by one retry only if no enqueue receipt
+was recovered. The same completed image, prepared callback and foreign
+turn remain owned throughout. An already-enqueued receipt is never
+resubmitted. Rejected enqueues, failed recovery, repeated refusal,
+surface/device loss and uncertain GPU execution remain terminal for
+this role, retiring exact GPU obligations before unpinning.
+This is an explicitly
 bounded first path: 4096 maximum side, 510 ordinary textures plus two
 reserved target descriptors, 65536 commands, 2 Mi mapping coordinates,
 256 MiB explicit renderer allocation budget,
@@ -389,14 +395,21 @@ refused content. Hidden panes return GPU residency before visible
 admission while keeping their exact immutable cuts for reconstruction
 on reveal. Physical texture retirement is drained before another
 admission. No implicit backend fallback; uncertain GPU work remains
-terminal. Whole-scene command/coordinate admission and recoverable WSI
-failures are separate, still-open gates. Window extent
+terminal. A deterministic command or coordinate capacity refusal
+during optional target repair returns that target and permits direct
+replay. A whole-scene capacity refusal aborts the recording before
+retiring the visible cuts and their residency. One diagnostic scene
+uses the existing pane banners and UI; workers remain alive and later
+publications can recover. Failure of that diagnostic attempt is
+terminal. These refusals do not increase the admitted command or
+coordinate envelope. Window extent
 changes retire optional targets and explicitly resize the sole live
 output and its shared execution scratch, not reserve maximum-size
 scratch at launch. Window negotiates fractional density, owns the
-viewport and supplies the checked physical image extent. Non-unit density without viewport support refuses. Full-envelope admission,
-recoverable surface/device loss, and the complete performance rematch
-are not yet qualified.
+viewport and supplies the checked physical image extent. Non-unit density without viewport support refuses. Rendering every valid
+maximum-density scene within the fixed envelope, actual surface/device
+loss recovery, presentation latency and the complete performance
+rematch are not yet qualified.
 
 The Wattle executable uses libwayland, the selected renderer,
 the shared workspace lifecycle and actions, existing saved profiles,

@@ -2184,6 +2184,34 @@ const Presentation = struct {
         } else self.renderer.deinit();
     }
 
+    // A deterministic scene refusal may occur during recording or the
+    // final tile/coordinate admission. This scope owns the abort before
+    // the caller releases any referenced resources.
+    fn recordScene(self: Presentation, app: *App) !void {
+        const drawing = try self.renderer.begin(null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact recording lease until completion.
+        errdefer drawing.abort() catch unreachable;
+        const colors = try app.uiPalette();
+        try drawing.clear(rgb(colors.window));
+        try app.paintScene(try drawing.canvas(), colors);
+        try drawing.end();
+    }
+
+    // Preserve one prepared callback and foreign turn across a bounded
+    // retry. An already-enqueued present is recovered, never resubmitted.
+    // Only explicitly known Vulkan failures enter the recovery lane.
+    fn presentCompleted(self: Presentation) !gpu.PresentOutcome {
+        return self.renderer.presentWsi() catch |failure| switch (failure) {
+            error.SwapchainOutOfDate, error.GpuTimeout, error.HostMemoryExhausted, error.DeviceMemoryExhausted => blk: {
+                std.log.warn("WSI recover: {t}", .{failure});
+                if (try self.renderer.recoverWsi()) |receipt| break :blk receipt;
+                break :blk try self.renderer.presentWsi();
+            },
+            else => return failure,
+        };
+    }
+
     fn draw(self: Presentation, app: *App) !void {
         if (comptime !compute) {
             if (try app.window.draw(app, App.paint) == .presented) app.presented();
@@ -2193,22 +2221,31 @@ const Presentation = struct {
         const retained_pane = app.retentionPane();
         try app.retainOnly(retained_pane);
         if (retained_pane) |pane| try pane.canvas.prepareRetention();
-        {
-            const drawing = try self.renderer.begin(null);
-            // zig-audit: acknowledge catch_unreachable
-            // reason: Exact recording lease until completion.
-            errdefer drawing.abort() catch unreachable;
-            const colors = try app.uiPalette();
-            try drawing.clear(rgb(colors.window));
-            try app.paintScene(try drawing.canvas(), colors);
-            try drawing.end();
-        }
+        self.recordScene(app) catch |failure| switch (failure) {
+            error.CommandBudget, error.MappingBudget => {
+                // All scene commands are refused together. Do not guess
+                // which pane alone exceeded the shared capacity. Retire
+                // exact cuts (and their hit/IME authority), not workers.
+                std.log.warn("GPU scene admission: {t}", .{failure});
+                for (app.tab().panes, 0..) |maybe, slot| if (maybe) |p| {
+                    if (app.panePotentiallyVisible(app.workspace.active, slot) and p.canvas.frame() != null) {
+                        app.retirePane(p);
+                        try p.canvas.refuseCut();
+                        p.graphics_failure = if (failure == error.CommandBudget) error.CommandBudget else error.MappingBudget;
+                    }
+                };
+                // A single bounded diagnostic attempt uses the same UI
+                // and banner policy. No partial scene or silent fallback.
+                try self.recordScene(app);
+            },
+            else => return failure,
+        };
         // Only a completed image may acquire the Window frame token.
-        // GPU failure is terminal for this opt-in role; teardown retires
-        // any exact pending foreign obligation before releasing the pin.
+        // Exact recoverable refusals retry inside this same foreign turn;
+        // other failures are terminal and teardown retains the pin.
         const frame = try app.window.prepareWsi(self.lease, .{ .width = size.width, .height = size.height });
         const turn = try app.window.beginWsiTurn(self.lease);
-        const outcome = self.renderer.presentWsi();
+        const outcome = self.presentCompleted();
         const progress = app.window.endWsiTurn(self.lease, turn);
         switch (try progress) {
             .idle, .transferred, .blocked, .interrupted => {},

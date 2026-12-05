@@ -207,6 +207,14 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 error.ContentBudget => error.ContentBudget,
                 else => return failure,
             };
+            try self.refuseCut();
+            return .{ .refused = refused };
+        }
+
+        /// Retire an admitted cut after a deterministic pre-submission
+        /// refusal. The caller must have aborted its recording first.
+        pub fn refuseCut(self: *Self) !void {
+            if (comptime cpu) return error.BackendUnavailable;
             if (self.lease) |held| {
                 try self.owner.?.releaseFrame(held);
                 self.lease = null;
@@ -218,7 +226,6 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             _ = try self.releaseResidency();
             try self.renderer.flushUploads();
             self.invalidateContent();
-            return .{ .refused = refused };
         }
 
         /// The host admits retention only for its chosen visible pane.
@@ -234,6 +241,20 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         }
 
         fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
+            if (comptime cpu) return;
+            self.repairRetainedCut(snapshot) catch |failure| switch (failure) {
+                // Capacity refusal precedes target mutation. The exact
+                // repair lease has aborted and selected output again;
+                // discard optional residency and replay once.
+                error.CommandBudget, error.MappingBudget => {
+                    try self.releaseRetention();
+                    self.retention.denied = true;
+                },
+                else => return failure,
+            };
+        }
+
+        fn repairRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
             if (comptime cpu) return;
             const state = &self.retention;
             state.drawable = false;
@@ -289,8 +310,8 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 error.GpuBusy, error.BackendFailed => {},
                 else => std.debug.panic("restore window target: {t}", .{failure}),
             };
-            // Only a completed repair may advance the witness. Failures
-            // are terminal to this host, not a replay of uncertain work.
+            // Only a completed repair may advance the witness. Uncertain
+            // execution failures are terminal, not an implicit replay.
             errdefer state.witness.invalidate();
             var repaired = state.witness;
             {
@@ -1300,6 +1321,71 @@ test "active pane retention follows damage admits one target and returns to repl
     try std.testing.expectEqual(window_target, renderer.currentTarget());
     try renderer.resizeWithExecution(extent);
     std.debug.print("ADAPTIVE_PANE checks={d} targets={d} cpu_pane_bytes={d}\n", .{ checks, renderer.info().target_count, candidate.pixels.len });
+
+    // A favorable cut can still be too expensive to seed the optional
+    // full target. Qualify real command admission with a small limit,
+    // then replay a clipped portion of the exact same accepted cut.
+    const small_renderer = try gpu.Renderer.init(a, .{
+        .extent = extent,
+        .max_targets = 2,
+        .sample_targets = true,
+        .max_commands = 64,
+        .max_textures = 510,
+        .max_texture_bytes = 16 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .max_allocation_bytes = 128 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer small_renderer.deinit() catch |failure| std.debug.panic("capacity proof retirement: {t}", .{failure});
+    const small_output = small_renderer.currentTarget();
+    var small = Direct.init(a, small_renderer, 64 * 1024 * 1024);
+    defer small.deinit();
+    for (0..4) |step| {
+        if (step == 0) {
+            try owner.feed("\x1b[2J\x1b[H");
+            for (0..24) |row| {
+                try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H", .{row + 1}));
+                try owner.feed(&row_a);
+            }
+        } else {
+            try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1Hb", .{step + 1}));
+        }
+        try owner.flush();
+        const cut = try owner.hold();
+        // zig-audit: acknowledge catch_unreachable
+        // reason: All synchronous draws borrow this exact held cut.
+        defer owner.release(cut) catch unreachable;
+        const snap = &cut.snapshot;
+        try small.prepareCut(2, snap);
+        try small.prepareRetainedCut(snap);
+        try std.testing.expectEqual(small_output, small_renderer.currentTarget());
+        try std.testing.expectEqual(@as(u32, 1), small_renderer.info().target_count);
+        try std.testing.expect(!small.retention.drawable and small.retention.target == null);
+        try std.testing.expectEqual(step >= 2, small.retention.denied);
+        if (step == 1) try std.testing.expectEqual(@as(u8, 1), small.retention.favorable);
+        try reference.prepareCut(2, snap);
+        reference.selection_paint = .{};
+        const pane: render.Rect = .{ .x = 7, .y = 5, .width = 2 * @as(u32, snap.cell_width), .height = 2 * @as(u32, snap.cell_height) };
+        const c = try reference_renderer.begin(try render.Target.init(expected, opts), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact comparison frame.
+        errdefer c.abort() catch unreachable;
+        try c.clear(surround);
+        try reference.drawCut(try c.canvas(), pane, snap, .hidden, 1, null);
+        try c.end();
+        const g = try small_renderer.begin(null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact comparison recording.
+        errdefer g.abort() catch unreachable;
+        try g.clear(surround);
+        try small.drawCut(try g.canvas(), pane, snap, .hidden, 1, null);
+        try g.end();
+        try small_renderer.capture(try render.Target.init(actual, opts));
+        try std.testing.expectEqualSlices(u8, expected, actual);
+    }
+    std.debug.print("ADAPTIVE_CAPACITY checks=4 denied=true output_restored=true targets={d}\n", .{small_renderer.info().target_count});
 }
 
 test "GPU visible pane retires refused residency and recovers the same worker" {
