@@ -124,11 +124,3 @@ native faces, per-style private state, cold misses and raster/atlas growth.
 Fontconfig discovery and host settings stay in the desktop. The text module
 owns font-source identity, loading and selection. VT remains the authority for
 terminal occupancy and graphemes. No new font-count API is needed for this corpus.
-
-Evidence, frozen before/after consumers, all process samples, source baselines,
-screenshots and sealed cgroup receipts:
-
-    ~/.local/state/workstreams/howl-current/day-20261023/font-coverage/
-
-Disposable diagnostic executables/source/cache are removed once the conclusions
-are sealed; receipts, manifests and emitted sample records remain.

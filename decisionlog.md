@@ -183,8 +183,7 @@ the full-row/full-frame recovery paths. This is not a second cell authority.
 Private KWin A/B proved substantially fewer submitted textured quads on
 sparse edits, but no repeatable process-CPU improvement. Keep source and
 daily-binary promotion separate: the installed Howl is unchanged, and no
-Hyprland promotion claim follows from the KWin iteration. Disposable race
-receipts remain under the `howl-current` U7 workstream, not product tooling.
+Hyprland promotion claim follows from the KWin iteration.
 
 ## Persist explicit discovery as read-only profile cache (18 November 2026)
 

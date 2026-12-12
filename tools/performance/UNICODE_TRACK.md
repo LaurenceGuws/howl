@@ -72,9 +72,3 @@ Hyprland result is claimed here. Start fresh matched ASCII/UTF-8 comparisons
 with identical seed, geometry, pattern, slot dose and cadence; toggle background
 separately. Keep byte, codepoint and nominal-cell doses visible. Broader emoji
 and font-coverage cases require their own interpretation.
-
-Raw bytes, per-sample replies, recipes, binary/font hashes, screenshots,
-red/green proofs and sealed whole-workload receipts are retained under:
-
-    ~/.local/state/workstreams/howl-current/day-20261023/unicode-qualification/
-

@@ -64,5 +64,4 @@ cadence/miss/work count, sampled Anonymous/PSS peak and producer p99 timing.
 All actual windows match the full native grid. The complete workload has no
 resource-limit events or CPU throttling. Howl uses qualified Fast 83259505;
 daily Safe 814928a8 is unchanged. Physical Hyprland and earlier cell cohorts
-remain separate. Raw workstream receipts are under
-~/.local/state/workstreams/howl-current/day-20261022/performance/rain-track/.
+remain separate.

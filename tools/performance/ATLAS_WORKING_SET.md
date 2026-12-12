@@ -241,6 +241,3 @@ growth or pages, publication accounting and cold-turn behavior together.
 Both final source and LLVM ReleaseFast app are pinned before the app tests.
 App SHA-256: 9706270329a070751d99e6c8812b445db941e478a94a554cb0f45237fbb9fc84.
 Control SHA-256: ef749f7bfad2755785db596a61bc65a684e90e719f575f7ce982d418e00510bb.
-Raw bounded evidence and sealed job receipts live in the Home workstream
-day-20261023/atlas-working-set, including summary-E.json,
-desktop-summary-E.json, final-E-validation.json and E-pins.json.

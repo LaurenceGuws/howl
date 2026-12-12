@@ -191,8 +191,6 @@ SSH push succeeded for both the accepted wide-glyph change and this atlas
 promotion. The earlier authentication blocker is resolved; no credentials were
 changed by this work.
 
-
-
 ## Memory and limits
 
 The 4 MiB combined raw-plane ceiling excludes atlas records/index, shared shape
@@ -202,9 +200,3 @@ briefly retain old and replacement allocations. Lazy colour reduces its initial
 raw allocation from the old 1 MiB to 256 KiB. No universal RSS reduction is claimed.
 The caps do not promise every corpus at every font size; fixed width and explicit
 bounds remain real admission limits.
-
-Source and private evidence: `night-20261024/atlas-admission` beneath
-`~/.local/state/workstreams/howl-current/`: `qualified-E-pins.json`,
-`qualification-E-*`, `preflight-E.json`, `timing-pairs-E-full.json`,
-`timing-summary-E-full.json`, `cold-storage-E.json`, `desktop-E`, `desktop-E-triad`, `native-E`, the separate development D
-cohorts and rejected A/B/C trials. No historical race score is replaced by this cohort.

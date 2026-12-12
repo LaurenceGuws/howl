@@ -173,10 +173,3 @@ Accepted documentation verification: root check/test/consumer/protocol/audit
 passes341/341 steps,800 reported tests plus cached suites; diff checks pass.
 These gates validate the unchanged accepted source and report checkpoint, not the
 private prototype as a promoted implementation.
-
-Raw workstream:
-~/.local/state/workstreams/howl-current/day-20261024/cold-admission/
-Contains BASE.json, prototype source patches/pins, both complete cohort manifests,
-raw attempt/stage/ledger records, native captures, summary.json, fold.py and sealed
-Walker receipts. Private archives and diagnostic binaries are retired after this
-round; source patches remain only for the open progress-contract investigation.

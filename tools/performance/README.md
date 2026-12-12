@@ -1,10 +1,9 @@
 # Terminal performance track
 
-Open [race.html](race.html) directly from disk for the bird's-eye race overview.
-It is one self-contained HTML snapshot: no server, Python runtime, scripts, polling
-or focus follower. Update its values and named provenance together after a qualified
-race, then refresh the browser. Keep separate builds/cohorts separate; unmeasured
-horses and metrics stay explicit. Raw workstream receipts remain authoritative.
+[The October race](race.html) and the reports below describe specific historical
+builds. Their SDL results and launch instructions predate the Wattle migration.
+For the current host and supported build options, see the [app guide](../../howl-app/README.md).
+Compare results only within the stated build, workload and display conditions.
 
 ## Physical Hyprland Unicode race · 15 November
 
@@ -64,9 +63,9 @@ frame-limit rejection. It records cold-slot allocation/held-lease proofs,
 unchanged complete-frame output, private app guards and two rejected variants.
 This is an allocation/admission improvement, not a general CPU or RSS win.
 
-## Current DP-1 race and calibration
+## DP-1 race and calibration · 21 October 2026
 
-[DP1.md](DP1.md) is the current four-horse setup: physical 1920×1080, scale 1,
+[DP1.md](DP1.md) documents the four-terminal setup at 1920×1080, scale 1,
 240 Hz, native fullscreen **384×83 cells**, **5×13 pixels per cell** for Howl,
 Foot, Kitty and Alacritty. It documents version-matched settings, Alacritty's
 warning repair, pacing choices and actual full-grid/corner proofs. The configs
@@ -102,12 +101,9 @@ have no resource events or throttling. No ordinary CPU improvement is claimed.
 The first 3GiB whole correctness build passed but hit memory.max reclaim without
 OOM/throttling; that limitation stays in its receipt. Restored-source verification
 passes 1,206 reported tests and full check/audit at 4GiB, with zero resource events
-or throttling. Current accepted source and
-both installed Safe launch binaries are unchanged. Previous row-coalescing and
-cell/tile-painter rejections remain relevant; they are linked as distinct older
-cohorts rather than described as untried follow-ups. Raw qualification, archived
-candidate source/ELFs, failed fixture attempts and every count remain in the
-Home workstream's performance/sparse-paint directory.
+or throttling. That experiment left the accepted source and both Safe launch
+binaries unchanged. Earlier row-coalescing and cell/tile-painter experiments
+used separate cohorts.
 
 ## Physical Hyprland Fast race · 23 October
 
@@ -175,9 +171,7 @@ unchanged. The independent multirow native raster oracle, complete root gates,
 comparisons at 10/18px in both modes pass. Four separate diagnostic postprofiles
 corroborate removal of the repeated scratch-fill hotspot. A nullable on-demand
 variant is rejected at code generation because it adds an unconditional clear.
-The exact qualified Safe is atomically installed in both launch paths; Fast
-remains a benchmark artifact. Raw hashes, source decisions, all adverse results
-and sealed containment receipts remain in the Home workstream.
+The qualified Safe build was installed in both launch paths. Fast remained a benchmark artifact.
 
 ## Private full-grid and cursor controls · 22 October
 
@@ -225,7 +219,7 @@ set -a; source tools/performance/tracks/kde.env; set +a
 ./tools/performance/horses.sh calibrate
 ```
 
-Raw receipts remain authoritative. Any later scalar index must preserve cadence survival, CPU, memory and topology as separate visible dimensions.
+Report cadence survival, CPU, memory and topology separately.
 
 CPU summaries cover the complete terminal process tree, including TUI Zoo.
 Intervals in which the process set changes have no CPU sample: subtracting
@@ -243,11 +237,10 @@ Version output is drained before selecting its first line, so extra diagnostics
 do not introduce a SIGPIPE failure; genuine version-command failures still fail
 the run.
 
-
 ## Isolated visual KWin lab
 
 Autonomous work uses kwin-seat under Walker's whole-workload containment.
-The cohort is an existing workstream-owned executable; it launches its fresh
+The cohort is a caller-supplied executable; it launches its fresh
 clients inside the inherited private environment and uses the exact attachment:
 
 ```bash
@@ -270,7 +263,7 @@ historical receipts and do not qualify the current owner interface.
 
 ## Benchmark Howl build
 
-`build-howl-fast.sh` builds the Local-only Zig app and its proofs in ReleaseFast under `~/.local/state/howl-performance-index/howl-fast`. The app retains its tracked LLVM codegen/selfhost-linker policy. `horses.sh` uses the independent benchmark `app.json`; the normal dogfood binary and user settings are not modified. `HORSES_HOWL_FAST_ROOT` selects a workstream-owned artifact directory.
+`build-howl-fast.sh` builds the Local-only Zig app and its proofs in ReleaseFast under `~/.local/state/howl-performance-index/howl-fast`. The app retains its tracked LLVM codegen/selfhost-linker policy. `horses.sh` uses the independent benchmark `app.json`; the normal dogfood binary and user settings are not modified. `HORSES_HOWL_FAST_ROOT` selects a separate artifact directory.
 
 The `cells` workload accepts doses through 65,536; the default sweep now extends through 8,192, 16,384, 32,768 and 65,536 to find real saturation knees.
 
@@ -286,7 +279,6 @@ runner even in managed environments.
 The run metadata records the workload and both selectors. Producer FPS measures emitted frames
 and stdout backpressure; it does not establish displayed FPS or Unicode rendering
 correctness. Keep each configuration in its own dose curve.
-
 
 ## Private native qualification (2026-10-08)
 
@@ -308,8 +300,7 @@ from the harness's complete-tree CPU summary. Percentages refer to one CPU core.
 The scheduled checkpoint used about 57.5% less terminal CPU at 4096 and
 46.5% less at 8192, with about 9.9% more producer throughput at 8192. Both scheduled
 Howl 4096 runs had zero skipped slots; original Howl had 6 and 0. Foot still led
-the 8192 producer comparison. Raw receipts and per-PID folds are retained in
-the Home workstream gait-20261008/night-direct-controls files.
+the 8192 producer comparison.
 
 Producer fps describes emission and stdout backpressure. A separate
 scratch-only frontend counter measured about 60 successful SDL presents and
@@ -343,8 +334,6 @@ payload lattice:
 At these doses, refined Howl emitted about 10% more frames than the original
 while using about 33–35% less terminal CPU. Foot emitted about 4–5% more than
 refined Howl and used more terminal CPU. These remain separate dimensions.
-Raw receipts and per-PID folds are retained in the workstream
-saturation-direct-controls files.
 
 A separate scratch frontend counter over the refined native bridge retained
 about 60 SDL presents per second. New frame ingests followed the producer:
@@ -378,8 +367,7 @@ established. The8192 knee interpretation needs optimized-producer controls too.
 Raw trials and separated terminal CPU/RAM remain useful. Future receipts record
 `tui_zoo_build` (compiler, optimization, backend) from the actual executable's
 `build-info`, plus its path/hash. Unsupported older binaries record null.
-See `PRODUCER_CEILING_RESULT.md` in the night workstream. No Howl throughput
-improvement is attributed to changing the producer.
+Changing the producer alone establishes no Howl throughput improvement.
 
 | Canary | Howl | Foot | Kitty | Alacritty |
 |---|---:|---:|---:|---:|
@@ -393,7 +381,7 @@ improvement is attributed to changing the producer.
 
 This is a historical baseline. Its heavy-dose cadence is near the original producer ceiling; use the verified optimized-producer controls below for current pressure comparisons. Foot has the smallest anonymous footprint in these controls: approximately 19–27 MiB for its complete process tree, versus 44–67 MiB for Howl, 83–93 MiB for Kitty and 37–43 MiB for Alacritty. Producer cadence measures PTY/backpressure, not displayed fps or photon latency. Full PTY extents differ by three rows (Howl 384×79, Foot/Kitty 384×77, Alacritty 384×80); payload extents are identical. The 16-cell canary progressively fills the viewport, so it also pressures full-frame drawing of retained content.
 
-Raw receipts and CPU reconciliation are in `~/.local/state/workstreams/howl-current/zig-app-20261008/night-20261010/`: `REPORT.md`, `REFS.jsonl`, `FOLDED.json`, `runs/` and `CLEANUP.json`. Every stable interval reconciles per-PID and tree CPU; all 40 owned process trees and the private compositor retired cleanly. PSS is retained separately: the first Howl cold launch has a 1.6 GiB PSS outlier that is not explained by its 67 MiB anonymous footprint, so PSS must not be relabelled as owned host RAM. The normal ReleaseSafe dogfood binary and user settings were not changed during this baseline.
+Every stable interval reconciled per-PID and process-tree CPU. All 40 process trees and the private compositor retired cleanly. One cold launch showed 1.6 GiB PSS against 67 MiB anonymous memory. PSS alone cannot establish private host memory use.
 
 ## Empty preedit repaint qualification, 2026-10-10
 
@@ -444,9 +432,7 @@ This exposes a retained-content cursor cost; it does not identify its cause.
 Howl enables VSync and observer frame credit, so producer cadence is not displayed
 frame rate. Excluding the first second leaves the 60Hz gap intact. The 1Hz values
 are near scheduler tick resolution. All owned processes and the private
-environment retired. Raw per-PID receipts, binary/config hashes and the
-full/post-priming fold are in `night-20261010/CURSOR_RESULT.md` and
-`CURSOR_FOLDED.json` under the current workstream.
+environment retired.
 
 The local app recipe leaves retained-row cache capacities at their zero defaults.
 Its direct VT source supplies no revision-relative repair hints, so the previous
@@ -492,11 +478,6 @@ howl-app itself. Exact mapping/allocator attribution is unresolved; this is
 repeated growth, not merely a cold-start spike. Anonymous memory is not a
 complete RAM total. Later backend controls did not reproduce the large PSS.
 All 44 owned process trees and the private compositor retired cleanly.
-Raw receipts, per-PID CPU folds, artifact identities and cleanup are in the
-current night workstream: `FAST_REFS_RESULT.md`, `FAST_REFS.jsonl`,
-`FAST_REFS_FOLDED.json`, `FAST_REFS_ARTIFACTS.json`, `FAST_REFS_CLEANUP.json`
-and `fast-producer-runs/`.
-
 A cursor-only projection experiment reused existing Renderer commands using
 Instance-owned live row/color provenance. Three variants passed root and app
 Fast/Safe proofs, including complete-frame equivalence, held-lease immutability
@@ -507,8 +488,6 @@ smallest variant measured 55.85–55.95% before and 56.66–57.77% after at the 
 eliminating it. The source was restored; no provenance cache or cursor-only API
 is retained. The cause of the mixed-workload regression is not established.
 All 36 owned process trees and three private environments retired cleanly.
-`CURSOR_REUSE_REJECTED.md` and the three variant receipts in the night workstream
-retain the decision and raw controls.
 
 The app Canvas now shares immutable quad indices instead of rebuilding them
 for each draw. Eight 20-second A/B/B/A cursor/Unicode controls preserved producer
@@ -522,8 +501,8 @@ Writable Geometry scratch decreases by 48KiB per window; one 48KiB read-only
 table replaces it. The linked Safe ELF grows by 130,987bytes, with read-only
 data increasing 49,152bytes and text decreasing 64bytes. No resident-RAM saving
 is inferred from startup peaks. All eight owned process trees and the private
-compositor retired cleanly. `QUAD_INDICES_RESULT.md`, raw/folded controls, ELF
-section sizes and artifact hashes are retained in the night workstream.
+compositor retired cleanly.
+
 ## SDL backend boundary control, 2026-10-10
 
 At runtime `63a0f96`, twelve ordinary 20-second OpenGL/Vulkan/Vulkan/OpenGL
@@ -553,10 +532,7 @@ module. The current default renderer stays; direct native presentation remains
 an experiment requiring mixed-workload and memory controls.
 
 All 18 owned process trees and both private environments retired cleanly;
-temporary interposers/binaries/launchers were deleted. Exact stage counts, warm
-maps, artifacts, ordinary CPU folds and cleanup are in
-`night-20261010/sdl-boundary-20261010/RESULT.md` under the current workstream.
-
+temporary interposers, binaries and launchers were deleted.
 
 ## Cursor/content separation, 2026-10-10
 
@@ -581,10 +557,7 @@ The cost is roughly 5–7 MiB more anonymous storage in paired warmed samples;
 cold memory outliers remain recorded. No owned-RAM or fastest-overall claim.
 Root, Safe/Fast, full-projection/slot/overhang/pixel/fractional proofs pass.
 Six fzf and six nvim cycles also return correctly in a private 1.25-scale GUI.
-All 32 experimental controls retired cleanly. Source diffs, hashes, stable CPU
-folds, memory samples and cleanup are retained at
-night-20261010/cursor-pristine-20261010/RESULT.md in the current workstream.
-
+All 32 experimental controls retired cleanly.
 
 ## Static header presentation, 2026-10-10
 
@@ -611,9 +584,7 @@ deterministic sampler fault cases and the fixed-work live controls pass.
 No general RAM, displayed-FPS or latency claim. App code adds14 lines and
 replaces2; the sampler replaces16 lines. Fast ELF grows4864 bytes, with writable
 data/bss unchanged. Root/Safe/Fast/audits and private fractional-scale
-Settings/New Tab GUI pass. Artifacts, raw stable CPU folds, memory samples,
-fault receipts and cleanup are in
-night-20261010/cursor-iterate-20261010/RESULT.md under the current workstream.
+Settings/New Tab GUI pass.
 
 ### Projection failure recovery, 2026-10-10
 
@@ -653,8 +624,7 @@ zero content-target changes. GUI-thread CPU 1.60%; inclusive SDL_RenderPresent
 inclusive call clocks guide the next boundary investigation; they are not an
 uninstrumented whole-process comparison or proof of driver-internal attribution.
 
-Evidence and replay recipes remain in Home's active Howl workstream under
-zig-app-20261008/night-20261010/cursor-atlas-20261010. Temporary probes are retired
+Temporary probes were retired
 after qualification. The maintained child-barrier proof covers failed projection,
 unchanged cursor-only credit, canonical service, and successful content recovery.
 
@@ -696,11 +666,8 @@ consumer remain to be attributed. Cold runs stay recorded. Two cycles do not
 establish leak freedom, long-session behavior or a RAM improvement; neither
 control reproduces the historical 1.6 GiB file-PSS growth. No runtime code changed.
 
-Raw mapping cuts, recipes, artifact identities, lifecycle checks and cleanup
-receipts are in the active Home workstream at
-zig-app-20261008/night-20261010/live-memory-20261010. The final private GUI shows
+The final private GUI shows
 all four styles and CJK without an error; all owned processes/environment retired.
-
 
 ### Shared text ownership, 2026-10-10
 
@@ -743,9 +710,7 @@ so a hidden pane or synchronized hold cannot retain a 1 ms retry. Separate nativ
 controls qualify that artifact. The unstripped Safe ELF grew about 73 KiB.
 These are process memory/CPU and producer-progress controls, not displayed FPS,
 latency, leak freedom or fastest-overall proof. The old 1.6 GiB file-PSS trigger
-remains unexplained. Exact source/artifact/config identities, cut-level data,
-proof gates and retirement receipts are in the Home workstream at
-zig-app-20261008/night-20261010/shared-text-20261010.
+remains unexplained.
 
 ## Shared-owner and submission-boundary qualification, 2026-10-10
 
@@ -818,10 +783,7 @@ No resident-RAM or cross-build binary-size saving is inferred from these lengths
 A fresh matched btop race and end-to-end latency/display measurements remain
 open. Captain's running process and settings were preserved.
 
-Exact artifact hashes, stable-identity folds, mapping cuts, native images,
-gate logs and zero-process/zero-socket private-environment retirement are in
-`zig-app-20261008/night-20261010/shared-race-20261010` under the current Home
-workstream. The static `race.html` retains separate parent/reference and
+The static race overview retains separate parent/reference and
 submission A/B cohorts. Temporary probes are retired after qualification.
 
 ## Cursor index on demand, 2026-10-10
@@ -881,8 +843,6 @@ Native producer 87ce7c1038f2737493c8f89a14cd386dc27ccb0a958887855e986687a5c48557
 source 3dbd021, Fast on the pinned Zig compiler. Safe qualification is separate
 from the Fast timing cohort; binary lengths are not a memory-saving measure.
 
-Raw identity-bound process folds, profiles/PC maps, proof logs and retirement
-receipts live at light-cells-20261010 under the current Home workstream.
 The static race overview adds this cohort without replacing the parent matrix.
 
 ## Native row-reuse prototype rejected, 2026-10-10
@@ -937,9 +897,7 @@ frames and exact clipping/resource/failure proofs remain requirements.
 Baseline Fast c595648fea7fdd7a8822f9f51ddfbc7724493e5a463ddf97c487dcb9f799ccf4.
 Rejected Fast 80d3890e8ed5962dcdb8e371ea554d5ee2843cadd5be3ed4720d0583c49865c9.
 Producer 87ce7c1038f2737493c8f89a14cd386dc27ccb0a958887855e986687a5c48557, source 3dbd021 Fast/stage2_llvm.
-Raw folds, rejected/instrumented patches, profile, scalar cut, correctness logs
-and retirement receipts live at row-reuse-20261010 under the current Home
-workstream. The qualified launch binary is untouched.
+The qualified launch binary was untouched.
 
 ## Native row cutoff follow-up, 2026-10-11
 
@@ -1004,14 +962,11 @@ non-consuming semantic damage; each consumer owns its baseline; Render owns
 font/pixel/resource/paint decisions. Existing VT row identities already supply
 the first part. More semantic extent/feature summaries or revision-covered
 coalesced spans may prevent rediscovery, but must earn their canonical mutation
-costs in VT-only as well as presentation controls. The workstream OWNERSHIP.md records
-bounded coverage, multiple observers, bulk-clear semantics and failure requirements.
+costs in VT-only and presentation controls. Any change must account for
+bounded coverage, multiple observers, bulk clears and failure recovery.
 Additional asynchronous queues have no measured justification from this sweep.
 
-Exact source patches, ordinary folds, diagnostic patches/counters, native
-reservation proof and gate logs are retained under cutoff-20261010 in the current
-Home workstream. Qualified launch Safe
-aa23a5ac remains untouched. Cleanup and final gates are recorded separately.
+The qualified Safe launch build aa23a5ac was unchanged.
 
 Artifact provenance:
 
@@ -1120,9 +1075,7 @@ Same compiler 0.17.0-dev.1980+e78ea8f2c, Fast LLVM/selfhost linking; private
 87ce7c1038f2737493c8f89a14cd386dc27ccb0a958887855e986687a5c48557.
 
 Final timed Fast SHA 5a6273b04464803683915a550fa9a7ab20bb4f012af0b00811939816e1dcced9
-(14731092 bytes). Qualified Safe, final gates and retirement receipts remain
-under direct-20261011 in the Home workstream. The launch Safe aa23a5ac remains
-unchanged; this source checkpoint does not promote the live canary.
+(14731092 bytes). The Safe launch build aa23a5ac remained unchanged.
 
 Foot still skips clean cells as well as rows; this change uses row identities.
 Further cell/span work must earn its mutation, coverage, observer and lifetime
@@ -1180,11 +1133,6 @@ Accepted Fast 5a6273b04464803683915a550fa9a7ab20bb4f012af0b00811939816e1dcced9;
 rejected b7d902ea7d789a1b7e83bec6f4a4b3cd662e4678d0ad6318e0f6c0890bdaf7f0.
 Producer 87ce7c1038f2737493c8f89a14cd386dc27ccb0a958887855e986687a5c48557,
 clean source 3dbd021, Zig 0.17.0-dev.1980+e78ea8f2c Fast LLVM/selfhost.
-Raw profiles, agreeing PC maps, rejected patch/proofs and both ordinary cohorts
-remain under sparse-profile-20261011 in the current Home workstream.
-
-Next investigate reuse of validated final-frame work while preserving exact
-resources, clipping, command bounds, error recovery and held-slot lifetimes.
 The hot service-boundary function is canonical VT parsing and mutation; it is
 not a renderer pre-scan or justification for VT-owned rendering queues.
 Clean row translation is smaller; pixel row/span batching needs separate
@@ -1236,8 +1184,7 @@ saving. No CPU, display latency, VRAM or exact-pixel qualification is inferred.
 Source, installed launch and user config stay unchanged. This is a concrete
 host launch-policy experiment; next qualify CPU and pixels before promotion.
 Keep provider selection out of VT/core ownership and retain the SDL submission
-bound. Exact artifacts, raw phase samples/maps, the failed probe, diagnostics and
-folds live under memory-btop-20261011 in the current Home workstream.
+bound.
 
 ## Colour-glyph queue qualification, 2026-10-19
 
@@ -1260,11 +1207,7 @@ queued high water is exactly 2048. Separate 8px colour-only guards exercise
 peaks 60.12/61.07 MiB compare with baseline 133.08/80.71 MiB; the first baseline
 outlier remains recorded. This is not a universal RAM or leak claim.
 
-Conditions, exact hashes, all trial ranges, the withdrawn clip-only experiment
-and qualification/cleanup receipts are local under
-`~/.local/state/workstreams/howl-current/performance-20261019/`:
-`RESULTS.md`, `queue-folded.json`, `queue-manifest.json`, `queue-gpu-proof-2.log`
-and `rgba8-proof.json`. Keep this cohort separate from historical race tables.
+Keep this cohort separate from historical race tables.
 
 ## Independent backgrounds and glyph-row retention, 2026-10-19
 
@@ -1299,7 +1242,5 @@ baseline across replay and hostile controls.
 Candidate Zoo runs skip no producer slots; controls skip five total. No displayed
 240Hz, latency or RAM-saving claim. Cold memory outliers remain in raw results.
 
-Evidence: ~/.local/state/workstreams/howl-current/fg-bg-20261019/
-(RESULTS.md, METHOD.md, separate folded cohorts, raw per-process samples,
-source hashes, proofs and cleanup receipts). Separate SDL diagnostics qualify
-presentation and submitted work; their CPU samples are not pooled above.
+Separate SDL diagnostics qualified presentation and submitted work. Their
+CPU samples are excluded from the comparison above.

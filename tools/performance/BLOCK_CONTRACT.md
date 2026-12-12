@@ -125,14 +125,7 @@ contract is a demonstrated logical capability, **not an accepted implementation*
 Its write cost needs a different explanation/mechanism before renderer integration;
 the next experiment must not repeat this as an untested painter proposal.
 
-Raw evidence on Home:
-
-`/home/home/.local/state/workstreams/howl-current/day-20261022/performance/block-contract/`
-
-This includes baseline and candidate sources, candidate-final.patch, six contract
-proofs, the baseline panic and fixed proof, qualified commands/build-mode probe,
-both 80-run cohorts, process CPU/wall times, provenance, independent validated.json,
-and Walker/Cairn receipts. Final source has no block allocation, write hook or API.
+The experiment left no block allocation, write hook or API in the final source.
 The installed Safe binaries remain SHA-256
 `814928a8c09503673158d5c1622a6755cb03b5a8d1dee16c9edaf6b1a9ded7e1`.
 

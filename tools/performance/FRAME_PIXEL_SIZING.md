@@ -59,7 +59,7 @@ measure the new query. The app tests below exercise the actual publication calle
 The ten 64-frame tracks are ASCII, UTF-8, UTF-8/background, legacy Unicode/background,
 sparse prefix, rain, emoji, combining, capped CJK256 and 4096-glyph churn. The last
 uses explicit larger shape/atlas budgets; it establishes no default-desktop
-4096-glyph admission. Tapes and source/binary hashes are pinned in the workstream.
+4096-glyph admission.
 
 ## Ordinary app guards for selected implementation B
 
@@ -132,13 +132,6 @@ Peak cgroup charge is4.032GB with zero limit events, OOM or throttling. No build
 or instrumentation was run alongside the ordinary app timing cohorts. Failed
 fixtures, rejected patches, all pairs and outliers remain separate evidence.
 
-Raw scripts, pins, comparisons and sealed Walker receipts:
-
-    ~/.local/state/workstreams/howl-current/night-20261024/publication-sizing/
-
-Key records: inputs.json, probe-text.json, oracles-B.json, live-validation.json,
-followup-B-summary.json, live-validation-C.json, candidate-A.patch,
-candidate-B.patch, candidate-C.patch, and the final qualification/install receipts.
 The original default-atlas capacity and complete sparse-paint reuse questions in
 [ATLAS_WORKING_SET.md](ATLAS_WORKING_SET.md) remain open.
 

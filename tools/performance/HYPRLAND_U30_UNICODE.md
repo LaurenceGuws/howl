@@ -21,7 +21,7 @@ changed for the race.
   compositor. The means below use CPU samples within the producer-active window,
   after the first second. PSS is observed process-tree proportional set size.
 
-The workstream's `manifest8.json` and `manifest9.json` pin all four executable
+The two trial manifests pinned all four executable
 SHA-256 digests, the producer, inherited runner and presentation configurations.
 Both manifests agree on every binary, producer, configuration and workload pin;
 only the disposable coordinator source differs because its read-only
@@ -106,10 +106,6 @@ before/after snapshots. A final consistency check verified 20 terminal/case
 pairs with exactly two trials each, all valid producer write counts, correct
 geometry and zero application diagnostics. No race job or test window remains;
 the four original user-window stable IDs and PIDs were preserved.
-
-Raw manifests, failed attempts, driver versions and final evidence:
-
-`/home/home/.local/state/workstreams/howl-current/day-20261115/hyprland-u30/`
 
 ## Interpretation and next pressure
 

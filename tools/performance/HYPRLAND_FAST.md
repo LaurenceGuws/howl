@@ -143,12 +143,3 @@ must improve relative to Kitty/Alacritty, and a sparse consumer must not worsen 
 Anonymous memory needs attribution independently of compiler choice. Keep the
 current pacer as the first reuse experiment's control: this race supplies no
 prepared-cut or actual-present evidence to select a replacement.
-
-Raw evidence on Home:
-
-`/home/home/.local/state/workstreams/howl-current/day-20261023/hyprland-race/`
-
-Exact ELF/font/config hashes, original/continuation drivers, native captures,
-32 sample sets and producer receipts, failed qualification/discovery records,
-containment receipts and independent validation are retained. No product code
-changes were made for this race.

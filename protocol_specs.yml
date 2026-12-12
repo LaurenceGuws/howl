@@ -51,8 +51,7 @@ policy:
   source_census: Originating-source census reopened by Captain, 2026-11-24. Enumerate all pages in each author protocol index,
     then inventory each normative operation, metadata field, default, limit, reply, ordering, lifetime and linked specification
     before claiming source closure. Distinguish document presence, clause review and conflict selection. Zero xterm discovery
-    entries is not source completeness. New candidates are untriaged unless explicitly selected. Implementation suspended;
-    see workstream waves/20261124-originating-source-census.
+    entries is not source completeness. New candidates are untriaged unless explicitly selected. The 24 November census recorded discovery separately from implementation.
   schema_contract: 'Source clauses use stable source-qualified IDs and retain original wire notation and rule. Dispatch keys
     index the explicit command class, leader, intermediates, final and a fixed first numeric selector when evident; OSC keys
     identify command number, APC/PM keys identify documented namespaces. An omitted numeric selector in a key means group-level
@@ -12632,7 +12631,7 @@ specifications:
             identities, and services the existing FIFO through drainSelected. Copied prompt, explicit allow/deny, expiry and revocation;
             no provider/GUI calls while locked. Default app still refuses MIME; actual worker wake, main event-loop and dialog/provider
             wiring not enabled.
-          method: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+          method: Operator approved host-boundary proposal (2026-11-27).
             Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
             write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
             in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -12659,7 +12658,7 @@ specifications:
             Installed SDL3.4.20 native private-seat probe receipt 902394710de71637767366b19a25936cbf3fe7b168f92b0d6ee8623c028082a7
             records false registration with externally readable offer and true return/owner event without external selection.
             Current Zig adapter fault-injected ownership tests and actual private Wayland application synthetic consent/second-client
-            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence; see workstream wave04d.
+            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence.
           baseline: d5feae8286d7d2fcc95ad6ca38892834b10a57d3
         howl_qualification_20261127_kitty_clipboard_04e:
           scope: Exact period-only inventory uses the existing OSC5522 reply serializer and same ordered FIFO/broker. Atomic OK/DATA/DONE
@@ -12671,7 +12670,7 @@ specifications:
             contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7 SDL_clipboard.c268-319 (cached metadata
             copy, not exact installed internals). Compile-negative API baseline, deterministic VT/broker/SDL-adapter tests and
             actual private Wayland candidate with instrumented independent synthetic clipboard provider: first and replacement
-            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks. Workstream wave04e.'
+            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
           baseline: 058330af976d2b20e94814973f15b26b5f03cc64
     - id: read
       section: Reading data from the system clipboard
@@ -12750,7 +12749,7 @@ specifications:
             contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7 SDL_clipboard.c268-319 (cached metadata
             copy, not exact installed internals). Compile-negative API baseline, deterministic VT/broker/SDL-adapter tests and
             actual private Wayland candidate with instrumented independent synthetic clipboard provider: first and replacement
-            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks. Workstream wave04e.'
+            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
           baseline: 058330af976d2b20e94814973f15b26b5f03cc64
     - id: write
       section: Writing data to the system clipboard
@@ -12852,7 +12851,7 @@ specifications:
             provider admission or change recorded status. Explicit ask-once selected broker requires focused owner; background
             EPERM, primary ENOSYS, occupied slot EBUSY, local allocation/failure statuses. Synthetic provider only; no actual
             clipboard or live consent UI.'
-          method: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+          method: Operator approved host-boundary proposal (2026-11-27).
             Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
             write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
             in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -12881,7 +12880,7 @@ specifications:
             Installed SDL3.4.20 native private-seat probe receipt 902394710de71637767366b19a25936cbf3fe7b168f92b0d6ee8623c028082a7
             records false registration with externally readable offer and true return/owner event without external selection.
             Current Zig adapter fault-injected ownership tests and actual private Wayland application synthetic consent/second-client
-            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence; see workstream wave04d.
+            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence.
           baseline: d5feae8286d7d2fcc95ad6ca38892834b10a57d3
     - id: password
       section: Avoiding repeated permission prompts
@@ -12918,7 +12917,7 @@ specifications:
           scope: No app-supplied name or password used as consent identity; copied prompt binds exact occurrence/reset/start.
             Allow once, deny, timeout, focus loss and stale-decision rejection. No password store, prompt UI, user gesture token
             or persistent grant implemented.
-          method: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+          method: Operator approved host-boundary proposal (2026-11-27).
             Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
             write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
             in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -13079,7 +13078,7 @@ specifications:
           scope: Original sanitized write route stays in VT after data ownership moves. Record exact final outcome once; stale
             or wrong-end result rejected, actual queued status retains original route under reply pressure. Malformed replacement
             uses its own EINVAL route and retires previous staging. No independent multiplexer write sessions.
-          method: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+          method: Operator approved host-boundary proposal (2026-11-27).
             Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
             write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
             in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -13102,7 +13101,7 @@ specifications:
             contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7 SDL_clipboard.c268-319 (cached metadata
             copy, not exact installed internals). Compile-negative API baseline, deterministic VT/broker/SDL-adapter tests and
             actual private Wayland candidate with instrumented independent synthetic clipboard provider: first and replacement
-            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks. Workstream wave04e.'
+            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
           baseline: 058330af976d2b20e94814973f15b26b5f03cc64
     - id: mime-alias
       section: docs/clipboard.rst:162-173
@@ -13144,7 +13143,7 @@ specifications:
         howl_qualification_20261127_kitty_clipboard_04a:
           scope: Moved synthetic completed data preserves shared allocation pointer for direct and aliased MIME names. Provider
             owns the entire result without copying; actual SDL callback adoption and cleanup remain unqualified.
-          method: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+          method: Operator approved host-boundary proposal (2026-11-27).
             Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
             write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
             in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -13159,7 +13158,7 @@ specifications:
             Installed SDL3.4.20 native private-seat probe receipt 902394710de71637767366b19a25936cbf3fe7b168f92b0d6ee8623c028082a7
             records false registration with externally readable offer and true return/owner event without external selection.
             Current Zig adapter fault-injected ownership tests and actual private Wayland application synthetic consent/second-client
-            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence; see workstream wave04d.
+            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence.
           baseline: d5feae8286d7d2fcc95ad6ca38892834b10a57d3
     - id: base64-admission
       section: docs/clipboard.rst:23-45
@@ -13313,7 +13312,7 @@ specifications:
             contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7 SDL_clipboard.c268-319 (cached metadata
             copy, not exact installed internals). Compile-negative API baseline, deterministic VT/broker/SDL-adapter tests and
             actual private Wayland candidate with instrumented independent synthetic clipboard provider: first and replacement
-            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks. Workstream wave04e.'
+            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
           baseline: 058330af976d2b20e94814973f15b26b5f03cc64
     - id: write-data
       section: docs/clipboard.rst:105-160
@@ -13416,7 +13415,7 @@ specifications:
             on worker service, retireOwner after worker stop. Pending provider result holds slot until retirement. Provider admission
             is irreversible boundary; later focus loss does not falsify its recorded outcome. Actual worker scheduling/epoch synchronization
             and SDL callback lifetime still to qualify.
-          method: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+          method: Operator approved host-boundary proposal (2026-11-27).
             Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
             write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
             in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -13445,7 +13444,7 @@ specifications:
             Installed SDL3.4.20 native private-seat probe receipt 902394710de71637767366b19a25936cbf3fe7b168f92b0d6ee8623c028082a7
             records false registration with externally readable offer and true return/owner event without external selection.
             Current Zig adapter fault-injected ownership tests and actual private Wayland application synthetic consent/second-client
-            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence; see workstream wave04d.
+            binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence.
           baseline: d5feae8286d7d2fcc95ad6ca38892834b10a57d3
     - id: paste-password
       section: docs/clipboard.rst:200-221,264-266
@@ -24142,7 +24141,7 @@ specifications:
         howl_qualification_20261127_underline_01:
           scope: Existing fixed XTGETTCAP Su flag reply verified in the linked query inventory; this is adjacent capability
             discovery, not proof of host terminfo publication. Home default Launch.term remains xterm-256color; live infocmp
-            -x xterm-256color lacks Su/Smulx/Setulc (terminfo-xterm-256color.txt in workstream). No host identity change;
+            -x xterm-256color lacks Su/Smulx/Setulc. No host identity change;
             defer actual Su terminfo publication to truthful capability-publication campaign.
           method: Pinned Kitty a79f376 docs/underlines.rst SHA256 7355e01cbfd176f2ea75687bf87573e889cbafb882c3a8214ec4737352c9b1ad
             and kitty/shaders/cell.slang; actual output-owner red-green, palette/history/atlas/fragmented wire proofs and
@@ -25409,7 +25408,7 @@ specifications:
             contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7 SDL_clipboard.c268-319 (cached metadata
             copy, not exact installed internals). Compile-negative API baseline, deterministic VT/broker/SDL-adapter tests and
             actual private Wayland candidate with instrumented independent synthetic clipboard provider: first and replacement
-            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks. Workstream wave04e.'
+            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
           baseline: 058330af976d2b20e94814973f15b26b5f03cc64
     - id: read
       section: Paste Notification Format
@@ -25542,7 +25541,7 @@ specifications:
             contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7 SDL_clipboard.c268-319 (cached metadata
             copy, not exact installed internals). Compile-negative API baseline, deterministic VT/broker/SDL-adapter tests and
             actual private Wayland candidate with instrumented independent synthetic clipboard provider: first and replacement
-            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks. Workstream wave04e.'
+            inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
           baseline: 058330af976d2b20e94814973f15b26b5f03cc64
   iterm2_current:
     title: iTerm2 current proprietary escape-code additions and changed profiles
@@ -36916,8 +36915,7 @@ reconciliation:
       state by name.
     decision: null
   runtime_observation: 2026-11-24 user re-test no longer reproduces arrow-key issue; retained cast SHA256 58a397ae0019e8657573a87cb8e735bff17c415b58d267971af5ff7ef10f5906
-    shows Kitty query and =1u/=0u, six arrow events with modifier 129, no ordinary CSI s/u. No causal or fix claim. Capture
-    stored in private workstream, not repository.
+    shows Kitty query and =1u/=0u, six arrow events with modifier 129, no ordinary CSI s/u. No causal or fix claim.
   follow_up: If failure reproduces, compare actual LazyGit input/output in Howl and Ghostty runtime before changing input
     code. Separately qualify no-operand CSI s with DECLRMM enabled; existing decoder dispatches no-operand s directly to save_cursor.
   applies_to:
@@ -38240,14 +38238,10 @@ reconciliation:
       remain open.
     boundary: Implementation exception authorized by Captain solely for this defect and dogfood promotion. Broader source
       census and protocol implementation remain suspended.
-    red_evidence: waves/20261124-originating-source-census/deccara-red.stderr
-    test_patch: waves/20261124-originating-source-census/DECCARA-DEFECT-TEST.patch
     historical_defect:
       baseline: e8ef7182387a6e1a8e8aa356f62709506c313e09
       observation: 'KNOWN DEFECT: coordinate-only request supplies empty SGR operand slice and resets existing attributes.
         Corrected test fails on indexed foreground becoming default. Debug 1128 pass, 1 fail.'
-      red_evidence: waves/20261124-originating-source-census/deccara-red.stderr
-      test_patch: waves/20261124-originating-source-census/DECCARA-DEFECT-TEST.patch
   applies_to:
     clauses:
     - dec_std070.attr-change-rect
@@ -42650,7 +42644,7 @@ reconciliation:
     consent. Distinguish reversible staging from admitted provider action. Synthetic proof avoids OS clipboard access
     while provider bounds and SDL failure semantics remain unqualified. The accepted initial read/listing policy is not
     implemented in this write-only slice.
-  evidence_basis: Operator approved host-boundary proposal (2026-11-27; durable review waves/20261127-kitty-clipboard-host-boundary-review).
+  evidence_basis: Operator approved host-boundary proposal (2026-11-27).
     Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9,
     write success/permission lines104-198. Installed SDL3.4.20 public header and separate SDL3.5.0 reference inspected
     in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
@@ -42811,7 +42805,7 @@ reconciliation:
     local commit without external acknowledgement. Installed SDL3.4.20 native private-seat probe receipt 902394710de71637767366b19a25936cbf3fe7b168f92b0d6ee8623c028082a7
     records false registration with externally readable offer and true return/owner event without external selection.
     Current Zig adapter fault-injected ownership tests and actual private Wayland application synthetic consent/second-client
-    binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence; see workstream wave04d.
+    binary/alias/empty, routed DONE and supersession/EPERM/stale suppression evidence.
   implementation_policy: targeted
   implementation_assessment:
     as_of: '2026-11-27'
@@ -42891,8 +42885,7 @@ reconciliation:
     errors. Installed SDL3.4.20 public SDL_GetClipboardMimeTypes contract; SDL3.5.0 comparison source 7bbd9d5c2c6925e5824de4288a1ed0bed0c0e5f7
     SDL_clipboard.c268-319 (cached metadata copy, not exact installed internals). Compile-negative API baseline, deterministic
     VT/broker/SDL-adapter tests and actual private Wayland candidate with instrumented independent synthetic clipboard
-    provider: first and replacement inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.
-    Workstream wave04e.'
+    provider: first and replacement inventory, empty, denied raw/mixed/primary/background, ordered DSR, zero payload callbacks.'
   implementation_policy: targeted
   implementation_assessment:
     as_of: '2026-11-27'

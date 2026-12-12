@@ -3,8 +3,7 @@
 24 October 2026. Control: c1271d5, LLVM Fast app1adc2beb.
 Captain explicitly approved accepting candidate E's measured workload tradeoff:
 substantial CJK/emoji savings with a small ordinary ASCII cost. The exact qualified
-source and executable are selected for promotion; the workstream's promotion
-receipt records publication and rollback. The measurements below compare that
+The measurements below compare that
 accepted E artifact against the control, not a universal throughput improvement.
 
 ## Mechanism and scope
@@ -120,14 +119,7 @@ The default256entry atlas still rejects4096-glyph views. That admission policy,
 independent glyph planes and complete durable sparse-paint reuse remain separate
 work. This candidate does not resolve them or justify changing VT semantics.
 
-Evidence and exact accepted proposal:
-
-    ~/.local/state/workstreams/howl-current/night-20261024/decoration-projection/
-
-`candidate-E.patch`, `E-final-pins.json`, `app-E/bin/howl-app`,
-`summary-E.json`, `desktop-summary-E.json`, `desktop-summary-E-followup.json`,
-`native-validation.json` and sealed Walker receipts retain the reviewable state.
-Raw rejected A/B/C/D records are separate. All successful measured workloads have
+All successful measured workloads had
 zero cgroup limit events, OOM, CPU throttling and output loss. The one reconciliation
 script syntax error was corrected before validating receipts; no trial was retried
 or discarded to conceal an adverse result.
@@ -141,5 +133,4 @@ Approval-time verification passes all341root steps with1124reported tests plus
 cached proofs, Render Safe/Fast and Fast app gates, consumer/protocol/audits,
 formatting and whitespace checks. The fresh app rebuild is byte-identical to the
 measured f055045c artifact; exact source and font pins match. The bounded gate
-records zero resource-limit events, OOM, CPU throttling or output loss. Promotion
-and rollback receipts live under `promotion-20261024/` in the same workstream.
+records zero resource-limit events, OOM, CPU throttling or output loss.

@@ -537,7 +537,6 @@ not hovered. Cursor reference widths scale with physical font size (including th
 display scale), rounded and bounded to 1–16 physical pixels. Block cursors continue
 to occupy the canonical cell; font changes resize that cell rather than its ink.
 
-
 ## User desktop installation (Linux)
 
 ### Home dogfood optimization policy (accepted 22 November 2026)
@@ -565,9 +564,7 @@ acceptance, and an update to this operational rule.
 Why this matters: Home's 22 November `8dd51ab` versus `69d778f` KWin/btop
 control found only **+491 KiB** anonymous memory from source changes with both
 binaries built ReleaseFast, but **+7640 KiB** when changing only the new build
-to ReleaseSafe. Full evidence is retained in the `howl-protocol-coverage`
-workstream at `GUI_MEMORY_CONTROL_20261122.md`. Do not turn a cross-mode
-measurement into an unfounded source-memory regression.
+to ReleaseSafe. The second comparison includes the cost of changing build mode.
 
 Normal `zig build install` keeps Zig's prefix/staging semantics and does not
 register a launcher in your desktop. **Run the `install` build step for the

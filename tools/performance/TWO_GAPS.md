@@ -131,15 +131,6 @@ repay source/preparation cost without dense/Unicode/rain or memory regressions.
 
 ## Evidence and retained state
 
-Raw evidence on Home:
-
-`/home/home/.local/state/workstreams/howl-current/day-20261023/two-gaps/`
-
-This retains exact source snapshots/patches, qualified artifacts and hashes,
-compiler commands, all profile records/maps/symbol attribution, both ordinary
-cohorts and independent validators, both 80-process cohorts, failed/stopped attempts,
-source restoration, installed-state checks and sealed Walker/Cairn receipts.
-
 The accepted source is byte-exact to application source 9ea1ebc under baseline
 documentation commit 2892b55. Daily and zig-out binaries remain independent
 LLVM Fast copies with SHA-256

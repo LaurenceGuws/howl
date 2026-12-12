@@ -119,6 +119,6 @@ VT + Text factory selected by the workspace root. The root also checks the
 module identities and the app's separately constructed direct output.
 `test/output_shared.zig` qualifies actual owning-store behavior; internal identity
 checks prove one scratch lane rather than duplicated shape stores.
-The retained workstream proofs qualify ordered native commands, real no-window
-Canvas pixels, held output, failure/retry, font retirement and concurrent pinning.
-Those remain bounded experimental evidence, not whole-app or GPU performance.
+Earlier experiments covered ordered native commands, no-window Canvas pixels,
+held output, failure recovery, font retirement and concurrent pinning. They
+provide no whole-app or GPU performance guarantee.

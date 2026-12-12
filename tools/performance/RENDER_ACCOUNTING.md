@@ -207,10 +207,3 @@ Warm sparse work still points to durable mutation evidence, Render-owned
 dependencies/prepared pieces, and reconciliation against the last successful
 paint, with complete reconstruction and one backend lease. The graphics startup
 floor is a separate host/backend investigation.
-
-Raw workstream:
-~/.local/state/workstreams/howl-current/day-20261024/render-accounting/
-Includes fold-v1.json, fold-native.json, diagnostic source patches/pins,
-allocation-exact-summary.json, ordinary-summary.json, followup-summary.json,
-native pairs, source gates and sealed job receipts. Failed private compile/
-launcher attempts and the failed unaccelerated control stay separate.

@@ -189,15 +189,6 @@ measurement; mmap trace storage is not a product memory measurement.
 
 ## Reproducibility and retained state
 
-Raw evidence on Home:
-
-`/home/home/.local/state/workstreams/howl-current/day-20261022/performance/system-timing/`
-
-The directory retains exact compiler commands/modes, 80 LLVM observations, independent
-control/probe artifacts and hashes, hook sources/manifest/patch, native qualification,
-16 process trials, raw bounded traces, producer receipts, every analysis JSON,
-source restoration checks, and Walker/Cairn receipts.
-
 All diagnostic source edits are restored. The daily Safe launch artifacts remain
 SHA-256 `814928a8c09503673158d5c1622a6755cb03b5a8d1dee16c9edaf6b1a9ded7e1`.
 

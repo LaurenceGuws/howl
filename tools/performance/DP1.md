@@ -83,18 +83,7 @@ toplevel-icon diagnostic are retained in logs; none covers cells. This isolates
 desktop integration; it is not a claim about ordinary desktop notification cost.
 
 The historical horses.sh uses retired WMIO APIs and must not launch this race.
-Current calibration argv, configurations and bounded launcher are retained in
-the workstream. No existing user window was moved or closed; focus was restored.
-
-## Evidence
-
-Home: ~/.local/state/workstreams/howl-current/day-20261021/dp1-calibration/
-
-qualified.json records all eight accepted views. private-attempt2/ and
-dp1-attempt1/ contain geometry, terminal queries, owned window identities, logs,
-screenshots and exact hashes. docs/ contains manual snapshots. DECISIONS.md
-records settings and rejected-attempt details. No diagnostic code enters product
-source.
+The calibration left existing windows intact and restored focus.
 
 ## Physical race completed
 

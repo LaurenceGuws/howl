@@ -164,8 +164,3 @@ or captured-output loss. Discarded compilation/harness failures remain in the
 evidence. The qualified LLVM Fast ef749f7bfad2755785db596a61bc65a684e90e719f575f7ce982d418e00510bb
 is installed as independent regular files to both hosts/howl-app/zig-out/bin/howl-app
 and ~/.local/bin/howl-app. The previous ad407a2e binary is retained for rollback.
-
-Raw sources, frozen tapes, hashes, all timings, failures, native captures and sealed
-whole-workload receipts:
-
-    ~/.local/state/workstreams/howl-current/day-20261023/render-efficiency/
