@@ -9,9 +9,23 @@ const Digest = [32]u8;
 /// Repetition needs an explicit decision and a concrete observed offer.
 pub const Decision = enum { deny, once, timed };
 
-/// A repeat identifies the original approval. The graphical owner
-/// retains the corresponding offer and checks it again on each use.
-pub const ReadAdmission = struct { requested: Inventory, repeat_of: ?Ticket };
+/// Identify exactly one source of permission. The host independently
+/// checks the matching release or original offer before any receive.
+pub const ReadAuthority = union(enum) { gesture, timed: Ticket, paste: Digest };
+
+/// Transfer one authorized request to the display owner.
+pub const ReadAdmission = struct { requested: Inventory, authority: ReadAuthority };
+
+/// One exact gesture queued to the worker. The secret exists only in the wire input.
+pub const Paste = struct {
+    owner: u64,
+    mode: u64,
+    location: Terminal.KittyLocation,
+    digest: Digest,
+    expires_ns: u64,
+};
+
+const PendingPaste = struct { event: Paste, delivered: bool = false };
 
 const Grant = struct {
     origin: Ticket,
@@ -117,7 +131,8 @@ pub const Inventory = struct {
         self.count += 1;
     }
 
-    fn names(self: *const Inventory, scratch: *[max_names][]const u8) []const []const u8 {
+    /// Borrow complete names while formatting a clipboard notification.
+    pub fn names(self: *const Inventory, scratch: *[max_names][]const u8) []const []const u8 {
         var tokens = std.mem.tokenizeScalar(u8, self.bytes[0..self.len], '\n');
         var count: usize = 0;
         while (tokens.next()) |name| : (count += 1) scratch[count] = name;
@@ -166,7 +181,7 @@ const Slot = struct {
     read_count: u16 = 0,
     stream_required: bool = false,
     digest: ?Digest = null,
-    grant_origin: ?Ticket = null,
+    authority: ReadAuthority = .gesture,
     retired: bool = false,
 
     fn prompt(self: *const Slot) Prompt {
@@ -205,6 +220,8 @@ pub const Broker = struct {
     slot: ?Slot = null,
     // Only an explicitly selected graphical host may request payload consent.
     payload_reads: bool = false,
+    paste_events: bool = false,
+    pastes: std.EnumArray(Terminal.KittyLocation, ?PendingPaste) = .initFill(null),
     requested: Inventory = .{},
 
     /// Initialize one broker shared by the process's selected workers.
@@ -238,6 +255,7 @@ pub const Broker = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.grants = .initFill(null);
+        self.pastes = .initFill(null);
         self.clear();
     }
 
@@ -300,7 +318,10 @@ pub const Broker = struct {
         if (!changed and std.meta.eql(self.selections, selections)) return false;
         const ordinary_changed = self.selections.clipboard != selections.clipboard;
         inline for (.{ Terminal.KittyLocation.clipboard, Terminal.KittyLocation.primary }) |location| {
-            if (changed or selections.get(location) != .ready) self.grants.set(location, null);
+            if (changed or selections.get(location) != .ready) {
+                self.grants.set(location, null);
+                self.pastes.set(location, null);
+            }
         }
         self.focused = owner;
         self.selections = selections;
@@ -318,6 +339,7 @@ pub const Broker = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.grants.set(location, null);
+        self.pastes.set(location, null);
         if (location == .clipboard and self.osc52 != null) self.osc52 = 0;
         if (self.slot) |*slot| {
             if (slot.ticket.location != location) return false;
@@ -369,6 +391,7 @@ pub const Broker = struct {
         defer self.mutex.unlock(self.io);
         if (self.focused == owner) {
             self.grants = .initFill(null);
+            self.pastes = .initFill(null);
             self.focused = null;
         }
         if (self.slot) |*slot| if (slot.ticket.owner == owner) revoke(slot);
@@ -400,7 +423,7 @@ pub const Broker = struct {
             .once => {},
             .timed => {
                 if (slot.digest == null) return false;
-                slot.grant_origin = ticket;
+                slot.authority = .{ .timed = ticket };
             },
         }
         slot.phase = if (slot.read_count != 0) .read_authorized else .approved;
@@ -429,8 +452,9 @@ pub const Broker = struct {
         if (slot.phase != .read_authorized or !std.meta.eql(slot.ticket, ticket) or
             self.focused != ticket.owner or now >= slot.expires_ns) return null;
         slot.phase = .receiving;
-        const repeat = if (slot.grant_origin) |origin| origin.start != ticket.start else false;
-        return .{ .requested = self.requested, .repeat_of = if (repeat) slot.grant_origin else null };
+        // The first timed read still needs the actual approval release.
+        const initial = slot.authority == .timed and std.meta.eql(slot.authority.timed, ticket);
+        return .{ .requested = self.requested, .authority = if (initial) .gesture else slot.authority };
     }
 
     /// Check a pending pipe against authority before servicing readiness.
@@ -533,20 +557,59 @@ pub const Broker = struct {
         defer self.mutex.unlock(self.io);
         if (self.focused == owner) {
             self.grants = .initFill(null);
+            self.pastes = .initFill(null);
             self.focused = null;
         }
         if (self.slot) |*slot| if (slot.ticket.owner == owner) self.retire(slot);
     }
 
+    /// Reserve the latest gesture per selection. A queued or rejected input
+    /// cannot authorize a read until its worker commits the notification.
+    pub fn reservePaste(self: *Broker, owner: u64, mode: u64, location: Terminal.KittyLocation, password: *const [32]u8, now: u64) ?Paste {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.paste_events or !self.payload_reads or self.focused != owner or self.selections.get(location) != .ready) return null;
+        var digest: Digest = undefined;
+        std.crypto.hash.sha2.Sha256.hash(password, &digest, .{});
+        const event: Paste = .{ .owner = owner, .mode = mode, .location = location, .digest = digest, .expires_ns = now +| 5 * std.time.ns_per_s };
+        self.pastes.set(location, .{ .event = event });
+        return event;
+    }
+
+    /// Check before input and arm only once the complete notification
+    /// has entered the ordered PTY queue.
+    pub fn pasteDelivery(self: *Broker, event: Paste, now: u64, stage: enum { check, commit }) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const stored = self.pastes.getPtr(event.location);
+        const pending = if (stored.*) |*value| value else return false;
+        if (pending.delivered or !std.meta.eql(event, pending.event) or now >= event.expires_ns) return false;
+        if (stage == .commit) pending.delivered = true;
+        return true;
+    }
+
     // Take the prior grant even on a mismatch. A different payload request
     // must start over. Include the raw route, credentials and ordered MIME
     // list without copying any credential bytes into prompts or notices.
-    fn matchReadGrant(self: *Broker, raw: []const u8, named: bool, now: u64) void {
+    fn matchReadGrant(self: *Broker, raw: []const u8, password_digest: ?Digest, mode: ?u64, now: u64) void {
         const slot = &self.slot.?;
         const ticket = slot.ticket;
         const prior = self.grants.get(ticket.location);
         self.grants.set(ticket.location, null);
-        if (!named) return;
+        const password = password_digest orelse return;
+        if (self.pastes.get(ticket.location)) |pending| {
+            const event = pending.event;
+            if (pending.delivered and event.owner == ticket.owner and event.mode == mode and now < event.expires_ns and
+                std.crypto.timing_safe.eql(Digest, password, event.digest))
+            {
+                // Spend before any provider call. Neither failure nor
+                // successful reply commitment restores a paste password.
+                self.pastes.set(ticket.location, null);
+                slot.authority = .{ .paste = event.digest };
+                slot.phase = .read_authorized;
+                return;
+            }
+        }
         var digest: Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
         slot.digest = digest;
@@ -555,14 +618,14 @@ pub const Broker = struct {
         if (!std.crypto.timing_safe.eql(Digest, digest, grant.digest)) return;
         slot.phase = .read_authorized;
         slot.expires_ns = grant.expires_ns;
-        slot.grant_origin = grant.origin;
+        slot.authority = .{ .timed = grant.origin };
     }
 
     // Return a grant only after successful reply admission, keeping the original deadline.
     fn commitRead(self: *Broker, slot: *const Slot) void {
-        const origin = slot.grant_origin orelse return;
+        if (slot.authority != .timed) return;
         self.grants.set(slot.ticket.location, .{
-            .origin = origin,
+            .origin = slot.authority.timed,
             .digest = slot.digest.?,
             .expires_ns = slot.expires_ns,
         });
@@ -717,7 +780,7 @@ pub const Broker = struct {
                 };
                 if (requested.count != 0) {
                     self.requested = requested;
-                    self.matchReadGrant(head.clipboard.payload, read.named_password, now);
+                    self.matchReadGrant(head.clipboard.payload, read.password_digest, terminal.pasteEventGeneration(), now);
                 }
                 return .waiting;
             }
@@ -1541,7 +1604,7 @@ test "Kitty timed consent requires a named payload and commits only after a succ
         const ticket = prompt_value.ticket;
         try std.testing.expect(broker.decide(ticket, decision, 2));
         if (decision != .deny) {
-            try std.testing.expect(broker.takeRead(ticket, 2).?.repeat_of == null);
+            try std.testing.expect(broker.takeRead(ticket, 2).?.authority == .gesture);
             try std.testing.expect(broker.recordRead(ticket, if (i == 1) null else try testBatch(ticket, "x"), 3));
             if (i == 2) try std.testing.expect(broker.supersede(.clipboard));
         }
@@ -1568,7 +1631,7 @@ test "Kitty timed reads retain the original deadline and end on focus offer rese
         try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
         const origin = broker.prompt(1).?.ticket;
         try std.testing.expect(broker.decide(origin, .timed, 1));
-        try std.testing.expect(broker.takeRead(origin, 1).?.repeat_of == null);
+        try std.testing.expect(broker.takeRead(origin, 1).?.authority == .gesture);
         try std.testing.expect(broker.recordRead(origin, try testBatch(origin, "x"), 2));
         try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
         try terminal.consumeReplyBytes(terminal.replyBytes().len);
@@ -1578,7 +1641,7 @@ test "Kitty timed reads retain the original deadline and end on focus offer rese
         try std.testing.expect(broker.prompt(10) == null);
         const repeat = broker.noticeFor(owner).?.read;
         try std.testing.expect(repeat.start != origin.start);
-        try std.testing.expectEqualDeep(origin, broker.takeRead(repeat, 10).?.repeat_of.?);
+        try std.testing.expectEqualDeep(origin, broker.takeRead(repeat, 10).?.authority.timed);
         try std.testing.expectEqual(1 + deadline_ns, broker.deadlineFor(owner).?);
         try std.testing.expect(broker.recordRead(repeat, if (reason == .failure) null else try testBatch(repeat, "x"), 11));
         try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 11));
@@ -1627,4 +1690,99 @@ test "Kitty timed read cannot become reusable behind a full VT reply queue" {
     try feed(&terminal, named_read);
     try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2 + deadline_ns));
     try std.testing.expect(broker.prompt(2 + deadline_ns) != null);
+}
+
+const paste_secret = "0123456789abcdef0123456789abcdef";
+const paste_metadata = ":id=r:pw=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=:name=UGFzdGUgZXZlbnQ=";
+const paste_request = "\x1b]5522;type=read" ++ paste_metadata ++ ";YQ==\x07";
+
+test "Kitty paste password arms on complete delivery and is spent before a successful or failed receive" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    for ([_]bool{ false, true }) |success| {
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        var terminal = try Terminal.init(a, 3, 8);
+        defer terminal.deinit();
+        const owner = terminal.observation().occurrenceIdentity();
+        broker.setFocus(owner, 0);
+        terminal.setPasteEventConsumer(true);
+        try feed(&terminal, "\x1b[?5522h");
+        const mode = terminal.pasteEventGeneration().?;
+        try std.testing.expect(broker.reservePaste(owner, mode, .clipboard, paste_secret, 0) == null);
+        broker.payload_reads = true;
+        broker.paste_events = true;
+        const event = broker.reservePaste(owner, mode, .clipboard, paste_secret, 1).?;
+        try std.testing.expect(broker.pasteDelivery(event, 2, .check));
+        try feed(&terminal, paste_request);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2));
+        try std.testing.expect(broker.decide(broker.prompt(2).?.ticket, .deny, 2));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        try std.testing.expect(broker.pasteDelivery(event, 3, .commit));
+        try std.testing.expect(!broker.pasteDelivery(event, 3, .commit));
+        try feed(&terminal, paste_request);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 4));
+        try std.testing.expect(broker.prompt(4) == null);
+        const ticket = broker.noticeFor(owner).?.read;
+        const admission = broker.takeRead(ticket, 4).?;
+        try std.testing.expectEqualDeep(event.digest, admission.authority.paste);
+        try std.testing.expect(broker.pastes.get(.clipboard) == null);
+        try std.testing.expect(broker.recordRead(ticket, if (success) try testBatch(ticket, "x") else null, 4));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 4));
+        try std.testing.expectEqualStrings(if (success) "\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DATA:id=r:mime=YQ==;eA==\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\" else "\x1b]5522;type=read:status=EBUSY:id=r\x1b\\", terminal.replyBytes());
+        try std.testing.expect(broker.grants.get(.clipboard) == null);
+        try feed(&terminal, paste_request);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 5));
+        try std.testing.expect(broker.prompt(5) != null);
+    }
+}
+
+test "Kitty paste permission cannot cross focus offer location mode reset or deadline" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const Change = enum { focus, retired, replaced, toggle, reset, expired, newer, other_location, unnamed, different_password, write };
+    for (std.enums.values(Change)) |change| {
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        var terminal = try Terminal.init(a, 3, 8);
+        defer terminal.deinit();
+        const owner = terminal.observation().occurrenceIdentity();
+        broker.payload_reads = true;
+        broker.paste_events = true;
+        try std.testing.expect(broker.updateFocus(owner, .{ .primary = .ready }, 0));
+        terminal.setPasteEventConsumer(true);
+        try feed(&terminal, "\x1b[?5522h");
+        const mode = terminal.pasteEventGeneration().?;
+        const event = broker.reservePaste(owner, mode, .clipboard, paste_secret, 0).?;
+        try std.testing.expect(broker.pasteDelivery(event, 1, .commit));
+        var now: u64 = 2;
+        var request: []const u8 = paste_request;
+        switch (change) {
+            .focus, .retired => {
+                if (change == .focus) broker.setFocus(null, now) else broker.retireOwner(owner);
+                broker.setFocus(owner, now);
+            },
+            .replaced => try std.testing.expect(broker.supersede(.clipboard)),
+            .toggle => try feed(&terminal, "\x1b[?5522l\x1b[?5522h"),
+            .reset => {
+                terminal.hardReset();
+                try feed(&terminal, "\x1b[?5522h");
+            },
+            .expired => now = event.expires_ns,
+            .newer => {
+                const newer = broker.reservePaste(owner, mode, .clipboard, "fedcba9876543210fedcba9876543210", now).?;
+                try std.testing.expect(broker.pasteDelivery(newer, now, .commit));
+            },
+            .other_location => request = "\x1b]5522;type=read:loc=primary" ++ paste_metadata ++ ";YQ==\x07",
+            .unnamed => request = "\x1b]5522;type=read:pw=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=;YQ==\x07",
+            .different_password => request = "\x1b]5522;type=read:pw=Yg==:name=YQ==;YQ==\x07",
+            .write => request = "\x1b]5522;type=write" ++ paste_metadata ++ "\x07",
+        }
+        try feed(&terminal, request);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, now));
+        try std.testing.expect(broker.prompt(now) != null);
+    }
 }

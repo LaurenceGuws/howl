@@ -42,7 +42,10 @@ pub fn wakeClipboardWorkers(self: *Host) void {
 /// Bind or revoke the exact broker focus occurrence.
 pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
     const broker = self.broker orelse return;
-    if (owner == null) self.clipboard_repeat = .initFill(null);
+    if (owner == null) {
+        self.clipboard_repeat = .initFill(null);
+        self.paste_offers = .initFill(null);
+    }
     if (!broker.updateFocus(owner, .{ .clipboard = self.clipboard_selection.availability(), .primary = self.primary_selection.availability() }, self.clipboardNow())) return;
     reset(self);
     self.retireClipboardApproval();
@@ -55,6 +58,7 @@ pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
 pub fn clipboardSuperseded(self: *Host, location: @import("howl_vt").Terminal.KittyLocation) void {
     const broker = self.broker orelse return;
     self.clipboard_repeat.set(location, null);
+    self.paste_offers.set(location, null);
     if (!broker.supersede(location)) return;
     reset(self);
     self.retireClipboardApproval();
@@ -121,7 +125,7 @@ pub fn turn(self: *Host) void {
         .read => |ticket| {
             reset(self);
             const admission = broker.takeRead(ticket, self.clipboardNow()) orelse return;
-            defer if (admission.repeat_of == null) self.retireClipboardApproval();
+            defer if (admission.authority == .gesture) self.retireClipboardApproval();
             const result = self.beginKittyRead(ticket, admission) catch {
                 if (broker.recordRead(ticket, null, self.clipboardNow())) wakeClipboardWorkers(self);
                 return;

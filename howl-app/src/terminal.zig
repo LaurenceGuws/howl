@@ -36,6 +36,7 @@ const status_retry_ns: u64 = 100 * std.time.ns_per_ms;
 /// Bounded asynchronous semantic input and presentation-geometry intent.
 pub const Task = union(enum) {
     input: vt.Terminal.InputEvent,
+    selection_paste: struct { bytes: []const u8, event: ?clipboard_broker.Paste = null },
     resize: struct { rows: u16, columns: u16 },
     scroll: i32,
     seek: u32,
@@ -119,6 +120,7 @@ pub const Status = struct {
     selection_failure: ?SelectionError = null,
     search: find.Status = .{},
     interaction: ?vt.Terminal.InteractionState = null,
+    paste_event_generation: ?u64 = null,
     cursor_row: u16 = 0,
     cursor_col: u16 = 0,
     /// Exact worker viewport and admitted navigation still awaiting FIFO
@@ -458,6 +460,7 @@ const State = struct {
         // Register the real per-pane consumer before PTY read admission,
         // otherwise an early OSC 7501 query would be falsely ignored.
         core.terminal.setProgramStatusConsumer(true);
+        if (broker) |host| core.terminal.setPasteEventConsumer(host.paste_events and host.payload_reads);
         const visibility_changed = try core.terminal.setVisibility(if (initially_visible) .potentially_visible else .not_visible);
         std.debug.assert(visibility_changed == !initially_visible);
         const output_owner = try projection.Projection.create(allocator, &core.terminal, store, sharedConfig(presentation, launch.history_rows));
@@ -545,7 +548,9 @@ const State = struct {
             return error.BorrowedKeyText;
         if (bytes.len != 0) {
             const owned = try self.allocator.dupe(u8, bytes);
-            switch (task.input) {
+            if (task == .selection_paste) {
+                task.selection_paste.bytes = owned;
+            } else switch (task.input) {
                 .bytes => task.input.bytes = owned,
                 .committed_text => task.input.committed_text = owned,
                 .paste => task.input.paste = owned,
@@ -953,7 +958,12 @@ const State = struct {
 
     fn releaseTask(self: *State, task: Task) void {
         const bytes = taskBytes(task);
-        if (bytes.len != 0) self.allocator.free(bytes);
+        if (bytes.len != 0) {
+            // zig-audit: acknowledge const_cast
+            // reason: submit duplicates nonempty bytes into a mutable allocation owned exclusively by this queued task. Wipe the password before freeing that copy.
+            if (task == .selection_paste) std.crypto.secureZero(u8, @constCast(bytes));
+            self.allocator.free(bytes);
+        }
     }
 
     fn stopRequested(self: *State) bool {
@@ -970,8 +980,24 @@ const State = struct {
                 self.selected = null;
                 self.selection_failure = failure;
             },
-            .input => |input| {
-                try self.core.input(input);
+            .input, .selection_paste => {
+                if (task == .input) {
+                    try self.core.input(task.input);
+                } else {
+                    const paste = task.selection_paste;
+                    const mode = self.core.terminal.pasteEventGeneration();
+                    if (paste.event) |event| {
+                        const broker = self.broker orelse return;
+                        const now: u64 = @intCast(std.Io.Clock.awake.now(self.io).toNanoseconds());
+                        if (event.mode != mode or event.owner != self.occurrence_identity or !broker.pasteDelivery(event, now, .check)) return;
+                        try self.core.input(.{ .bytes = paste.bytes });
+                        // Concurrent replacement leaves the already committed listing powerless.
+                        if (!broker.pasteDelivery(event, now, .commit)) return;
+                    } else {
+                        if (mode != null) return;
+                        try self.core.input(.{ .paste = paste.bytes });
+                    }
+                }
                 // Explicit user input acknowledges unseen completed/failed
                 // statuses, but must not remove a still-blocked request.
                 if (inputActivity(task)) {
@@ -1106,6 +1132,7 @@ const State = struct {
         self.status.closed = result.stream_closed;
         self.status.child_exit = result.child_exit;
         self.status.interaction = observation.interactionState();
+        self.status.paste_event_generation = self.core.terminal.pasteEventGeneration();
         self.status.cursor_row = live.cursor_row;
         self.status.cursor_col = live.cursor_col;
         self.status.history_offset = self.viewport.offset;
@@ -1317,6 +1344,7 @@ fn historyIntent(task: Task) bool {
 }
 
 fn taskBytes(task: Task) []const u8 {
+    if (task == .selection_paste) return task.selection_paste.bytes;
     if (task != .input) return "";
     return switch (task.input) {
         .bytes, .committed_text => |bytes| bytes,
@@ -1327,6 +1355,7 @@ fn taskBytes(task: Task) []const u8 {
 }
 
 fn inputActivity(task: Task) bool {
+    if (task == .selection_paste) return true;
     if (task != .input) return false;
     return switch (task.input) {
         .bytes, .paste, .committed_text => |bytes| bytes.len != 0,
@@ -3682,4 +3711,68 @@ test "host notification refusal does not terminate canonical PTY service" {
     try owner.submit(.{ .input = .{ .bytes = "STILL-RUNNING\n" } });
     try waitTitle(owner, "STILL-RUNNING");
     try std.testing.expect(owner.snapshot().failure == null);
+}
+
+test "Kitty paste event retries atomically behind replies and excludes bracketed paste" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = clipboard_broker.Broker.init(threaded.io());
+    defer broker.deinit();
+    broker.paste_events = true;
+    broker.payload_reads = true;
+    const core = try a.create(pty_vt.Core);
+    defer a.destroy(core);
+    core.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&core.terminal, a, 2, 8, 0);
+    defer core.terminal.deinit();
+    core.terminal.setPasteEventConsumer(true);
+    const owner = core.terminal.observation().occurrenceIdentity();
+    broker.setFocus(owner, 0);
+    const wake_fd = try host_wake.open();
+    defer host_wake.close(wake_fd);
+    var state: State = .{
+        .allocator = a,
+        .program_status_index = host_status.Index.init(a),
+        .io = threaded.io(),
+        .core = core,
+        .broker = &broker,
+        .occurrence_identity = owner,
+        .projection = undefined,
+        .history_capacity = 0,
+        .wake_fd = wake_fd,
+        .notification = null,
+    };
+    defer state.program_status_index.deinit();
+    defer state.cancelPending();
+
+    try std.testing.expect((try core.terminal.feed("\x1b[?2004;5522h\x1b[5n")).stateChanged());
+    const secret = "0123456789abcdef0123456789abcdef";
+    const bytes = try vt.Terminal.encodeKittyPaste(a, .clipboard, &.{"text/plain"}, secret);
+    defer a.free(bytes);
+    const now: u64 = @intCast(std.Io.Clock.awake.now(state.io).toNanoseconds());
+    const mode = core.terminal.pasteEventGeneration().?;
+    const event = broker.reservePaste(owner, mode, .clipboard, secret, now).?;
+    core.writes.count = core.writes.bytes.len - bytes.len;
+    try state.submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
+    try state.submit(.{ .selection_paste = .{ .bytes = "late plain text" } });
+    try state.submit(.{ .input = .{ .bytes = "next" } });
+    try std.testing.expectEqual(State.QueueTurn.backpressured, try state.applyQueued());
+    try std.testing.expect(broker.pasteDelivery(event, now, .check));
+    try std.testing.expectEqual(bytes.len, core.writeRoom());
+    try std.testing.expectEqualStrings("\x1b[0n", core.terminal.replyBytes());
+    core.writes = .{};
+    try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
+    try std.testing.expect(!broker.pasteDelivery(event, now, .check));
+    const expected = try std.mem.concat(a, u8, &.{ "\x1b[0n", bytes, "next" });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, core.writes.bytes[0..core.writes.count]);
+
+    core.writes = .{};
+    const stale = broker.reservePaste(owner, mode, .clipboard, secret, now).?;
+    try state.submit(.{ .selection_paste = .{ .bytes = bytes, .event = stale } });
+    try std.testing.expect((try core.terminal.feed("\x1b[?5522l")).stateChanged());
+    try state.submit(.{ .selection_paste = .{ .bytes = "plain" } });
+    try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
+    try std.testing.expectEqualStrings("\x1b[200~plain\x1b[201~", core.writes.bytes[0..core.writes.count]);
 }

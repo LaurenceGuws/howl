@@ -2450,10 +2450,7 @@ fn applyReportEvent(vt: *Terminal, event: SemanticEvent) replies.AppendError!voi
             reply_buffer,
             encode_buf,
             mode,
-            // The 5522 request bit is not yet a working MIME paste
-            // exchange. Preserve its save/restore owner, but do not
-            // advertise support until the full clipboard contract exists.
-            if (mode == 5522) 0 else mode_report_mod.decState(dec_modes, mode),
+            if (mode == 5522 and !vt.paste_event_consumer) 0 else mode_report_mod.decState(dec_modes, mode),
         ),
         .sixel_register_count_query => try fixed_report_mod.appendSixelRegisterCount(
             reply_buffer,
@@ -7306,6 +7303,8 @@ pub const Terminal = struct {
     kitty_write: ?*clipboard_mod.KittyWrite = null,
     /// Host explicitly opts in before any OSC 7501 query can advertise support.
     program_status_consumer: bool = false,
+    paste_event_consumer: bool = false,
+    paste_event_generation: u64 = 1,
     locator: locator_mod.State = .{},
     charset: charset_mod.State = .{},
 
@@ -7787,6 +7786,7 @@ pub const Terminal = struct {
     fn applyHardReset(self: *Terminal) void {
         self.requireNoPreparedResize();
         self.screen_state.reset();
+        advanceIdentity(&self.paste_event_generation);
         self.modes = .{};
         self.saved_all_modes = .{};
         self.primary_savepoint.clear();
@@ -8377,7 +8377,11 @@ pub const Terminal = struct {
             2048 => replaceBool(&self.modes.inband_resize_notifications, enabled),
             2033 => replaceBool(&self.modes.visibility_reporting, enabled),
             2031 => replaceBool(&self.modes.color_preference_notifications, enabled),
-            5522 => replaceBool(&self.modes.paste_events, enabled),
+            5522 => result: {
+                if (!replaceBool(&self.modes.paste_events, enabled)) return false;
+                advanceIdentity(&self.paste_event_generation);
+                break :result true;
+            },
             19997 => replaceBool(&self.modes.termios_signals, enabled),
             else => return false,
         };
@@ -8438,7 +8442,21 @@ pub const Terminal = struct {
         return self.modes.termios_signals;
     }
 
-    /// Reports requested mode 5522 intent, not support for the incomplete MIME exchange.
+    /// Opt in only when the caller handles user paste notifications and MIME reads.
+    pub fn setPasteEventConsumer(self: *Terminal, enabled: bool) void {
+        self.requireNoPreparedResize();
+        if (replaceBool(&self.paste_event_consumer, enabled)) advanceIdentity(&self.paste_event_generation);
+    }
+
+    /// A queued gesture or permission cannot cross a disable, restore or reset.
+    pub fn pasteEventGeneration(self: *const Terminal) ?u64 {
+        return if (self.paste_event_consumer and self.modes.paste_events) self.paste_event_generation else null;
+    }
+
+    /// Format the complete notification into caller-owned input storage.
+    pub const encodeKittyPaste = clipboard_mod.encodePaste;
+
+    /// Reports requested mode 5522 independently of the caller capability.
     pub fn pasteEvents(self: *const Terminal) bool {
         return self.modes.paste_events;
     }

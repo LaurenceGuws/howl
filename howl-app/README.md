@@ -433,7 +433,7 @@ omits surrounding text; stale cropped or out-of-window deletion refuses
 without mutating the field. Commit and preedit remain independent.
 Ordinary clipboard copy/paste uses the selected Wattle Platform owner
 on the existing Window reactor. Explicit user copy publishes captured
-UTF-8 under one real delivered input ticket. Paste admits only complete
+UTF-8 under one real delivered input ticket. Ordinary text paste admits only complete
 UTF-8 text within the existing 65524-byte worker limit, with exact
 selection/focus and local destination identity; new edits or input-owner
 retirement cancel a pending paste. Field copy/cut/paste shares checked
@@ -462,7 +462,23 @@ separate button, the user can choose **Allow same request for 30s**.
 Howl displays trusted pane and selection information. A program cannot
 supply the prompt text or approve itself.
 
-Each selection can remember one approved read. Reuse requires an identical
+With the clipboard host available, DEC mode 5522 reports reset (2) or
+set (1). Standalone VT callers default to unsupported (0). When enabled,
+a terminal paste gesture sends an unsolicited OSC 5522 MIME list instead
+of text, even if bracketed paste is enabled. Middle-click lists the
+primary selection. No content is fetched until the child requests it.
+Field editing and drops keep their own rules.
+
+The list carries a fresh password. Return it with a nonempty name such
+as **Paste event** on a read from the same selection. Only the newest
+password per selection works, for five seconds from the gesture, once
+the entire notification has entered the PTY queue. Howl spends it before
+starting the receive, even if the receive fails. Changing focus, replacing
+the offer, disabling the mode or resetting the terminal ends permission.
+A missing or stale password follows the ordinary consent policy. A paste
+password cannot authorize writes. Timed access requires separate consent.
+
+Each selection can remember one explicitly approved read. Reuse requires an identical
 OSC 5522 payload, including routing ID, field order and format list, on
 the same focused terminal and reset epoch. The broker compares a SHA-256
 digest and the host rechecks the original Wattle offer. A repeat fetches
@@ -499,7 +515,7 @@ same selected seat and connection. A completed nonempty terminal
 highlight publishes captured text on primary only, using the release's
 exact input authority and worker selection serial. Single clicks,
 cancelled drags and drags returned to their anchor do not replace it.
-Middle-button paste uses the same bounded EOF/UTF-8 and destination
+With mode 5522 off, middle-button paste uses the same bounded EOF/UTF-8 and destination
 admission policy as ordinary paste, but never falls back to the
 ordinary clipboard. Terminal mouse reporting retains its existing
 priority, with Shift selecting local gestures; editable fields do not

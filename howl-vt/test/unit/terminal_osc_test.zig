@@ -5181,10 +5181,27 @@ test "Kitty named read eligibility requires both fields and never echoes credent
         try feed(&terminal, "\x1b]5522;type=read:id=r" ++ metadata ++ ";YQ==\x07");
         const id = terminal.consequenceHead().?.id();
         const read = (try terminal.inspectKittyClipboardRead(id, &scratch)).?;
-        try std.testing.expectEqual(i >= 5, read.named_password);
+        try std.testing.expectEqual(i >= 5, read.password_digest != null);
         try std.testing.expectEqualStrings("a", read.mime_types);
         try terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "a", .bytes = "" }});
         try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\", terminal.replyBytes());
         try consumeReplies(&terminal);
     }
+}
+
+test "Kitty paste notification lists names once without a route and repeats the same password" {
+    const a = std.testing.allocator;
+    const password = "0123456789abcdef0123456789abcdef";
+    const pw = ":pw=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const prefix = "\x1b]5522;type=read:status=";
+    const st = "\x1b\\";
+    const empty = try Terminal.encodeKittyPaste(a, .clipboard, &.{}, password);
+    defer a.free(empty);
+    try std.testing.expectEqualStrings(prefix ++ "OK" ++ pw ++ st ++ prefix ++ "DATA:mime=Lg==" ++ pw ++ st ++ prefix ++ "DONE" ++ pw ++ st, empty);
+    const listed = try Terminal.encodeKittyPaste(a, .primary, &.{ "a", "b" }, password);
+    defer a.free(listed);
+    try std.testing.expectEqualStrings(prefix ++ "OK:loc=primary" ++ pw ++ st ++ prefix ++ "DATA:mime=Lg==" ++ pw ++ ";YSBiCg==" ++ st ++ prefix ++ "DONE" ++ pw ++ st, listed);
+    try std.testing.expectError(error.InvalidClipboardResponse, Terminal.encodeKittyPaste(a, .primary, &.{ "a", "bad name" }, password));
+    const too_long: [4096]u8 = @splat('x');
+    try std.testing.expectError(error.InvalidClipboardResponse, Terminal.encodeKittyPaste(a, .clipboard, &.{&too_long}, password));
 }

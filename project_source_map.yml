@@ -123,6 +123,11 @@ experimental:
     p selects primary. The worker coalesces separately per selection
     and transfers owned bytes. Window checks and consumes the original
     trigger once per channel. Failed writes never wait for later input.
+    For mode 5522, main.zig checks the Wattle gesture and retains the
+    exact offer. VT owns mode identity, reporting and list framing.
+    terminal.zig checks the generation and queues the complete notification
+    before the broker arms a one-use password for that selection. The
+    broker spends it before a receive. Wattle has no terminal policy.
     One fresh read approval binds an ordered MIME list to the current
     clipboard or primary offer. Explicit timed read approval lets the
     broker match the original request digest, owner and reset epoch

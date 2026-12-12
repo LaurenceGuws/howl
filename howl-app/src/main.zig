@@ -347,6 +347,7 @@ pub const App = struct {
     clipboard_candidate: ?clipboard_ui.Consent = null,
     clipboard_configures: u64 = 0,
     clipboard_scale: u32 = 0,
+    paste_offers: std.EnumArray(VT.KittyLocation, ?struct { digest: [32]u8, offer: ?selection_clipboard.Offer }) = .initFill(null),
     clipboard_repeat: std.EnumArray(VT.KittyLocation, ?struct { ticket: clipboard_broker.Ticket, offer: selection_clipboard.Offer }) = .initFill(null),
     clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger, offer: ?selection_clipboard.Offer } = null,
     settings_scroll_offset: f32 = 0,
@@ -414,18 +415,27 @@ pub const App = struct {
             .primary => if (self.primary) |*channel| channel.inventory() else .unavailable,
         };
     }
-    /// A repeat has no new input serial. It can receive only from the
-    /// exact offer checked at the original approval, never publish.
+    /// Timed and paste reads can receive only from the original offer.
+    /// Neither receives a serial that could authorize publication.
     pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, admission: clipboard_broker.ReadAdmission) !?*clipboard_broker.Batch {
-        const offer: ?selection_clipboard.Offer = if (admission.repeat_of) |original| blk: {
-            const saved = self.clipboard_repeat.get(ticket.location) orelse return error.StaleDataTrigger;
-            if (!std.meta.eql(original, saved.ticket)) return error.StaleDataTrigger;
-            break :blk saved.offer;
-        } else blk: {
-            const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
-            if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
-            try self.checkClipboardTrigger(ticket.location, approval.trigger);
-            break :blk approval.offer;
+        const offer: ?selection_clipboard.Offer = switch (admission.authority) {
+            .paste => |digest| blk: {
+                const saved = self.paste_offers.get(ticket.location) orelse return error.StaleDataTrigger;
+                if (!std.crypto.timing_safe.eql([32]u8, saved.digest, digest)) return error.StaleDataTrigger;
+                self.paste_offers.set(ticket.location, null);
+                break :blk saved.offer;
+            },
+            .timed => |original| blk: {
+                const saved = self.clipboard_repeat.get(ticket.location) orelse return error.StaleDataTrigger;
+                if (!std.meta.eql(original, saved.ticket)) return error.StaleDataTrigger;
+                break :blk saved.offer;
+            },
+            .gesture => blk: {
+                const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
+                if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
+                try self.checkClipboardTrigger(ticket.location, approval.trigger);
+                break :blk approval.offer;
+            },
         };
         return switch (ticket.location) {
             .clipboard => if (self.clipboard) |*channel| channel.beginKitty(ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
@@ -818,7 +828,7 @@ pub const App = struct {
         if (self.chooser) |chooser| {
             if (chooser.button != null) return null;
         } else if (self.settings_editor != null and self.settingsFieldOwner() == .none) return null;
-        return .{ .worker = owner.occurrenceIdentity(), .epoch = self.field_epoch, .field = self.overlay() };
+        return .{ .worker = owner.occurrenceIdentity(), .epoch = self.field_epoch, .field = self.overlay(), .paste_event_generation = if (self.overlay()) null else status.paste_event_generation };
     }
 
     const DropTarget = struct {
@@ -948,6 +958,37 @@ pub const App = struct {
         try primary.publish(trigger, bytes);
     }
 
+    // A mode-5522 paste sends metadata only. The provider is never opened
+    // for content until the terminal makes a separate, authorized request.
+    fn pasteEvent(self: *App, destination: selection_clipboard.Destination, location: VT.KittyLocation) !bool {
+        const mode = destination.paste_event_generation orelse return false;
+        const broker = self.broker orelse return error.ClipboardUnavailable;
+        try self.checkClipboardTrigger(location, self.clipboard_trigger orelse return error.NoClipboardTrigger);
+        clipboard_ui.syncClipboardFocus(self);
+        const selection = self.clipboardSelection(location);
+        if (selection != .known) return error.ClipboardUnavailable;
+        const inventory = switch (self.clipboardInventory(location)) {
+            .available => |value| value,
+            .unavailable => return error.ClipboardUnavailable,
+            .busy => return error.MimeLimit,
+        };
+        var entropy: [24]u8 = undefined;
+        defer std.crypto.secureZero(u8, &entropy);
+        try self.init.io.randomSecure(&entropy);
+        var password: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &password);
+        const encoded = std.base64.url_safe_no_pad.Encoder.encode(&password, &entropy);
+        std.debug.assert(encoded.len == password.len);
+        var names: [clipboard_broker.Inventory.max_names][]const u8 = undefined;
+        const bytes = try VT.encodeKittyPaste(allocator, location, inventory.names(&names), &password);
+        defer allocator.free(bytes);
+        defer std.crypto.secureZero(u8, bytes);
+        const event = broker.reservePaste(destination.worker, mode, location, &password, self.clipboardNow()) orelse return error.NoClipboardDestination;
+        self.paste_offers.set(location, .{ .digest = event.digest, .offer = selection.known });
+        try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
+        return true;
+    }
+
     /// Read only the primary channel into the actual clicked terminal pane.
     pub fn pastePrimarySelection(self: *App, p: *Pane) !void {
         const primary = if (self.primary) |*value| value else return error.PrimarySelectionUnavailable;
@@ -955,7 +996,7 @@ pub const App = struct {
         const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
         if (destination.field) return;
         self.cancelClipboardRead();
-        try primary.begin(destination, self.now);
+        if (!try self.pasteEvent(destination, .primary)) try primary.begin(destination, self.now);
     }
 
     fn beginClipboardPaste(self: *App) !void {
@@ -964,7 +1005,7 @@ pub const App = struct {
         // Retire composed ink before capturing the committed destination.
         if (self.overlay()) self.localFieldChange();
         const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
-        try clipboard.begin(destination, self.now);
+        if (!try self.pasteEvent(destination, .clipboard)) try clipboard.begin(destination, self.now);
     }
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
@@ -1002,7 +1043,7 @@ pub const App = struct {
                         if (destination.?.field) {
                             // Complete payload, not a manufactured physical key.
                             self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.report(failure);
-                        } else self.pane().submit(.{ .input = .{ .paste = value.bytes() } }) catch |failure| self.report(failure);
+                        } else self.pane().submit(.{ .selection_paste = .{ .bytes = value.bytes() } }) catch |failure| self.report(failure);
                         self.window.invalidate();
                     }
                 }
@@ -2292,6 +2333,7 @@ pub fn main(initial: std.process.Init) !void {
         error.PrimarySelectionUnavailable, error.SeatRequired => null,
         else => return failure,
     };
+    broker.paste_events = app.clipboard != null;
     if (app.clipboard != null or app.primary != null) app.broker = &broker;
     app.now = try api.wait.nowNs();
     try workspace.createTab(&app, try workspace.startup(&app), null);

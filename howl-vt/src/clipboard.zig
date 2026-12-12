@@ -118,8 +118,8 @@ pub const KittyReadRequest = struct {
     location: KittyLocation,
     mime_types: []const u8,
     routing_bytes: usize,
-    /// Both name and password were nonempty validated UTF-8. No authority is implied.
-    named_password: bool,
+    /// Digest of a nonempty password with a nonempty validated name. No authority is implied.
+    password_digest: ?[32]u8,
 
     /// The same separators apply to consent, responses and streaming.
     pub fn names(self: KittyReadRequest) std.mem.TokenIterator(u8, .any) {
@@ -177,7 +177,8 @@ const KittyStart = struct {
     kind: KittyOperation,
     id: []const u8,
     valid: bool,
-    named_password: bool = false,
+    password_digest: ?[32]u8 = null,
+    paste_password: ?*const [32]u8 = null,
     location: KittyLocation,
     mime_types: []const u8,
 };
@@ -209,7 +210,7 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
     var valid = true;
     var location: KittyLocation = .clipboard;
     var named = false;
-    var password = false;
+    var password: ?[32]u8 = null;
     while (fields.next()) |field| {
         const equals = std.mem.indexOfScalar(u8, field, '=') orelse return null;
         const key = field[0..equals];
@@ -231,8 +232,13 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
             named = value.len != 0;
             break :blk 3;
         } else if (std.mem.eql(u8, key, "pw")) blk: {
-            if (encodedText(value, scratch) == null) valid = false;
-            password = value.len != 0;
+            if (encodedText(value, scratch)) |decoded| {
+                if (decoded.len != 0) {
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(decoded, &digest, .{});
+                    password = digest;
+                }
+            } else valid = false;
             std.crypto.secureZero(u8, scratch[0..@min(value.len, scratch.len)]);
             break :blk 4;
         } else return null;
@@ -254,7 +260,7 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
             valid = false;
         },
     }
-    return .{ .kind = operation, .id = id, .valid = valid, .named_password = named and password, .location = location, .mime_types = mime_types };
+    return .{ .kind = operation, .id = id, .valid = valid, .password_digest = if (named) password else null, .location = location, .mime_types = mime_types };
 }
 
 /// Returns the validated read location and decoded MIME list in caller scratch.
@@ -265,7 +271,7 @@ pub fn inspectKittyRead(raw: []const u8, scratch: *KittyReadScratch) ?KittyReadR
 }
 
 fn readRequest(request: KittyStart) KittyReadRequest {
-    return .{ .location = request.location, .mime_types = request.mime_types, .routing_bytes = request.id.len, .named_password = request.named_password };
+    return .{ .location = request.location, .mime_types = request.mime_types, .routing_bytes = request.id.len, .password_digest = request.password_digest };
 }
 
 fn routeByte(byte: u8) bool {
@@ -302,12 +308,44 @@ fn appendKittyResponse(output: *replies.Buffer, request: KittyStart, status: Kit
         end += 6;
         end += encoder.encode(response[end..], mime).len;
     }
+    if (request.paste_password) |pw| {
+        @memcpy(response[end..][0..4], ":pw=");
+        end += 4;
+        end += encoder.encode(response[end..], pw).len;
+    }
     if (data.len != 0) {
         response[end] = ';';
         end += 1;
         end += encoder.encode(response[end..], data).len;
     }
     try output.appendString(.kitty, .osc, response[0..end]);
+}
+
+fn appendInventory(output: *replies.Buffer, request: KittyStart, names: []const []const u8) KittyReadError!void {
+    var bytes: [max_read_chunk]u8 = undefined;
+    var used: usize = 0;
+    for (names) |name| {
+        if (name.len >= bytes.len - used or !validMimeName(name)) return error.InvalidClipboardResponse;
+        @memcpy(bytes[used..][0..name.len], name);
+        used += name.len;
+        bytes[used] = ' ';
+        used += 1;
+    }
+    if (used != 0) bytes[used - 1] = '\n';
+    try appendKittyResponse(output, request, .DATA, ".", bytes[0..used]);
+}
+
+/// Encode a user-triggered, unrouted listing. The caller supplies a fresh
+/// printable UTF-8 password and owns the returned allocation.
+pub fn encodePaste(allocator: std.mem.Allocator, location: KittyLocation, names: []const []const u8, password: *const [32]u8) KittyReadError![]u8 {
+    if (!std.unicode.utf8ValidateSlice(password)) return error.InvalidClipboardResponse;
+    var output = replies.Buffer.init(allocator);
+    defer output.deinit();
+    const request: KittyStart = .{ .kind = .read, .id = "", .valid = true, .location = location, .mime_types = ".", .paste_password = password };
+    try appendKittyResponse(&output, request, .OK, "", "");
+    try appendInventory(&output, request, names);
+    try appendKittyResponse(&output, request, .DONE, "", "");
+    return output.toOwnedSlice();
 }
 
 // Validate every representation before committing the FIFO head. Empty
@@ -500,17 +538,7 @@ pub fn appendKittyRead(output: *replies.Buffer, raw: []const u8, progress: ?cons
             const cursor = progress orelse return error.InvalidClipboardResponse;
             if (listing.names.len == 0 and !listing.last) return error.InvalidClipboardResponse;
             const next = try selectReadMime(request, cursor, ".", listing.last);
-            var bytes: [max_read_chunk]u8 = undefined;
-            var used: usize = 0;
-            for (listing.names) |name| {
-                if (name.len >= bytes.len - used or !validMimeName(name)) return error.InvalidClipboardResponse;
-                @memcpy(bytes[used..][0..name.len], name);
-                used += name.len;
-                bytes[used] = ' ';
-                used += 1;
-            }
-            if (used != 0) bytes[used - 1] = '\n';
-            try appendKittyResponse(output, request, .DATA, ".", bytes[0..used]);
+            try appendInventory(output, request, listing.names);
             return next;
         },
         .done => {

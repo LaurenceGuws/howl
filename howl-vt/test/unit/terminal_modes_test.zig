@@ -5162,3 +5162,29 @@ test "Kitty MIME paste mode request is not an advertisement of unsupported clipb
     try feed(&terminal, "\x1b G\x1b[?5522$p");
     try std.testing.expectEqualStrings("\x9b?5522;0$y", pendingOutput(&terminal));
 }
+
+test "Kitty paste reporting requires a consumer and each active mode has a fresh identity" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    terminal.setPasteEventConsumer(true);
+    try feed(&terminal, "\x1b[?5522$p\x1b[?2004;5522h\x1b[?5522$p\x1b[?5522s");
+    try std.testing.expectEqualStrings("\x1b[?5522;2$y\x1b[?5522;1$y", pendingOutput(&terminal));
+    const first = terminal.pasteEventGeneration().?;
+    try consumeReplies(&terminal);
+    try feed(&terminal, "\x1b[?5522h");
+    try std.testing.expectEqual(first, terminal.pasteEventGeneration().?);
+    try feed(&terminal, "\x1b[?5522l\x1b[?5522$p");
+    try std.testing.expect(terminal.pasteEventGeneration() == null);
+    try feed(&terminal, "\x1b[?5522r\x1b[?5522$p");
+    const restored = terminal.pasteEventGeneration().?;
+    try std.testing.expect(first != restored);
+    try std.testing.expectEqualStrings("\x1b[?5522;2$y\x1b[?5522;1$y", pendingOutput(&terminal));
+    try consumeReplies(&terminal);
+    terminal.hardReset();
+    try feed(&terminal, "\x1b[?5522$p\x1b[?5522h");
+    try std.testing.expect(restored != terminal.pasteEventGeneration().?);
+    terminal.setPasteEventConsumer(false);
+    try feed(&terminal, "\x1b[?5522$p");
+    try std.testing.expectEqualStrings("\x1b[?5522;2$y\x1b[?5522;0$y", pendingOutput(&terminal));
+    try std.testing.expect(terminal.pasteEventGeneration() == null);
+}

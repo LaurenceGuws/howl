@@ -39,6 +39,7 @@ pub const Destination = struct {
     worker: u64,
     epoch: u64,
     field: bool,
+    paste_event_generation: ?u64 = null,
 };
 
 const Read = struct {
