@@ -65,11 +65,17 @@ def validate(data, root):
     files = {}
     test_links = 0
 
+    def source_file(name, context):
+        require(text(name) and not Path(name).is_absolute(), f"{context}: expected relative path")
+        path = (root / name).resolve()
+        require(path.is_relative_to(root.resolve()) and path.is_file(),
+                f"{context}: missing or external source file {name}")
+        return path
+
     def tests(locations):
         nonlocal test_links
         for loc in locations:
-            path = (root / loc["file"]).resolve()
-            require(path.is_relative_to(root.resolve()), "test path outside repository")
+            path = source_file(loc["file"], "test")
             if path not in files:
                 files[path] = path.read_text()
             pattern = r'^\s*test\s+"' + re.escape(loc["test"]) + r'"\s*\{'
@@ -129,6 +135,13 @@ def validate(data, root):
             a = d["implementation_assessment"]
             require(a["status"] in {"MISSING", "PARTIAL", "FULL"},
                     f"{did}: unknown assessment status")
+            owners = a.get("owners")
+            require(isinstance(owners, list) and owners, f"{did}: missing assessment owners")
+            for owner in owners:
+                require(text(owner), f"{did}: invalid owner")
+                name, sep, symbol = owner.partition(":")
+                require(not sep or text(symbol), f"{did}: empty owner symbol")
+                source_file(name, did)
             tests(a.get("tests", []))
         decisions[did] = d
     for key, owners in active.items():
