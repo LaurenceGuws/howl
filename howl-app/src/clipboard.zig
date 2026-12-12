@@ -45,19 +45,19 @@ pub const Destination = struct {
 const Read = struct {
     id: clip.ReadId,
     origin: Origin,
-    destination: Destination,
+    target: union(enum) { local: Destination, kitty: broker.Ticket },
     storage: []u8,
     len: usize = 0,
 };
 
-/// Complete payload storage. Selection text is validated here; copy
-/// drops still require application MIME-specific admission before finish.
+/// A complete owned transfer. Local selection text is validated before
+/// delivery. Child MIME payloads remain opaque and drops require admission.
 pub const Completed = struct {
     storage: []u8,
     len: usize,
     drop: ?DragId = null,
 
-    /// Borrow the complete admitted text.
+    /// Borrow the complete admitted payload.
     pub fn bytes(self: Completed) []const u8 {
         return self.storage[0..self.len];
     }
@@ -204,7 +204,7 @@ fn Selection(comptime primary: bool) type {
             const storage = try allocator.alloc(u8, paste_limit);
             errdefer allocator.free(storage);
             const id = try self.owner.receiveDrop(drop, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
-            self.read = .{ .id = id, .origin = .{ .drop = drop }, .destination = destination, .storage = storage };
+            self.read = .{ .id = id, .origin = .{ .drop = drop }, .target = .{ .local = destination }, .storage = storage };
         }
 
         /// Retire exactly this drop, including its live pipe, without finish.
@@ -276,7 +276,30 @@ fn Selection(comptime primary: bool) type {
             const storage = try allocator.alloc(u8, paste_limit);
             errdefer allocator.free(storage);
             const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
-            self.read = .{ .id = id, .origin = .{ .selection = offer }, .destination = destination, .storage = storage };
+            self.read = .{ .id = id, .origin = .{ .selection = offer }, .target = .{ .local = destination }, .storage = storage };
+        }
+
+        /// Admit one approved opaque read against the offer observed at
+        /// consent. Missing types complete without a data packet.
+        pub fn beginKitty(self: *Self, ticket: broker.Ticket, approved: ?Offer, mime: []const u8, now: u64) !bool {
+            if (comptime primary) return error.ClipboardUnavailable;
+            if (self.read != null or try self.owner.pendingDrop() != null) return error.ReadLimit;
+            if (!std.meta.eql(try self.owner.selection(), approved)) return error.ClipboardSuperseded;
+            const offer = approved orelse return false;
+            var names: clip.Inventory = .{};
+            try self.owner.inventory(offer, &names);
+            if (!hasMime(&names, mime)) return false;
+            const storage = try allocator.alloc(u8, Terminal.kitty_snapshot_limit);
+            errdefer allocator.free(storage);
+            const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
+            self.read = .{ .id = id, .origin = .{ .selection = offer }, .target = .{ .kitty = ticket }, .storage = storage };
+            return true;
+        }
+
+        /// Pending child data is never a local paste or drop.
+        pub fn kittyTicket(self: *const Self) ?broker.Ticket {
+            const read = self.read orelse return null;
+            return if (read.target == .kitty) read.target.kitty else null;
         }
 
         /// Revoke the exact pending read before changing local input ownership.
@@ -295,10 +318,25 @@ fn Selection(comptime primary: bool) type {
         /// retargets a pipe, and incomplete bytes never escape.
         pub fn readTurn(self: *Self, destination: ?Destination, now: u64) !?Completed {
             const read = if (self.read) |*value| value else return null;
-            if (!std.meta.eql(destination, @as(?Destination, read.destination))) {
+            if (read.target != .local) return null;
+            if (!std.meta.eql(destination, @as(?Destination, read.target.local))) {
                 try self.cancel();
                 return null;
             }
+            const completed = try self.advanceRead(now) orelse return null;
+            errdefer completed.deinit();
+            if (completed.drop == null) try validate(completed.bytes());
+            return completed;
+        }
+
+        /// Only the exact consent holder can advance this opaque read.
+        pub fn kittyTurn(self: *Self, ticket: broker.Ticket, now: u64) !?Completed {
+            if (!std.meta.eql(self.kittyTicket(), @as(?broker.Ticket, ticket))) return error.StaleRead;
+            return self.advanceRead(now);
+        }
+
+        fn advanceRead(self: *Self, now: u64) !?Completed {
+            const read = &self.read.?;
             if (read.origin == .selection) {
                 const current = self.owner.selection() catch |failure| {
                     try self.cancel();
@@ -339,8 +377,6 @@ fn Selection(comptime primary: bool) type {
                 .complete => {
                     const completed: Completed = .{ .storage = read.storage, .len = read.len, .drop = if (read.origin == .drop) read.origin.drop else null };
                     self.read = null;
-                    errdefer completed.deinit();
-                    if (completed.drop == null) try validate(completed.bytes());
                     return completed;
                 },
                 else => {},

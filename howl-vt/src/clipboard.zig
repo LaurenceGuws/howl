@@ -131,7 +131,8 @@ pub const KittyReadReply = union(enum) {
 };
 /// An invalid caller response cannot change the admitted stream.
 pub const KittyReadError = replies.AppendError || error{InvalidClipboardResponse};
-const max_read_chunk = 4096;
+/// Originating protocol bound before Base64 encoding.
+pub const max_read_chunk = 4096;
 const mime_whitespace = " \t\r\n\x0b\x0c";
 const KittyOperation = enum { read, write };
 const KittyStatus = enum { OK, DATA, DONE, ENOSYS, EPERM, EBUSY, EINVAL, EIO, EFBIG };
@@ -294,7 +295,8 @@ fn readCanFinish(request: KittyStart, cursor: consequences.KittyReadCursor) bool
     return true;
 }
 
-fn validMimeName(name: []const u8) bool {
+/// True for a single non-inventory MIME token without separators.
+pub fn validMimeName(name: []const u8) bool {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or !std.unicode.utf8ValidateSlice(name)) return false;
     for (name) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return false;

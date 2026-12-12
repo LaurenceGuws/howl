@@ -5016,3 +5016,56 @@ test "Kitty period inventory reply admits all three packets atomically or retain
     try terminal.replyKittyClipboardInventory(terminal.consequenceHead().?.id(), &.{});
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=meta\x1b\\\x1b]5522;type=read:status=DATA:id=meta:mime=Lg==\x1b\\\x1b]5522;type=read:status=DONE:id=meta\x1b\\", terminal.replyBytes());
 }
+
+test "Kitty single MIME snapshot rolls back every packet before retry and rejects other requests" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    const start = "\x1b]5522;type=read:id=a/b;YQ==\x07";
+    const expected = "\x1b]5522;type=read:status=OK:id=ab\x1b\\\x1b]5522;type=read:status=DATA:id=ab:mime=YQ==;AP8=\x1b\\\x1b]5522;type=read:status=DONE:id=ab\x1b\\";
+    try feed(&terminal, start);
+    const id = terminal.consequenceHead().?.id();
+    const fill = try reply_fill.fill(&terminal, std.testing.allocator, expected_reply_bytes - expected.len + 1, false);
+    defer std.testing.allocator.free(fill);
+    const sequence = terminal.semanticSequence();
+    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardPayload(id, "a", "\x00\xff"));
+    try std.testing.expectEqualStrings(fill, terminal.replyBytes());
+    try std.testing.expectEqual(sequence, terminal.semanticSequence());
+    try std.testing.expectEqual(id, terminal.consequenceHead().?.id());
+    try consumeReplies(&terminal);
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(id, "b", "bad"));
+    const excess: [Terminal.kitty_snapshot_limit + 1]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(id, "a", &excess));
+    try std.testing.expectEqualStrings("", terminal.replyBytes());
+    try terminal.replyKittyClipboardPayload(id, "a", "\x00\xff");
+    try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+    try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardPayload(id, "a", ""));
+    try consumeReplies(&terminal);
+    try feed(&terminal, start);
+    try terminal.replyKittyClipboardPayload(terminal.consequenceHead().?.id(), "a", "");
+    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=ab\x1b\\\x1b]5522;type=read:status=DONE:id=ab\x1b\\", terminal.replyBytes());
+    try consumeReplies(&terminal);
+    for ([_][]const u8{ "type=read;Lg==", "type=read;YSBi", "type=read:loc=primary;YQ==" }) |raw| {
+        try feed(&terminal, "\x1b]5522;");
+        try feed(&terminal, raw);
+        try feed(&terminal, "\x07");
+        const next = terminal.consequenceHead().?.id();
+        try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(next, "a", "bad"));
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+        try terminal.declineKittyClipboard(next);
+        try consumeReplies(&terminal);
+    }
+}
+
+test "Kitty maximum atomic payload fits with a near maximum routing id and three padded chunks" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    const routing: [8100]u8 = @splat('x');
+    try feed(&terminal, "\x1b]5522;type=read:id=" ++ routing ++ ";YQ==\x07");
+    const data: [12288]u8 = @splat(0xff);
+    try terminal.replyKittyClipboardPayload(terminal.consequenceHead().?.id(), "a", &data);
+    const response = terminal.replyBytes();
+    try std.testing.expectEqual(5, std.mem.count(u8, response, &routing));
+    try std.testing.expectEqual(3, std.mem.count(u8, response, "status=DATA"));
+    try std.testing.expectEqual(3, std.mem.count(u8, response, "/w==\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, response, "status=DONE:id=" ++ routing ++ "\x1b\\"));
+}

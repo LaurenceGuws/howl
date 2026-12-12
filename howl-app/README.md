@@ -453,7 +453,14 @@ contention returns EBUSY. DONE acknowledges local queue admission.
 Text copy still caps each offer at 1 MiB and primary retains at most
 4 MiB. Focused period-only queries copy MIME names without fetching
 payloads. Oversized inventories return EBUSY without granting authority.
-Terminal payload reads and primary-channel Kitty writes remain refused.
+A focused terminal can request one exact ordinary MIME type (up to 255
+bytes) with OSC 5522. Allow once authorizes that request and offer only.
+Program names and passwords grant no access. Howl reads at most 12 KiB
+of opaque data, with a 1 s idle and 5 s total transfer deadline. It queues
+the complete reply at once. An empty or absent type yields OK and DONE.
+Overflow or a stalled transfer yields EBUSY. Denial, lost focus, expiry
+or a replaced offer before admission yields EPERM. Mixed or multiple
+types, the transport marker and primary-channel Kitty payloads are refused.
 Legacy OSC 52 text writes require a focused worker and a live input ticket.
 The empty selector, c and s target the clipboard. The p selector targets
 primary. A refused write cannot wait for another input event. Howl

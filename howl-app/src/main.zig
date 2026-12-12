@@ -330,7 +330,7 @@ pub const App = struct {
     clipboard_candidate: ?clipboard_ui.Consent = null,
     clipboard_configures: u64 = 0,
     clipboard_scale: u32 = 0,
-    clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger } = null,
+    clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger, offer: ?selection_clipboard.Offer } = null,
     settings_scroll_offset: f32 = 0,
     settings_scroll_grab: ?f32 = null,
     color_drag: ?u8 = null,
@@ -387,6 +387,32 @@ pub const App = struct {
         const clipboard = if (self.clipboard) |*value| value else return .unavailable;
         return clipboard.inventory();
     }
+    /// Begin at most one receive for this release. The provider cannot
+    /// choose a later offer or replace an ongoing paste.
+    pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, mime: []const u8) !bool {
+        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
+        if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
+        try self.display.input.checkDataTrigger(.clipboard, approval.trigger);
+        return clipboard.beginKitty(ticket, approval.offer, mime, self.now);
+    }
+
+    fn kittyReadTurn(self: *App, clipboard: *selection_clipboard.Clipboard) void {
+        const ticket = clipboard.kittyTicket() orelse return;
+        const broker = self.broker.?;
+        if (!broker.receiving(ticket, self.clipboardNow())) {
+            clipboard.cancel() catch |failure| self.report(failure);
+            return;
+        }
+        const completed = clipboard.kittyTurn(ticket, self.now) catch {
+            clipboard.cancel() catch |failure| self.report(failure);
+            if (broker.recordRead(ticket, null, self.clipboardNow())) clipboard_ui.wakeClipboardWorkers(self);
+            return;
+        } orelse return;
+        defer completed.deinit();
+        if (broker.recordRead(ticket, completed.bytes(), self.clipboardNow())) clipboard_ui.wakeClipboardWorkers(self);
+    }
+
     /// Publish using only the real release ticket of this exact consent.
     pub fn clipboardPublish(self: *App, ticket: clipboard_broker.Ticket, data: *VT.KittyWriteData) VT.KittyWriteStatus {
         const clipboard = if (self.clipboard) |*value| value else return .ENOSYS;
@@ -398,7 +424,8 @@ pub const App = struct {
     pub fn admitClipboardApproval(self: *App, ticket: clipboard_broker.Ticket) bool {
         const trigger = self.clipboard_trigger orelse return false;
         self.display.input.checkDataTrigger(.clipboard, trigger) catch return false;
-        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger };
+        if (self.clipboard_selection != .known) return false;
+        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger, .offer = self.clipboard_selection.known };
         return true;
     }
     /// Retire transport authority independently of the broker's copied payload.
@@ -839,7 +866,12 @@ pub const App = struct {
 
     fn cancelClipboardRead(self: *App) void {
         self.drop_choice = null;
-        if (self.clipboard) |*clipboard| clipboard.cancel() catch |failure| self.report(failure);
+        if (self.clipboard) |*clipboard| {
+            if (clipboard.kittyTicket()) |ticket| {
+                if (self.broker.?.receiving(ticket, self.clipboardNow())) self.clipboardSuperseded();
+            }
+            clipboard.cancel() catch |failure| self.report(failure);
+        }
         if (self.primary) |*primary| primary.cancel() catch |failure| self.report(failure);
     }
 
@@ -889,6 +921,7 @@ pub const App = struct {
         if (self.clipboard != null) {
             self.observeClipboard();
             clipboard_ui.turn(self);
+            self.kittyReadTurn(&self.clipboard.?);
             if (self.clipboard_approval) |approved| {
                 if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
             }
@@ -2189,6 +2222,7 @@ pub fn main(initial: std.process.Init) !void {
     defer presentation.deinit(surface);
     const renderer = presentation.renderer;
     var broker = clipboard_broker.Broker.initFocusedWrites(init.io);
+    broker.payload_reads = true;
     defer broker.deinit();
     var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
     defer app.deinit();

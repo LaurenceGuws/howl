@@ -9126,18 +9126,58 @@ pub const Terminal = struct {
     /// Atomically answer a period-only inventory query with one bounded
     /// metadata packet. No partial read cursor or reply survives rejection.
     pub fn replyKittyClipboardInventory(self: *Terminal, generation: u64, names: []const []const u8) KittyReadReplyError!void {
+        return self.replyKittySnapshot(generation, .{ .inventory = names });
+    }
+
+    /// Three DATA chunks plus OK and DONE fit the 64 KiB queue even
+    /// when every packet repeats a maximal 8 KiB request identity.
+    pub const kitty_snapshot_limit = 3 * clipboard_mod.max_read_chunk;
+
+    /// Admit one caller-approved ordinary MIME response as a unit. An
+    /// absent or empty representation sends OK and DONE without DATA.
+    pub fn replyKittyClipboardPayload(self: *Terminal, generation: u64, mime: []const u8, bytes: []const u8) KittyReadReplyError!void {
+        return self.replyKittySnapshot(generation, .{ .payload = .{ .mime = mime, .bytes = bytes } });
+    }
+
+    const KittySnapshot = union(enum) {
+        inventory: []const []const u8,
+        payload: struct { mime: []const u8, bytes: []const u8 },
+    };
+
+    fn replyKittySnapshot(self: *Terminal, generation: u64, snapshot: KittySnapshot) KittyReadReplyError!void {
         self.requireNoPreparedResize();
         const request = try self.kittyClipboardHead(generation);
         if (request.read_started) return error.InvalidClipboardResponse;
         var scratch: KittyReadScratch = undefined;
         const read = clipboard_mod.inspectKittyRead(request.payload, &scratch) orelse return error.InvalidClipboardResponse;
-        if (!std.mem.eql(u8, read.mime_types, ".")) return error.InvalidClipboardResponse;
+        switch (snapshot) {
+            .inventory => if (!std.mem.eql(u8, read.mime_types, ".")) return error.InvalidClipboardResponse,
+            .payload => |value| {
+                if (read.location != .clipboard or value.bytes.len > kitty_snapshot_limit or
+                    !std.mem.eql(u8, read.mime_types, value.mime) or !clipboard_mod.validMimeName(value.mime))
+                    return error.InvalidClipboardResponse;
+            },
+        }
         const output = &self.reply_buffer;
         const before = output.len();
         errdefer output.truncate(before);
-        const cursor = (try clipboard_mod.appendKittyRead(output, request.payload, null, .{ .begin = read.location })).?;
-        const listed = (try clipboard_mod.appendKittyRead(output, request.payload, cursor, .{ .list = .{ .names = names, .last = true } })).?;
-        const done = try clipboard_mod.appendKittyRead(output, request.payload, listed, .done);
+        var cursor = (try clipboard_mod.appendKittyRead(output, request.payload, null, .{ .begin = read.location })).?;
+        switch (snapshot) {
+            .inventory => |names| cursor = (try clipboard_mod.appendKittyRead(output, request.payload, cursor, .{ .list = .{ .names = names, .last = true } })).?,
+            .payload => |value| {
+                var rest = value.bytes;
+                while (rest.len != 0) {
+                    const n = @min(rest.len, clipboard_mod.max_read_chunk);
+                    cursor = (try clipboard_mod.appendKittyRead(output, request.payload, cursor, .{ .data = .{
+                        .mime = value.mime,
+                        .bytes = rest[0..n],
+                        .last = n == rest.len,
+                    } })).?;
+                    rest = rest[n..];
+                }
+            },
+        }
+        const done = try clipboard_mod.appendKittyRead(output, request.payload, cursor, .done);
         std.debug.assert(done == null);
         self.consequences.consumeHead(generation) catch return error.StaleClipboardRequest;
         advanceIdentity(&self.semantic_sequence);

@@ -102,6 +102,16 @@ pub fn turn(self: *Host) void {
         .prompt => |value| {
             if (prompt(self) != null) admitPrompt(self, value) else reset(self);
         },
+        .read => |ticket| {
+            reset(self);
+            const mime = broker.takeRead(ticket, self.clipboardNow()) orelse return;
+            defer self.retireClipboardApproval();
+            const started = self.beginKittyRead(ticket, mime.name()) catch {
+                if (broker.recordRead(ticket, null, self.clipboardNow())) wakeClipboardWorkers(self);
+                return;
+            };
+            if (!started and broker.recordRead(ticket, "", self.clipboardNow())) wakeClipboardWorkers(self);
+        },
         .inventory => |ticket| {
             reset(self);
             if (!broker.takeInventory(ticket, self.clipboardNow())) return;
@@ -197,11 +207,11 @@ pub fn draw(self: *Host, sink: *Chrome) !?Consent {
     try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = box.width - 2, .height = box.height - 2 }, colors.title, chrome.Geometry.chip_radius - 1);
     const inner = box.x + 14;
     const line_width = box.width - 28;
-    try sink.plainLabel("Allow one clipboard write?", .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
+    try sink.plainLabel(if (prompt_value.reading) "Allow one clipboard read?" else "Allow one clipboard write?", .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
     var identity: [96]u8 = undefined;
     const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · ordinary clipboard", .{ self.workspace.active + 1, self.tab().tree.active + 1 });
     try sink.menuLabel(label, .{ .x = inner, .y = box.y + 38, .width = line_width, .height = 24 }, inner, colors.muted);
-    try sink.menuLabel("This terminal may replace the clipboard once.", .{ .x = inner, .y = box.y + 65, .width = line_width, .height = 24 }, inner, colors.text);
+    try sink.menuLabel(if (prompt_value.reading) "Send clipboard data to this terminal once." else "This terminal may replace the clipboard once.", .{ .x = inner, .y = box.y + 65, .width = line_width, .height = 24 }, inner, colors.text);
     try Paint.drawSettingsControl(self, sink, buttons.allow, false);
     try sink.plainLabel("Allow once", buttons.allow, buttons.allow.x + 10);
     try Paint.drawSettingsControl(self, sink, buttons.deny, true);
