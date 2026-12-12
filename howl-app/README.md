@@ -453,14 +453,18 @@ contention returns EBUSY. DONE acknowledges local queue admission.
 Text copy still caps each offer at 1 MiB and primary retains at most
 4 MiB. Focused period-only queries copy MIME names without fetching
 payloads. Oversized inventories return EBUSY without granting authority.
-A focused terminal can request one exact ordinary MIME type (up to 255
-bytes) with OSC 5522. Allow once authorizes that request and offer only.
-Program names and passwords grant no access. Howl reads at most 12 KiB
-of opaque data, with a 1 s idle and 5 s total transfer deadline. It queues
-the complete reply at once. An empty or absent type yields OK and DONE.
-Overflow or a stalled transfer yields EBUSY. Denial, lost focus, expiry
-or a replaced offer before admission yields EPERM. Mixed or multiple
-types, the transport marker and primary-channel Kitty payloads are refused.
+A focused terminal can request up to 256 distinct ordinary clipboard
+formats with OSC 5522. Each name is limited to 255 bytes, with 4096 bytes
+total including one separator per name. Allow once covers the displayed
+format count for that exact request and offer. Program names and passwords
+grant no access. Howl reads in request order and skips missing and empty
+types. All formats share 12 KiB of opaque data and a 5 s deadline. Each
+pipe also has a 1 s idle limit. The complete response enters the queue
+together. If the worst-case reply would exceed 64 KiB, Howl returns EBUSY
+before prompting. Overflow or a stalled transfer also yields EBUSY.
+Denial, lost focus, expiry or a replaced offer before admission yields
+EPERM. Duplicate names, a period mixed with formats, the transport marker
+and primary-channel Kitty payloads are refused.
 Legacy OSC 52 text writes require a focused worker and a live input ticket.
 The empty selector, c and s target the clipboard. The p selector targets
 primary. A refused write cannot wait for another input event. Howl

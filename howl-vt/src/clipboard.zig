@@ -117,7 +117,41 @@ pub const KittyReadScratch = [consequences.retained_packet_bytes_max]u8;
 pub const KittyReadRequest = struct {
     location: KittyLocation,
     mime_types: []const u8,
+    routing_bytes: usize,
+
+    /// The same separators apply to consent, responses and streaming.
+    pub fn names(self: KittyReadRequest) std.mem.TokenIterator(u8, .any) {
+        return std.mem.tokenizeAny(u8, self.mime_types, mime_whitespace);
+    }
+
+    /// Reserve for one DATA per requested type plus at most two extra
+    /// chunks anywhere in the aggregate. Each repeats the original route.
+    pub fn fitsSnapshot(self: KittyReadRequest) bool {
+        if (self.routing_bytes > consequences.retained_packet_bytes_max or self.mime_types.len > consequences.retained_packet_bytes_max) return false;
+        const encoder = std.base64.standard.Encoder;
+        var types = self.names();
+        const extra = snapshot_limit / max_read_chunk - 1;
+        var packets: usize = extra;
+        var longest: usize = 0;
+        var metadata: usize = 0;
+        while (types.next()) |name| {
+            const encoded = encoder.calcSize(name.len);
+            longest = @max(longest, encoded);
+            metadata += encoded;
+            packets += 1;
+        }
+        metadata += longest * extra;
+        // Seven-bit OSC/ST, longest fixed header, unfiltered id and
+        // up to one extra Base64 quartet per independently padded chunk.
+        const header = "\x1b]5522;type=read:status=DATA:id=:mime=;\x1b\\".len + self.routing_bytes;
+        return (packets + 2) * header + metadata + encoder.calcSize(snapshot_limit) + packets * 4 <= replies.max_bytes;
+    }
 };
+
+/// One caller-owned result for each requested type in order.
+pub const Representation = struct { mime: []const u8, bytes: []const u8 };
+/// Aggregate decoded limit for one atomically queued read response.
+pub const snapshot_limit = 3 * max_read_chunk;
 /// One atomic response step. Caller owns all data and retries only the
 /// step rejected by reply pressure or allocation failure.
 pub const KittyReadReply = union(enum) {
@@ -132,7 +166,7 @@ pub const KittyReadReply = union(enum) {
 /// An invalid caller response cannot change the admitted stream.
 pub const KittyReadError = replies.AppendError || error{InvalidClipboardResponse};
 /// Originating protocol bound before Base64 encoding.
-pub const max_read_chunk = 4096;
+const max_read_chunk = 4096;
 const mime_whitespace = " \t\r\n\x0b\x0c";
 const KittyOperation = enum { read, write };
 const KittyStatus = enum { OK, DATA, DONE, ENOSYS, EPERM, EBUSY, EINVAL, EIO, EFBIG };
@@ -218,7 +252,11 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
 pub fn inspectKittyRead(raw: []const u8, scratch: *KittyReadScratch) ?KittyReadRequest {
     const request = kittyStart(raw, scratch) orelse return null;
     if (request.kind != .read or !request.valid) return null;
-    return .{ .location = request.location, .mime_types = request.mime_types };
+    return readRequest(request);
+}
+
+fn readRequest(request: KittyStart) KittyReadRequest {
+    return .{ .location = request.location, .mime_types = request.mime_types, .routing_bytes = request.id.len };
 }
 
 // Serialize the response through one bounded owner for both positive and
@@ -258,7 +296,36 @@ fn appendKittyResponse(output: *replies.Buffer, request: KittyStart, status: Kit
     try output.appendString(.kitty, .osc, response[0..end]);
 }
 
-/// Serializes the caller's refusal of an OSC 5522 packet. No clipboard
+//// Caller owns rollback if any step fails. Parse once even for many
+/// representations. An empty entry denotes a missing or empty type.
+pub fn appendSnapshot(output: *replies.Buffer, raw: []const u8, items: []const Representation) KittyReadError!void {
+    var scratch: KittyReadScratch = undefined;
+    const request = kittyStart(raw, &scratch) orelse return error.InvalidClipboardResponse;
+    if (!request.valid or request.kind != .read or request.location != .clipboard) return error.InvalidClipboardResponse;
+    const read = readRequest(request);
+    if (!read.fitsSnapshot()) return error.InvalidClipboardResponse;
+    var types = read.names();
+    var remaining: usize = snapshot_limit;
+    for (items) |item| {
+        const name = types.next() orelse return error.InvalidClipboardResponse;
+        if (!std.mem.eql(u8, name, item.mime) or !validMimeName(name) or item.bytes.len > remaining) return error.InvalidClipboardResponse;
+        remaining -= item.bytes.len;
+    }
+    if (types.next() != null) return error.InvalidClipboardResponse;
+
+    try appendKittyResponse(output, request, .OK, "", "");
+    for (items) |item| {
+        var rest = item.bytes;
+        while (rest.len != 0) {
+            const n = @min(rest.len, max_read_chunk);
+            try appendKittyResponse(output, request, .DATA, item.mime, rest[0..n]);
+            rest = rest[n..];
+        }
+    }
+    try appendKittyResponse(output, request, .DONE, "", "");
+}
+
+// Serializes the caller's refusal of an OSC 5522 packet. No clipboard
 /// data, permission token, or host action is accepted. Invalid reads and
 /// unassociated write continuations are silent; valid starts receive EPERM.
 /// The original packet is bounded by the canonical consequence owner.
@@ -296,7 +363,7 @@ fn readCanFinish(request: KittyStart, cursor: consequences.KittyReadCursor) bool
 }
 
 /// True for a single non-inventory MIME token without separators.
-pub fn validMimeName(name: []const u8) bool {
+fn validMimeName(name: []const u8) bool {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or !std.unicode.utf8ValidateSlice(name)) return false;
     for (name) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return false;

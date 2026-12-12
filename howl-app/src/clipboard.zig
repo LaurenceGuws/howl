@@ -45,9 +45,16 @@ pub const Destination = struct {
 const Read = struct {
     id: clip.ReadId,
     origin: Origin,
-    target: union(enum) { local: Destination, kitty: broker.Ticket },
+    target: union(enum) { local: Destination, kitty: *broker.Batch },
     storage: []u8,
     len: usize = 0,
+
+    fn discard(self: Read) void {
+        switch (self.target) {
+            .local => allocator.free(self.storage),
+            .kitty => |batch| batch.destroy(),
+        }
+    }
 };
 
 /// A complete owned transfer. Local selection text is validated before
@@ -213,7 +220,7 @@ fn Selection(comptime primary: bool) type {
             try self.owner.discardDrop(drop);
             if (self.read) |read| {
                 if (read.origin == .drop and std.meta.eql(read.origin.drop, drop)) {
-                    allocator.free(read.storage);
+                    read.discard();
                     self.read = null;
                 }
             }
@@ -279,27 +286,46 @@ fn Selection(comptime primary: bool) type {
             self.read = .{ .id = id, .origin = .{ .selection = offer }, .target = .{ .local = destination }, .storage = storage };
         }
 
-        /// Admit one approved opaque read against the offer observed at
-        /// consent. Missing types complete without a data packet.
-        pub fn beginKitty(self: *Self, ticket: broker.Ticket, approved: ?Offer, mime: []const u8, now: u64) !bool {
+        /// One consent, one exact offer and one deadline across the list.
+        /// Synchronous completion means no representation was available.
+        pub fn beginKitty(self: *Self, ticket: broker.Ticket, approved: ?Offer, requested: broker.Inventory, now: u64) !?*broker.Batch {
             if (comptime primary) return error.ClipboardUnavailable;
             if (self.read != null or try self.owner.pendingDrop() != null) return error.ReadLimit;
             if (!std.meta.eql(try self.owner.selection(), approved)) return error.ClipboardSuperseded;
-            const offer = approved orelse return false;
-            var names: clip.Inventory = .{};
-            try self.owner.inventory(offer, &names);
-            if (!hasMime(&names, mime)) return false;
-            const storage = try allocator.alloc(u8, Terminal.kitty_snapshot_limit);
-            errdefer allocator.free(storage);
-            const id = try self.owner.receive(offer, mime, now, .{ .max_bytes = storage.len, .deadline_ns = now +| total_ns, .idle_ns = idle_ns });
-            self.read = .{ .id = id, .origin = .{ .selection = offer }, .target = .{ .kitty = ticket }, .storage = storage };
-            return true;
+            const batch = try broker.Batch.create(allocator, ticket, requested, now +| total_ns);
+            errdefer batch.destroy();
+            return self.nextKitty(batch, approved, 0, now);
+        }
+
+        fn nextKitty(self: *Self, batch: *broker.Batch, offer: ?Offer, used: usize, now: u64) !?*broker.Batch {
+            while (batch.current()) |mime| {
+                const selected = offer orelse {
+                    batch.finish(used);
+                    continue;
+                };
+                // Platform checks both the original occurrence and MIME.
+                // Even a zero remaining cap must distinguish EOF from overflow.
+                const id = self.owner.receive(selected, mime, now, .{
+                    .max_bytes = batch.data.len - used,
+                    .deadline_ns = batch.deadline_ns,
+                    .idle_ns = idle_ns,
+                }) catch |failure| switch (failure) {
+                    error.MimeUnavailable => {
+                        batch.finish(used);
+                        continue;
+                    },
+                    else => return failure,
+                };
+                self.read = .{ .id = id, .origin = .{ .selection = selected }, .target = .{ .kitty = batch }, .storage = &batch.data, .len = used };
+                return null;
+            }
+            return batch;
         }
 
         /// Pending child data is never a local paste or drop.
         pub fn kittyTicket(self: *const Self) ?broker.Ticket {
             const read = self.read orelse return null;
-            return if (read.target == .kitty) read.target.kitty else null;
+            return if (read.target == .kitty) read.target.kitty.ticket else null;
         }
 
         /// Revoke the exact pending read before changing local input ownership.
@@ -309,7 +335,7 @@ fn Selection(comptime primary: bool) type {
                     if (read.origin == .drop) return self.discardDrop(read.origin.drop);
                 }
                 try self.owner.cancel(read.id);
-                allocator.free(read.storage);
+                read.discard();
                 self.read = null;
             }
         }
@@ -323,19 +349,28 @@ fn Selection(comptime primary: bool) type {
                 try self.cancel();
                 return null;
             }
-            const completed = try self.advanceRead(now) orelse return null;
+            if (!try self.advanceRead(now)) return null;
+            const completed: Completed = .{ .storage = read.storage, .len = read.len, .drop = if (read.origin == .drop) read.origin.drop else null };
+            self.read = null;
             errdefer completed.deinit();
             if (completed.drop == null) try validate(completed.bytes());
             return completed;
         }
 
         /// Only the exact consent holder can advance this opaque read.
-        pub fn kittyTurn(self: *Self, ticket: broker.Ticket, now: u64) !?Completed {
+        pub fn kittyTurn(self: *Self, ticket: broker.Ticket, now: u64) !?*broker.Batch {
             if (!std.meta.eql(self.kittyTicket(), @as(?broker.Ticket, ticket))) return error.StaleRead;
-            return self.advanceRead(now);
+            if (!try self.advanceRead(now)) return null;
+            const read = self.read.?;
+            self.read = null;
+            const batch = read.target.kitty;
+            errdefer batch.destroy();
+            batch.finish(read.len);
+            return self.nextKitty(batch, read.origin.selection, read.len, now);
         }
 
-        fn advanceRead(self: *Self, now: u64) !?Completed {
+        // On EOF the caller takes the storage before starting any next job.
+        fn advanceRead(self: *Self, now: u64) !bool {
             const read = &self.read.?;
             if (read.origin == .selection) {
                 const current = self.owner.selection() catch |failure| {
@@ -367,21 +402,17 @@ fn Selection(comptime primary: bool) type {
                             return failure;
                         }
                     }
-                    allocator.free(read.storage);
+                    read.discard();
                     self.read = null;
                 }
                 return failure;
             };
             switch (progress) {
                 .bytes => |count| read.len += count,
-                .complete => {
-                    const completed: Completed = .{ .storage = read.storage, .len = read.len, .drop = if (read.origin == .drop) read.origin.drop else null };
-                    self.read = null;
-                    return completed;
-                },
+                .complete => return true,
                 else => {},
             }
-            return null;
+            return false;
         }
 
         /// Service each admitted outgoing transfer once per application turn.

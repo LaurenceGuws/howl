@@ -12720,7 +12720,13 @@ specifications:
         test: Kitty read consent is single use and revocable through final atomic admission
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: Kitty payload opt-in excludes multiple types, surrounding whitespace, markers and primary
+        test: Kitty payload opt-in excludes duplicate types, surrounding whitespace, markers and primary
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: Kitty one consent covers exact ordered formats and discards incomplete or wrong batches
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: Kitty repeated routing overhead refuses impossible snapshots before prompting
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
@@ -13293,6 +13299,9 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: Kitty read allocation failure preserves the request and revocation erases the snapshot
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty batch preserves order across absent types and rolls back a blocked final packet
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
@@ -42450,7 +42459,7 @@ reconciliation:
       with safe routing id, no host clipboard result, FIFO identity and allocation/reply failure recovery, 7-bit status
       framing, ordered host boundary, unsupported DECRPM and ordinary DEC2004 fallback.
     boundary: Covers fallback refusal and detection. The selected host handles ordinary writes, focused inventory
-      and a single approved payload type under separate decisions.
+      and approved payload requests under separate decisions.
     not_full_because: The full exchange and positive paste detection remain open.
   applies_to:
     clauses:
@@ -42937,22 +42946,26 @@ reconciliation:
     scope: Selected solicited bare period inventory only; no actual clipboard contents or positive capability grant.
 - id: kitty-clipboard-focused-payload-read
   status: resolved-by-scoped-source-selection
-  decision_rule: single-approved-ordinary-representation-and-atomic-reply
+  decision_rule: one-approved-ordinary-request-and-atomic-reply
   operator_alignment: Continued OSC 5522 coverage on 2026-12-12. The request and byte limits are local implementation choices.
   accepted_interpretation:
-    effect: Require a fresh, displayed Allow once gesture for one exact ordinary clipboard type up to 255 bytes.
-      Bind consent to the focused pane occurrence, reset epoch, request head and observed offer. A program name or
-      password grants no authority. Reject multiple types, mixed lists, surrounding whitespace, the transport marker
-      and primary payloads. The bare period keeps its separate metadata policy. Start at most one transfer after
-      approval. Bound it to 12288 opaque bytes, one second idle and five seconds total. Queue OK, up to three
-      padded DATA packets and DONE together. Omit DATA for an absent or empty type. Temporary failure, overflow
-      or timeout yields opening EBUSY. Denial, focus loss, expiry or observed replacement before admission yields
-      EPERM. Retain a complete snapshot across allocation or reply pressure and erase the broker copy on release
-      or revocation. A retired owner cannot transfer authority to its successor.
+    effect: Require a fresh, displayed Allow once gesture for the exact ordered request. Show the number of
+      requested formats. Bind consent to the focused pane occurrence, reset epoch, FIFO head and observed offer.
+      A program name or password grants no authority. Accept up to 256 distinct ordinary names of at most 255
+      bytes and at most 4096 bytes with one separator per name. Reject duplicates, mixed period lists, surrounding
+      whitespace, the transport marker and primary payloads. The bare period keeps its separate metadata policy.
+      Before prompting, reserve for worst-case framing against the 64 KiB queue. After approval, receive each
+      offered type once in order, one pipe at a time. All formats share 12288 opaque bytes and five seconds total.
+      A pipe may idle for at most one second. Queue OK, individually padded DATA chunks up to 4096 decoded bytes
+      each and DONE together. Omit DATA for absent or empty formats. Return opening EBUSY for excess wire budget,
+      temporary failure, overflow or timeout. Denial, focus loss, expiry or observed replacement before admission
+      yields EPERM. Retain the complete batch across allocation or reply pressure. Erase it on release or revocation.
+      Reset revokes authority even while the denial is blocked. A retired owner cannot authorize a successor.
   selects:
     kitty.clipboard.focused-payload-read: effect
-  reason: Three 4096-byte chunks plus two control packets fit the 64 KiB reply queue even with a repeated
-    eight KiB request envelope. Atomic admission keeps a failed transfer from exposing a prefix.
+  reason: At most one initial packet per requested type plus two extra chunks fit the aggregate payload limit.
+    Budget a repeated route, MIME field and independent padding per packet. Atomic admission prevents a failed
+    later representation from exposing any earlier bytes.
   evidence_basis: Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 docs/clipboard.rst SHA256
     a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9 lines50-102 and kitty/clipboard.py650-682
     for permission, routing, opening statuses, skipped unavailable representations and binary framing.
@@ -42960,15 +42973,17 @@ reconciliation:
   implementation_policy: targeted
   implementation_assessment:
     as_of: '2026-12-12'
-    scope: Focused Wattle host reading one approved ordinary representation
+    scope: Focused Wattle host reading an approved list from one ordinary offer
     intent: target
     status: PARTIAL
     owners:
     - howl-vt/src/terminal.zig:replyKittyClipboardPayload
-    - howl-vt/src/clipboard.zig:appendKittyRead
+    - howl-vt/src/clipboard.zig:appendSnapshot
+    - howl-vt/src/clipboard.zig:fitsSnapshot
     - howl-app/src/clipboard_broker.zig:recordRead
     - howl-app/src/clipboard_ui.zig:turn
     - howl-app/src/clipboard.zig:beginKitty
+    - howl-app/src/clipboard.zig:nextKitty
     - howl-app/src/main.zig:kittyReadTurn
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -42987,7 +43002,16 @@ reconciliation:
       test: Kitty read allocation failure preserves the request and revocation erases the snapshot
       relation: protocol-family
     - file: howl-app/src/clipboard_broker.zig
-      test: Kitty payload opt-in excludes multiple types, surrounding whitespace, markers and primary
+      test: Kitty payload opt-in excludes duplicate types, surrounding whitespace, markers and primary
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty one consent covers exact ordered formats and discards incomplete or wrong batches
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty repeated routing overhead refuses impossible snapshots before prompting
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty batch preserves order across absent types and rolls back a blocked final packet
       relation: protocol-family
     verified_subset: VT and broker tests cover rollback, near-maximum routing, single-use consent, immutable
       retry, allocation failure, erasure, reset, expiry and retirement. Private KWin with an independent SDL
@@ -42995,8 +43019,13 @@ reconciliation:
       byte cases matched exact replies followed by DSR. A 12289-byte offer and an idle producer returned EBUSY.
       Denial, unanswered prompt expiry, mid-transfer focus loss and replacement returned EPERM without DATA.
       A fresh request after expiry succeeded. Background, mixed, marker and primary requests were refused.
-    boundary: One synthetic provider on private Wayland. No physical selection or persistent grant.
-    not_full_because: Multiple representations, larger streams, primary payloads and positive paste detection remain open.
+      Multi-format trials exercised 256 names, reordered formats, missing and empty types, and duplicate refusal.
+      A 4097 plus 8191 byte pair succeeded. One additional byte failed atomically. After a full first format an
+      empty second succeeded and a one-byte second failed. A delayed second format was revoked on focus loss or
+      replacement. With ten formats delayed 730 ms each, the shared deadline stopped the seventh receive with
+      EBUSY and a fresh request recovered.
+    boundary: Synthetic private Wayland selections only. No persistent grant or external delivery acknowledgement.
+    not_full_because: Larger streams, primary payloads and positive paste detection remain open.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43005,5 +43034,5 @@ reconciliation:
     - kitty_clipboard.mux-id
     - kitty_clipboard.password
     - kitty_clipboard.base64-admission
-    scope: One solicited ordinary clipboard representation per approval.
+    scope: One bounded ordinary clipboard request per approval.
 pending_reconciliation: []

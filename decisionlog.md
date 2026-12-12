@@ -1744,3 +1744,17 @@ Wayland serial. Preserve dated qualification records as historical
 evidence and link live protocol witnesses to maintained tests. Keep
 rollback executables outside the build graph. Installation remains a
 separate attended decision.
+
+## Clipboard ownership under consumer pressure (12 December 2026)
+
+> we can let howl's needs mature wattle independently
+>
+> just dont depend upwards
+
+Howl can drive improvements in Wattle Platform. Keep the dependency from
+Howl to Wattle. Platform owns selection identity, offered types, pipe
+admission, deadlines and retirement. Howl chooses consent, format order,
+aggregate limits and scheduling. VT owns the terminal wire contract.
+Multiple formats already fit the exact-offer receive API, including an
+EOF probe at zero remaining bytes. Further platform work belongs in the
+independent package when a consumer demonstrates a gap.

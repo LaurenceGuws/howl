@@ -123,10 +123,11 @@ experimental:
     p selects primary. The worker coalesces separately per selection
     and transfers owned bytes. Window checks and consumes the original
     trigger once per channel. Failed writes never wait for later input.
-    A fresh read approval binds one ordinary MIME request to the current
-    offer. clipboard.zig shares the bounded receive pipe with local paste
-    and keeps child bytes opaque. clipboard_broker.zig retains up to 12 KiB
-    until terminal.zig admits the entire reply or the ticket is revoked.
+    One fresh read approval binds an ordered MIME list to the current
+    ordinary offer. clipboard.zig schedules one Wattle pipe at a time
+    against the same deadline. It moves the complete opaque batch to
+    clipboard_broker.zig. VT bounds routing and payload overhead before
+    consent and admits all representations in one reply transaction.
     Primary Kitty MIME payloads remain refused. Incoming copy drops share the ordinary
     receive owner, with exact hover/drop/pane occurrence and geometry
     checked by main.zig; desktop.zig owns local URI-list decoding

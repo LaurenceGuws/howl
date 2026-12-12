@@ -387,14 +387,14 @@ pub const App = struct {
         const clipboard = if (self.clipboard) |*value| value else return .unavailable;
         return clipboard.inventory();
     }
-    /// Begin at most one receive for this release. The provider cannot
+    /// Begin one batch for this release. The provider cannot
     /// choose a later offer or replace an ongoing paste.
-    pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, mime: []const u8) !bool {
+    pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, requested: clipboard_broker.Inventory) !?*clipboard_broker.Batch {
         const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
         const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
         if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
         try self.display.input.checkDataTrigger(.clipboard, approval.trigger);
-        return clipboard.beginKitty(ticket, approval.offer, mime, self.now);
+        return clipboard.beginKitty(ticket, approval.offer, requested, self.now);
     }
 
     fn kittyReadTurn(self: *App, clipboard: *selection_clipboard.Clipboard) void {
@@ -409,8 +409,7 @@ pub const App = struct {
             if (broker.recordRead(ticket, null, self.clipboardNow())) clipboard_ui.wakeClipboardWorkers(self);
             return;
         } orelse return;
-        defer completed.deinit();
-        if (broker.recordRead(ticket, completed.bytes(), self.clipboardNow())) clipboard_ui.wakeClipboardWorkers(self);
+        if (broker.recordRead(ticket, completed, self.clipboardNow())) clipboard_ui.wakeClipboardWorkers(self);
     }
 
     /// Publish using only the real release ticket of this exact consent.
