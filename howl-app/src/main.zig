@@ -321,8 +321,7 @@ pub const App = struct {
     clipboard_trigger: ?W.DataTrigger = null,
     osc52_trigger: ?W.DataTrigger = null,
     broker: ?*clipboard_broker.Broker = null,
-    clipboard_known: bool = false,
-    clipboard_selection: ?selection_clipboard.Offer = null,
+    clipboard_selection: union(enum) { unknown, oversized, known: ?selection_clipboard.Offer } = .unknown,
     clipboard_input_prompt: ?clipboard_broker.Ticket = null,
     clipboard_displayed: ?clipboard_ui.Consent = null,
     clipboard_press: ?clipboard_ui.Press = null,
@@ -437,16 +436,16 @@ pub const App = struct {
 
     fn observeClipboard(self: *App) void {
         const clipboard = if (self.clipboard) |*value| value else return;
-        const selected = clipboard.selection() catch {
-            if (self.clipboard_known) self.clipboardSuperseded();
-            self.clipboard_known = false;
-            self.clipboard_selection = null;
-            self.setClipboardFocus(null);
-            return;
+        const selected: @FieldType(App, "clipboard_selection") = if (clipboard.selection()) |offer|
+            .{ .known = offer }
+        else |failure| switch (failure) {
+            error.MimeLimit => .oversized,
+            else => .unknown,
         };
-        if (self.clipboard_known and !std.meta.eql(selected, self.clipboard_selection)) self.clipboardSuperseded();
-        self.clipboard_known = true;
+        if (std.meta.eql(selected, self.clipboard_selection)) return;
+        if (self.clipboard_selection == .known) self.clipboardSuperseded();
         self.clipboard_selection = selected;
+        clipboard_ui.syncClipboardFocus(self);
     }
 
     fn clipboardGeometryCurrent(self: *const App) bool {
@@ -2657,7 +2656,7 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     var app = try testApp(&display, &window, &cfg);
     app.init.io = threaded.io();
     app.broker = &broker;
-    app.clipboard_known = true;
+    app.clipboard_selection = .{ .known = null };
     app.focused = true;
     var pane: Pane = .{ .owner = owner, .recipe = undefined, .canvas = undefined };
     var tab: workspace.Tab = .{ .recipe = undefined };

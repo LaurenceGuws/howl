@@ -30,7 +30,10 @@ pub const DropView = clip.DropView;
 /// Application admission of a representation; URI list never falls back.
 pub const DropFormat = enum { text, files };
 const Origin = union(enum) { selection: Offer, drop: DragId };
-const retained_limit = 4 * copy_limit;
+// Wattle captures the replacement before the compositor retires the
+// previous source. Neither budget allocates payload storage up front.
+const source_count = 4;
+const ordinary_budget = 2 * Terminal.KittyWriteData.max_bytes;
 
 /// Exact local destination occurrence; no borrowed pane or field pointer.
 pub const Destination = struct {
@@ -71,6 +74,17 @@ const representations = [_]clip.Representation{
     .{ .mime = text_mimes[1], .blob = 0 },
     .{ .mime = text_mimes[2], .blob = 0 },
 };
+
+fn kittyInventory(names: *const clip.Inventory) broker.InventoryResult {
+    var result: broker.Inventory = .{};
+    for (0..names.count) |index| {
+        const name = names.name(index) orelse return .busy;
+        // A foreign SDL offer includes its internal transport identity.
+        if (std.mem.eql(u8, name, "application/x-sdl3-source-id")) continue;
+        result.append(name) catch return .busy;
+    }
+    return .{ .available = result };
+}
 
 fn hasMime(inventory: *const clip.Inventory, mime: []const u8) bool {
     for (0..inventory.count) |i| {
@@ -113,13 +127,21 @@ fn Selection(comptime primary: bool) type {
         owner: *Owner,
         read: ?Read = null,
 
+        const publication_limits: clip.PublicationLimits = .{
+            .writers = writers,
+            .sources = source_count,
+            .retained_bytes = if (primary) source_count * copy_limit else ordinary_budget,
+            .total_ns = total_ns,
+            .idle_ns = idle_ns,
+        };
+
         /// Attach to the exact already discovered input-enabled display.
         pub fn open(display: *api.Window.Display) !Self {
             return .{ .owner = try Owner.open(allocator, display, .{
                 .readers = 1,
                 .committed_bytes = paste_limit,
                 .accept_drops = !primary,
-                .publication = .{ .writers = writers, .sources = 4, .retained_bytes = retained_limit, .total_ns = total_ns, .idle_ns = idle_ns },
+                .publication = publication_limits,
             }) };
         }
 
@@ -223,9 +245,7 @@ fn Selection(comptime primary: bool) type {
             const offer = (self.owner.selection() catch return .unavailable) orelse return .{ .available = .{} };
             var names: clip.Inventory = .{};
             self.owner.inventory(offer, &names) catch return .busy;
-            var result: broker.Inventory = .{};
-            for (0..names.count) |index| result.append(names.name(index) orelse return .busy) catch return .busy;
-            return .{ .available = result };
+            return kittyInventory(&names);
         }
 
         /// Publish one already-approved, fully staged opaque MIME bundle.
@@ -235,7 +255,7 @@ fn Selection(comptime primary: bool) type {
             if (comptime primary) return .ENOSYS;
             const view = data.view();
             if (view.location != .clipboard) return .ENOSYS;
-            if (view.bytes.len > retained_limit) return .EFBIG;
+            if (view.bytes.len > Terminal.KittyWriteData.max_bytes) return .EFBIG;
             if (view.count() == 0) {
                 self.owner.clear(trigger) catch |failure| return writeFailure(failure);
                 return .DONE;
@@ -479,4 +499,27 @@ test "clipboard publication failures distinguish authority capacity and malforme
     try std.testing.expectEqual(Terminal.KittyWriteStatus.EINVAL, writeFailure(error.MimeLimit));
     try std.testing.expectEqual(Terminal.KittyWriteStatus.ENOSYS, writeFailure(error.ClipboardUnavailable));
     try std.testing.expectEqual(Terminal.KittyWriteStatus.EINVAL, writeFailure(error.InvalidPublication));
+}
+
+test "Kitty inventory hides only the transport identity and rejects a malformed suffix atomically" {
+    var names: clip.Inventory = .{};
+    const raw = "application/x-sdl3-source-id\x00application/x-sdl3-source-id-extra\x00text/plain\x00";
+    @memcpy(names.bytes[0..raw.len], raw);
+    names.len = raw.len;
+    names.count = 3;
+    const result = kittyInventory(&names);
+    try std.testing.expect(result == .available);
+    const list = &result.available;
+    try std.testing.expectEqualStrings("application/x-sdl3-source-id-extra\ntext/plain\n", list.bytes[0..list.len]);
+    names.len -= 1;
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.count = 1;
+    try std.testing.expectEqual(0, kittyInventory(&names).available.count);
+}
+
+test "ordinary publication can retain a full Kitty offer while capturing its replacement" {
+    try std.testing.expectEqual(64 * 1024 * 1024, Terminal.KittyWriteData.max_bytes);
+    try std.testing.expectEqual(128 * 1024 * 1024, Clipboard.publication_limits.retained_bytes);
+    try std.testing.expectEqual(4, Clipboard.publication_limits.sources);
+    try std.testing.expectEqual(4 * 1024 * 1024, Primary.publication_limits.retained_bytes);
 }

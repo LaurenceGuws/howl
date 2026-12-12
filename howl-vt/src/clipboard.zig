@@ -416,6 +416,9 @@ pub const KittyWriteView = struct {
 /// Caller-owned completed clipboard bytes. The transaction owner moves
 /// these allocations once, before external publication is acknowledged.
 pub const KittyWriteData = struct {
+    /// Maximum unique decoded payload for one completed transaction.
+    pub const max_bytes = max_write_bytes;
+
     allocator: std.mem.Allocator,
     location: KittyLocation,
     bytes: std.ArrayList(u8) = .empty,

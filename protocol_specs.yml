@@ -42603,8 +42603,8 @@ reconciliation:
       revocation and independent completed ownership.
     boundary: Synthetic decoded owner proof, current move before provider outcome under kitty-clipboard-host-write-broker;
       actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. Native C helpers,
-      full metadata/routing/allocator matrix and paste events unqualified. Capacity tests exercise actual decoded owner,
-      not full64MiB OSC wire/desktop path. Local metadata and alias rules remain selected.
+      full metadata/routing/allocator matrix and paste events unqualified. The direct capacity tests cover decoded
+      ownership. The private end-to-end 64 MiB exchanges are assessed under kitty-clipboard-native-local-submission.
     not_full_because: Selected bounded write and transfer machinery is qualified, but the full clipboard exchange, actual
       host data/permission and supported paste contract remain incomplete.
   applies_to:
@@ -42729,7 +42729,7 @@ reconciliation:
   implementation_policy: targeted
   implementation_assessment:
     as_of: '2026-12-12'
-    scope: PTY worker scheduling and Wattle host consent with synthetic publication
+    scope: PTY worker scheduling, Wattle host consent and revocation on the ordinary clipboard
     intent: target
     status: PARTIAL
     owners:
@@ -42751,12 +42751,13 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard owner deadline survives expired main queries and unrelated worker turns
       relation: protocol-family
-    verified_subset: The PTY child receives DONE before DSR after an explicit broker decision and a synthetic provider
-      outcome. The test checks binary alias identity, rejects unseen and stale input, refuses approval without a trigger
-      and observes EPERM before DSR on focus loss. Separate tests cover hangup and deadline ownership.
-    boundary: The test supplies displayed geometry and directly approves the broker. The earlier SDL gesture proof
-      does not qualify a successful Wattle gesture, input serial or actual provider call.
-    not_full_because: Live Wattle consent and publication, timeout races and the payload read lifecycle remain unqualified.
+    verified_subset: The worker test injects broker approval and checks ordered replies and focus revocation. Separate
+      tests cover hangup and deadline ownership. On private KWin, the ReleaseFast compute app accepted a fresh pointer
+      gesture and denied a second request on the Deny button. Replacing the selection while awaiting consent returned
+      EPERM and stale continuations left the new offer intact. An unanswered prompt returned EPERM before the following
+      DSR at 30.03 seconds and left the selection empty.
+    boundary: The live trials used a synthetic PTY client and private input. They cover a single host and compositor.
+    not_full_because: Concurrent expiry and presentation races, other backends and the payload read lifecycle remain open.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42796,6 +42797,7 @@ reconciliation:
     intent: target
     status: PARTIAL
     owners:
+    - howl-vt/src/clipboard.zig:KittyWriteData
     - howl-app/src/clipboard.zig:publishKitty
     - howl-app/src/clipboard.zig:Bundle
     - howl-app/src/main.zig:clipboardPublish
@@ -42814,13 +42816,19 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard supersession revokes prepared data without changing focus or replaying a provider
       relation: protocol-family
-    verified_subset: A VT write produces a binary blob, its alias and a separate HTML blob. Tests check bundle
-      identity, selected error mappings, supersession before admission and rejection of retired provider outcomes.
-    boundary: Source inspection shows Wattle queues a triggered offer or clear. The ordinary owner allows four sources
-      sharing a 4 MiB retained payload budget. Larger writes return EFBIG before publication. Insufficient remaining
-      source capacity maps to EBUSY. The VT decoded staging limit is independent of this budget.
-    not_full_because: The 4 MiB host limit falls below the Kitty 64MB minimum. The current tests do not exercise a
-      live Wattle trigger, offer replacement, clear or independent client retrieval.
+    - file: howl-app/src/clipboard.zig
+      test: ordinary publication can retain a full Kitty offer while capturing its replacement
+      relation: protocol-family
+    verified_subset: Private KWin, Wattle compute and independent wl-paste verified a binary value, its alias, an
+      empty representation, denial preserving the offer and an approved clear. The PTY received DONE before DSR.
+      On 20743e3 a 4 MiB write succeeded and the next byte exceeded the provider limit. The revised app accepted two
+      distinct consecutive 64 MiB offers sent as 3072-byte chunks. The peer matched each byte. A 64 MiB plus one
+      request returned EFBIG before DSR and the peer still retrieved the complete second offer.
+    boundary: Four ordinary sources share 128 MiB of retained payload allocated on demand. This permits capture
+      before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
+      maps to EBUSY. DONE still guarantees only local acceptance.
+    not_full_because: The live cases do not exhaust simultaneous slow receivers, allocation failure, transfer cancellation,
+      metadata limits or backend combinations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42838,7 +42846,8 @@ reconciliation:
       clipboard. Deny background, mixed and payload reads with EPERM. Focused primary listing returns ENOSYS.
       Use EBUSY for slot contention or temporary inventory validation failure. One broker ticket binds occurrence,
       reset epoch and FIFO head. Copy at most 256 complete names and 4096 bytes including newline separators.
-      Reject the whole list on invalid or oversized metadata. Serialize OK, one DATA and DONE atomically. On pressure
+      Reject the whole list on invalid or oversized metadata. Exclude the exact application/x-sdl3-source-id
+      transport marker from the reply. Serialize OK, one DATA and DONE atomically. On pressure
       or allocation failure roll back to the prior prefix and retry the retained snapshot without another provider call.
       Revoke before admission on focus loss, observed supersession, expiry, reset or retirement. Reset must not
       reauthorize a retained head. Retain already admitted reply bytes. No provider calls under the broker lock,
@@ -42862,6 +42871,8 @@ reconciliation:
     - howl-vt/src/terminal.zig:replyKittyClipboardInventory
     - howl-app/src/clipboard_broker.zig:Broker
     - howl-app/src/clipboard.zig:inventory
+    - howl-app/src/clipboard.zig:kittyInventory
+    - howl-app/src/clipboard_broker.zig:updateFocus
     - howl-app/src/clipboard_ui.zig:turn
     - howl-app/src/consequences.zig:drainSelected
     - howl-app/src/main.zig:observeClipboard
@@ -42885,15 +42896,21 @@ reconciliation:
     - file: howl-app/src/consequences.zig
       test: selected inventory retries reply allocation without repeating provider access
       relation: protocol-family
-    verified_subset: VT and broker tests cover atomic reply rollback, focused period-only admission, primary and
-      background refusal, slot contention, copying and invalid-name rejection, byte capacity, retry without another
-      provider call, revocation, reset and dead owners.
-    boundary: Source inspection shows an empty list for no selection and a bounded copy for the exact Wattle offer
-      and focus identity. The inventory path never calls receive. A failed inventory copy or invalid broker name
-      yields EBUSY. An unusable offer can fail earlier during selection observation, clearing broker focus and
-      yielding EPERM. The temporary metadata failure policy is therefore not established for all overflow paths.
-    not_full_because: A private Wattle provider still needs to demonstrate replacement, empty and oversized offers,
-      zero payload requests and ordered replies. Payload reads, primary MIME and paste events remain separate.
+    - file: howl-app/src/clipboard.zig
+      test: Kitty inventory hides only the transport identity and rejects a malformed suffix atomically
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: oversized inventory reports busy only to its focused pane and grants no write authority
+      relation: protocol-family
+    verified_subset: VT and broker tests cover rollback, slot contention, allocation retry without provider replay,
+      reset, expiry and dead owners. On private KWin, an independent SDL 3.4.22 Wayland provider recorded zero data
+      callbacks and one cleanup each across seven offers. The app returned exact ordered lists for initial, replacement,
+      empty and recovered selections. Separate offers at 256 names and 4096 metadata bytes included the provider
+      marker before filtering. Both passed. Count and byte overflow returned EBUSY before DSR, previously EPERM on
+      20743e3. Background, mixed and payload requests returned EPERM. Focused primary listing returned ENOSYS.
+    boundary: An oversized offer identifies the focused error recipient only. It cannot authorize a write, payload
+      transfer or metadata prefix. The Wattle inventory bound applies before transport marker filtering.
+    not_full_because: No exhaustive race or backend matrix. Payload reads, primary MIME and paste events remain separate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

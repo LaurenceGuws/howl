@@ -99,11 +99,14 @@ const Slot = struct {
 /// Shared mailbox for the selected host service. All state transitions are
 /// serialized by this lock; no provider call or UI wait is made under it.
 /// The main owner must wake affected workers after a decision/focus/result
-/// change, and arrange a deadline wake. The default app has no provider.
+/// change, and arrange a deadline wake.
 pub const Broker = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     focused: ?u64 = null,
+    // An unrepresentable offer can report EBUSY to the exact focused
+    // pane but grants no provider, write or OSC 52 authority.
+    oversized_owner: ?u64 = null,
     // Opt-in host policy. Only the host retains the actual Window trigger.
     osc52: ?u64 = null,
     slot: ?Slot = null,
@@ -181,17 +184,29 @@ pub const Broker = struct {
         }
     }
 
-    /// Focus is trusted host state, not permission. Losing the exact owner
-    /// revokes an uncommitted request even if focus later returns.
+    /// Drive a directly serviced broker with a representable selection.
     pub fn setFocus(self: *Broker, owner: ?u64, now: u64) void {
+        // zig-audit: acknowledge discard
+        // reason: Synchronous callers service the next turn themselves. Only the UI schedules wakes.
+        _ = self.updateFocus(owner, false, now);
+    }
+
+    /// Losing the exact eligible owner revokes work even if focus returns.
+    /// Return whether the host needs to retire input and wake workers.
+    pub fn updateFocus(self: *Broker, owner: ?u64, oversized: bool, now: u64) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.focused != owner and self.osc52 != null) self.osc52 = 0;
-        self.focused = owner;
+        const eligible = if (oversized) null else owner;
+        const blocked = if (oversized) owner else null;
+        if (self.focused == eligible and self.oversized_owner == blocked) return false;
+        if (self.osc52 != null) self.osc52 = 0;
+        self.focused = eligible;
+        self.oversized_owner = blocked;
         self.expire(now);
         if (self.slot) |*slot| {
-            if (owner != slot.ticket.owner) revoke(slot);
+            if (eligible != slot.ticket.owner) revoke(slot);
         }
+        return true;
     }
 
     /// An observed newer clipboard selection supersedes uncommitted work.
@@ -243,6 +258,7 @@ pub const Broker = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.focused == owner) self.focused = null;
+        if (self.oversized_owner == owner) self.oversized_owner = null;
         if (self.slot) |*slot| if (slot.ticket.owner == owner) revoke(slot);
     }
 
@@ -347,6 +363,7 @@ pub const Broker = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.focused == owner) self.focused = null;
+        if (self.oversized_owner == owner) self.oversized_owner = null;
         if (self.slot) |*slot| if (slot.ticket.owner == owner) self.retire(slot);
     }
 
@@ -446,7 +463,9 @@ pub const Broker = struct {
             // Only the exact period request is a metadata query. Mixed
             // requests and all other MIME reads retain existing refusal.
             if (!std.mem.eql(u8, read.mime_types, ".")) return .unhandled;
-            if (self.focused != owner) {
+            if (self.oversized_owner == owner) {
+                try terminal.replyKittyClipboardRead(id, if (read.location == .clipboard) .busy else .unavailable);
+            } else if (self.focused != owner) {
                 try terminal.replyKittyClipboardRead(id, .denied);
             } else if (read.location != .clipboard) {
                 try terminal.replyKittyClipboardRead(id, .unavailable);
@@ -905,4 +924,42 @@ test "clipboard inventory admits complete owned metadata or rejects without a pa
     try std.testing.expectError(error.InvalidInventory, value.append("x"));
     try std.testing.expectEqual(Inventory.max_bytes, value.len);
     try std.testing.expectEqual(2, value.count);
+}
+
+test "oversized inventory reports busy only to its focused pane and grants no write authority" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = Broker.initFocusedWrites(threaded.io());
+    defer broker.deinit();
+    var terminal = try Terminal.init(a, 3, 8);
+    defer terminal.deinit();
+    const owner = terminal.observation().occurrenceIdentity();
+    broker.setFocus(owner, 0);
+    broker.setWriteTicket(15);
+    try feed(&terminal, start_packet);
+    try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 0));
+    const ticket = broker.prompt(0).?.ticket;
+    try std.testing.expect(broker.updateFocus(owner, true, 1));
+    try std.testing.expect(!broker.updateFocus(owner, true, 2));
+    try std.testing.expect(!broker.decide(ticket, true, 2));
+    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
+    try terminal.consumeReplyBytes(terminal.replyBytes().len);
+    broker.setWriteTicket(16);
+    try std.testing.expectEqual(0, broker.writeTicket(owner).?);
+    try feed(&terminal, inventory_packet ++ start_packet);
+    for (0..2) |_| try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
+    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EBUSY:id=list\x1b\\\x1b]5522;type=write:status=EPERM:id=route\x1b\\", terminal.replyBytes());
+    try terminal.consumeReplyBytes(terminal.replyBytes().len);
+    try std.testing.expect(broker.noticeFor(owner) == null);
+    broker.setFocus(null, 4);
+    try feed(&terminal, inventory_packet);
+    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 4));
+    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=list\x1b\\", terminal.replyBytes());
+    broker.setFocus(owner, 5);
+    try std.testing.expectEqual(0, broker.writeTicket(owner).?);
+    const next = try requestInventory(&broker, &terminal, 5);
+    try std.testing.expect(broker.takeInventory(next, 5));
+    try std.testing.expect(broker.recordInventory(next, .busy, 5));
+    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 5));
 }

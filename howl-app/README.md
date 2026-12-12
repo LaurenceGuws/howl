@@ -445,9 +445,14 @@ fresh press/release authorizes only that broker ticket; publication uses
 the release's exact one-use selection authority, retired on newer input,
 focus/selection replacement or expiry. Explicit approval can publish
 opaque MIME bundles or clear the ordinary selection; aliases share a
-captured blob. The provider retains at most 4 MiB across four sources,
-and acknowledges local queue admission, not peer receipt. Focused
-metadata-only queries copy MIME names without fetching payloads.
+captured blob. Each approved Kitty write can carry up to 64 MiB of
+unique payload. The ordinary provider retains up to 128 MiB across four
+sources so a full replacement can coexist with the previous offer. It
+allocates on demand. VT staging has its own 64 MiB bound. Source or byte
+contention returns EBUSY. DONE acknowledges local queue admission.
+Text copy still caps each offer at 1 MiB and primary retains at most
+4 MiB. Focused period-only queries copy MIME names without fetching
+payloads. Oversized inventories return EBUSY without granting authority.
 Terminal payload reads and primary-channel Kitty writes remain refused.
 Legacy OSC 52 text writes require a focused worker and a live input ticket.
 The empty selector, c and s target the clipboard. The p selector targets

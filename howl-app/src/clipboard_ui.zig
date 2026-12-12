@@ -29,8 +29,7 @@ pub fn wakeClipboardWorkers(self: *Host) void {
 /// Bind or revoke the exact broker focus occurrence.
 pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
     const broker = self.broker orelse return;
-    if (broker.focusedOwner() == owner) return;
-    broker.setFocus(owner, self.clipboardNow());
+    if (!broker.updateFocus(owner, self.clipboard_selection == .oversized, self.clipboardNow())) return;
     reset(self);
     self.retireClipboardApproval();
     wakeClipboardWorkers(self);
@@ -59,7 +58,7 @@ fn reset(self: *Host) void {
 pub fn syncClipboardFocus(self: *Host) void {
     if (self.broker == null) return;
     const owner: ?u64 = blk: {
-        if (!self.workspace.running or !self.focused or self.window.closed or !self.clipboard_known or self.workspace.tab_count == 0 or
+        if (!self.workspace.running or !self.focused or self.window.closed or self.clipboard_selection == .unknown or self.workspace.tab_count == 0 or
             self.rename_editor != null or self.palette != null or self.settings_editor != null or
             self.chooser != null or self.pane().finder != null) break :blk null;
         const worker = self.pane().owner orelse break :blk null;
