@@ -130,9 +130,14 @@ experimental:
     outside terminal mouse reporting (Shift overrides); Wattle seat
     reception counts consecutive presses for shared word/row selection,
     tab rename and Settings gestures. Wattle publishes the exact worker
-    selection serial on primary, never ordinary. Legacy
-    OSC 52 writes on Wattle, terminal payload reads, primary-channel
-    Kitty writes remain refused. Incoming copy drops share the ordinary
+    selection serial on primary, never ordinary. Wattle accepts legacy
+    OSC 52 text writes automatically for the focused worker with a live
+    delivered input ticket. Empty selector, c and s select clipboard,
+    p selects primary. The worker coalesces separately per selection
+    and transfers owned bytes. Window checks and consumes the original
+    trigger once per channel. Failed writes never wait for later input.
+    Terminal payload reads and primary-channel Kitty MIME writes remain
+    refused. Incoming copy drops share the ordinary
     receive owner, with exact hover/drop/pane occurrence and geometry
     checked by wattle_main.zig; desktop.zig owns local URI-list decoding
     and the incumbent path quoting/text admission. Finish follows copied

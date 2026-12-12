@@ -15,6 +15,19 @@ const find = @import("find.zig");
 const desktop = @import("desktop.zig");
 const posix = std.posix;
 
+/// Host-owned text after the terminal worker releases its lock.
+pub const ClipboardSets = struct {
+    allocator: std.mem.Allocator,
+    clipboard: ?consequences.ClipboardSet = null,
+    primary: ?consequences.ClipboardSet = null,
+
+    /// Release both independent selections after synchronous publication.
+    pub fn deinit(self: ClipboardSets) void {
+        if (self.clipboard) |set| self.allocator.free(set.bytes);
+        if (self.primary) |set| self.allocator.free(set.bytes);
+    }
+};
+
 const queue_limit = 64;
 const queue_turn_limit = 16;
 const input_byte_limit = 1024 * 1024;
@@ -220,9 +233,15 @@ pub const Terminal = opaque {
     pub fn takeAttention(self: *Terminal) bool {
         return self.state().attention.swap(false, .acq_rel);
     }
-    /// Copies and retires the latest terminal-originated clipboard set, if any.
-    pub fn takeClipboardSet(self: *Terminal, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
-        return self.state().takeClipboardSet(allocator);
+    /// Transfer the two latest owned OSC 52 writes together, without copying.
+    pub fn takeClipboardSets(self: *Terminal) ClipboardSets {
+        const state_ptr = self.state();
+        state_ptr.mutex.lockUncancelable(state_ptr.io);
+        defer state_ptr.mutex.unlock(state_ptr.io);
+        const sets = ClipboardSets{ .allocator = state_ptr.allocator, .clipboard = state_ptr.clipboard, .primary = state_ptr.primary };
+        state_ptr.clipboard = null;
+        state_ptr.primary = null;
+        return sets;
     }
     /// Changes local projection visibility and admits the ordered session fact.
     /// A full intent FIFO rejects only the protocol transition; the caller
@@ -391,7 +410,8 @@ const State = struct {
     search: find.Find = .{},
     attention: std.atomic.Value(bool) = .init(false),
     input_activity: std.atomic.Value(bool) = .init(false),
-    clipboard: ?[]u8 = null,
+    clipboard: ?consequences.ClipboardSet = null,
+    primary: ?consequences.ClipboardSet = null,
     occurrence_identity: u64 = 0,
     broker: ?*clipboard_broker.Broker = null,
     clipboard_retired: bool = false,
@@ -468,22 +488,13 @@ const State = struct {
         self.cancelPending();
         self.program_status_index.deinit();
         host_wake.close(self.wake_fd);
-        if (self.clipboard) |bytes| self.allocator.free(bytes);
+        if (self.clipboard) |set| self.allocator.free(set.bytes);
+        if (self.primary) |set| self.allocator.free(set.bytes);
         self.projection.destroy();
         self.core.deinit();
         self.allocator.destroy(self.core);
         const allocator = self.allocator;
         allocator.destroy(self);
-    }
-
-    fn takeClipboardSet(self: *State, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const source = self.clipboard orelse return null;
-        const copied = try allocator.dupe(u8, source);
-        self.allocator.free(source);
-        self.clipboard = null;
-        return copied;
     }
 
     fn replaceFrame(self: *State, previous: ?*Frame, paint: ?*selection.Paint) FrameError!?Frame {
@@ -1043,13 +1054,12 @@ const State = struct {
                 host_notify = true;
             }
         };
-        if (host.clipboard) |bytes| {
+        if (host.clipboard != null or host.primary != null) {
             self.mutex.lockUncancelable(self.io);
-            const previous = self.clipboard;
-            self.clipboard = bytes;
-            host.clipboard = null;
+            // Swap replaced payloads back into host for cleanup outside the lock.
+            if (host.clipboard != null) std.mem.swap(?consequences.ClipboardSet, &self.clipboard, &host.clipboard);
+            if (host.primary != null) std.mem.swap(?consequences.ClipboardSet, &self.primary, &host.primary);
             self.mutex.unlock(self.io);
-            if (previous) |old| self.allocator.free(old);
             host_notify = true;
         }
         if (host.attention and !self.attention.swap(true, .acq_rel)) host_notify = true;
@@ -1358,13 +1368,15 @@ test "OSC 52 sets become coalesced copied desktop facts without pacing canonical
     var copied: ?[]u8 = null;
     var attempts: u16 = 0;
     while (copied == null and attempts < 5000) : (attempts += 1) {
-        copied = try owner.takeClipboardSet(std.testing.allocator);
+        const sets = owner.takeClipboardSets();
+        try std.testing.expect(sets.primary == null);
+        if (sets.clipboard) |set| copied = set.bytes;
         if (copied == null) try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
     }
     const text = copied orelse return error.Timeout;
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("Two", text);
-    try std.testing.expect((try owner.takeClipboardSet(std.testing.allocator)) == null);
+    try std.testing.expect(owner.takeClipboardSets().clipboard == null);
     try std.testing.expectEqual(@as(u16, 0), owner.state().core.terminal.consequenceCount());
     try std.testing.expectEqual(@as(?Failure, null), owner.snapshot().failure);
 }

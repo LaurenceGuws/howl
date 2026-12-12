@@ -134,6 +134,12 @@ fn Selection(comptime primary: bool) type {
             try self.owner.publish(trigger orelse return error.NoClipboardTrigger, &.{bytes}, &representations);
         }
 
+        /// OSC 52 empty text clears only the named selection.
+        pub fn publishOsc52(self: *Self, trigger: api.Window.DataTrigger, bytes: []const u8) !void {
+            if (bytes.len == 0) return self.owner.clear(trigger);
+            try self.publish(trigger, bytes);
+        }
+
         /// Observe an ordinary-device drag without reading payloads.
         pub fn hover(self: *Self) !?DragHover {
             if (comptime primary) return error.DragDisabled;

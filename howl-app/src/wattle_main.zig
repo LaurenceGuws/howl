@@ -323,6 +323,7 @@ pub const App = struct {
     primary: ?selection_clipboard.Primary = null,
     drop_choice: ?DropChoice = null,
     clipboard_trigger: ?W.DataTrigger = null,
+    osc52_trigger: ?W.DataTrigger = null,
     broker: ?*clipboard_broker.Broker = null,
     clipboard_known: bool = false,
     clipboard_selection: ?selection_clipboard.Offer = null,
@@ -500,6 +501,8 @@ pub const App = struct {
     /// Retire transport authority independently of the broker's copied payload.
     pub fn retireClipboardApproval(self: *App) void {
         self.clipboard_approval = null;
+        self.osc52_trigger = null;
+        if (self.broker) |broker| broker.setWriteTicket(0);
     }
     /// Clear unarmed paint receipts and modal input without spinning idle.
     pub fn retireClipboardPresentation(self: *App) void {
@@ -1823,6 +1826,17 @@ pub const App = struct {
             defer self.clipboard_trigger = null;
             if (self.clipboard_approval != null and (self.clipboard_trigger != null or event.value == .keyboard_map or event.value == .pointer_leave))
                 self.clipboardSuperseded();
+            // Keep the delivered occurrence for asynchronous terminal output.
+            // Window owns the serial and consumes it once per selection.
+            if (self.broker) |broker| {
+                if (self.clipboard_trigger) |trigger| {
+                    self.osc52_trigger = trigger;
+                    broker.setWriteTicket(trigger.ticket);
+                } else if (event.value == .keyboard_map or event.value == .pointer_leave) {
+                    self.osc52_trigger = null;
+                    broker.setWriteTicket(0);
+                }
+            }
             switch (event.value) {
                 .keyboard_enter => {
                     self.focused = true;
@@ -2070,15 +2084,26 @@ pub const App = struct {
             if (self.panePotentiallyVisible(self.workspace.active, i) and (compute or p.graphics_failure == null)) if (p.owner) |owner| owner.requestFrame();
         };
     }
+    fn publishOsc52(self: *App, owner: *terminal.Terminal, sets: terminal.ClipboardSets) void {
+        const trigger = self.osc52_trigger orelse return;
+        const broker = self.broker orelse return;
+        if (broker.writeTicket(owner.occurrenceIdentity()) != trigger.ticket) return;
+        inline for (.{ sets.clipboard, sets.primary }, .{ &self.clipboard, &self.primary }) |pending, channel| {
+            if (pending) |set| {
+                if (set.ticket == trigger.ticket) {
+                    if (channel.*) |*selection| selection.publishOsc52(trigger, set.bytes) catch |failure| self.report(failure);
+                }
+            }
+        }
+    }
+
     fn consequences(self: *App) !void {
         try self.display.serviceActivation();
         var attention = false;
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
-            if (try owner.takeClipboardSet(allocator)) |bytes| {
-                allocator.free(bytes);
-                self.clipboardSuperseded();
-                self.report(error.ClipboardUnavailable);
-            }
+            const sets = owner.takeClipboardSets();
+            defer sets.deinit();
+            if (sets.clipboard != null or sets.primary != null) self.publishOsc52(owner, sets);
             if (owner.takeAttention()) attention = true;
         };
         if (attention and !self.focused) {
@@ -2372,7 +2397,7 @@ pub fn main(initial: std.process.Init) !void {
     const presentation = try Presentation.open(surface);
     defer presentation.deinit(surface);
     const renderer = presentation.renderer;
-    var broker = clipboard_broker.Broker.init(init.io);
+    var broker = clipboard_broker.Broker.initFocusedWrites(init.io);
     defer broker.deinit();
     var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
     defer app.deinit();

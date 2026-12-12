@@ -104,11 +104,34 @@ pub const Broker = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     focused: ?u64 = null,
+    // Opt-in host policy. Only the host retains the actual Window trigger.
+    osc52: ?u64 = null,
     slot: ?Slot = null,
 
     /// Initialize one broker shared by the process's selected workers.
     pub fn init(io: std.Io) Broker {
         return .{ .io = io };
+    }
+
+    /// Select focus-bound OSC 52 writes before starting any worker.
+    pub fn initFocusedWrites(io: std.Io) Broker {
+        return .{ .io = io, .osc52 = 0 };
+    }
+
+    /// Replace or revoke the delivered input occurrence. Zero never authorizes.
+    pub fn setWriteTicket(self: *Broker, ticket: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        std.debug.assert(self.osc52 != null);
+        self.osc52 = if (self.focused != null and self.slot == null) ticket else 0;
+    }
+
+    /// Null keeps the incumbent policy. A denied write cannot wait for input.
+    pub fn writeTicket(self: *Broker, owner: u64) ?u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ticket = self.osc52 orelse return null;
+        return if (self.focused == owner and self.slot == null) ticket else 0;
     }
 
     /// After workers and the synchronous provider retire, free any offer.
@@ -163,6 +186,7 @@ pub const Broker = struct {
     pub fn setFocus(self: *Broker, owner: ?u64, now: u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.focused != owner and self.osc52 != null) self.osc52 = 0;
         self.focused = owner;
         self.expire(now);
         if (self.slot) |*slot| {
@@ -175,6 +199,7 @@ pub const Broker = struct {
     pub fn supersede(self: *Broker) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.osc52 != null) self.osc52 = 0;
         if (self.slot) |*slot| revoke(slot);
     }
 

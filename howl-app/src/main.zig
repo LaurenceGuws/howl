@@ -1117,10 +1117,9 @@ pub const App = struct {
     fn desktopHost(self: *App) !void {
         var attention = false;
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
-            if (try owner.takeClipboardSet(allocator)) |bytes| {
-                defer allocator.free(bytes);
-                try self.copyClipboard(bytes);
-            }
+            const sets = owner.takeClipboardSets();
+            defer sets.deinit();
+            if (sets.clipboard) |set| try self.copyClipboard(set.bytes);
             if (owner.takeAttention()) attention = true;
         };
         if (attention and c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_INPUT_FOCUS == 0)

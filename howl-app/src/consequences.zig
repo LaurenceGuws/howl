@@ -13,6 +13,12 @@ pub const Error = vt.Terminal.ConsumeConsequenceError || vt.Terminal.KittyReadRe
     vt.Terminal.PointerShapeReplyError || vt.Terminal.ColorPreferenceReplyError ||
     vt.Terminal.ContainerReplyError || error{ OutOfMemory, StaleClipboardRequest, StaleContainerRequest, ContainerReplyMismatch };
 
+/// Latest text per selection. A newer primary write cannot evict a clipboard write.
+pub const ClipboardSet = struct {
+    bytes: []u8,
+    ticket: ?u64,
+};
+
 /// Copied host facts, never borrowed from the mutable VT or returned to the GUI as references.
 pub const Applied = struct {
     worked: bool = false,
@@ -21,13 +27,15 @@ pub const Applied = struct {
     status_changed: bool = false,
     /// A retained consequence needs a bounded allocation retry.
     status_blocked: bool = false,
-    clipboard: ?[]u8 = null,
+    clipboard: ?ClipboardSet = null,
+    primary: ?ClipboardSet = null,
     /// A selected clipboard exchange waits for the host or reply capacity.
     clipboard_waiting: bool = false,
 
     /// Releases the latest accepted clipboard payload.
     pub fn deinit(self: *Applied, allocator: std.mem.Allocator) void {
-        if (self.clipboard) |bytes| allocator.free(bytes);
+        if (self.clipboard) |set| allocator.free(set.bytes);
+        if (self.primary) |set| allocator.free(set.bytes);
         self.* = undefined;
     }
 };
@@ -96,6 +104,14 @@ pub fn drainSelected(
                     continue;
                 },
                 .set => if (request.protocol == .osc52) {
+                    const ticket = if (broker) |selected| selected.writeTicket(terminal.observation().occurrenceIdentity()) else null;
+                    const targets = request.selection;
+                    const ordinary = ticket == null or targets.len == 0 or std.mem.indexOfAny(u8, targets, "cs") != null;
+                    const primary = ticket != null and std.mem.indexOfScalar(u8, targets, 'p') != null;
+                    if (ticket == 0 or (!ordinary and !primary)) {
+                        try terminal.consumeConsequence(id);
+                        continue;
+                    }
                     const copied = terminal.copyClipboard(id, allocator, clipboard_limit) catch |failure| switch (failure) {
                         error.ClipboardLimit => {
                             try terminal.consumeConsequence(id);
@@ -104,9 +120,18 @@ pub fn drainSelected(
                         else => |err| return err,
                     };
                     if (copied) |bytes| {
+                        errdefer allocator.free(bytes);
+                        const second = if (ordinary and primary) try allocator.dupe(u8, bytes) else null;
+                        errdefer if (second) |extra| allocator.free(extra);
                         try terminal.consumeConsequence(id);
-                        if (result.clipboard) |previous| allocator.free(previous);
-                        result.clipboard = bytes;
+                        if (ordinary) {
+                            if (result.clipboard) |previous| allocator.free(previous.bytes);
+                            result.clipboard = .{ .bytes = bytes, .ticket = ticket };
+                        }
+                        if (primary) {
+                            if (result.primary) |previous| allocator.free(previous.bytes);
+                            result.primary = .{ .bytes = second orelse bytes, .ticket = ticket };
+                        }
                         continue;
                     }
                 },
@@ -230,13 +255,57 @@ test "terminal consequences own latest clipboard, attention and typed reply FIFO
     defer result.deinit(allocator);
     try std.testing.expect(result.worked);
     try std.testing.expect(result.attention);
-    try std.testing.expectEqualStrings("Two", result.clipboard.?);
+    try std.testing.expectEqualStrings("Two", result.clipboard.?.bytes);
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
     try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\\x1b]22;default\x1b\\\x1b[?997;1n\x1b[9;4;20t", terminal.replyBytes());
     var idle = try drain(&terminal, allocator, .light, &statuses);
     defer idle.deinit(allocator);
     try std.testing.expect(!idle.worked);
-    try std.testing.expectEqual(@as(?[]u8, null), idle.clipboard);
+    try std.testing.expectEqual(@as(?ClipboardSet, null), idle.clipboard);
+}
+
+test "OSC 52 focused writes retain exact input and coalesce independently of clipboard reads" {
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var broker = clipboard_broker.Broker.initFocusedWrites(threaded.io());
+    defer broker.deinit();
+    var statuses = host_status.Index.init(allocator);
+    defer statuses.deinit();
+    var terminal = try vt.Terminal.init(allocator, 3, 8);
+    defer terminal.deinit();
+    const owner = terminal.observation().occurrenceIdentity();
+    broker.setFocus(owner, 0);
+    const both = "\x1b]52;cp;T25l\x07";
+    try std.testing.expect((try terminal.feed(both)).stateChanged());
+    var denied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
+    defer denied.deinit(allocator);
+    try std.testing.expect(denied.clipboard == null and denied.primary == null);
+    try std.testing.expectEqual(0, terminal.consequenceCount());
+
+    broker.setWriteTicket(7);
+    try std.testing.expect((try terminal.feed(both ++ "\x1b]52;s;VHdv\x07\x1b]52;q07;T25l\x07\x1b]52;c;?\x07")).stateChanged());
+    var sets = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2);
+    defer sets.deinit(allocator);
+    try std.testing.expectEqualStrings("Two", sets.clipboard.?.bytes);
+    try std.testing.expectEqualStrings("One", sets.primary.?.bytes);
+    try std.testing.expectEqual(7, sets.primary.?.ticket.?);
+    try std.testing.expectEqual(sets.primary.?.ticket, sets.clipboard.?.ticket);
+    try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\", terminal.replyBytes());
+    try std.testing.expect(broker.prompt(2) == null);
+
+    broker.setFocus(null, 3);
+    broker.setFocus(owner, 4);
+    try std.testing.expectEqual(0, broker.writeTicket(owner).?);
+    broker.setWriteTicket(8);
+    try std.testing.expectEqual(0, broker.writeTicket(owner +% 1).?);
+    try std.testing.expect((try terminal.feed("\x1b]52;;\x07")).stateChanged());
+    var clear = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 5);
+    defer clear.deinit(allocator);
+    try std.testing.expectEqualStrings("", clear.clipboard.?.bytes);
+    try std.testing.expect(clear.primary == null);
+    broker.supersede();
+    try std.testing.expectEqual(0, broker.writeTicket(owner).?);
 }
 
 test "terminal consequences decline container geometry and window mutation without changing VT" {
@@ -368,7 +437,7 @@ test "clipboard allocation pressure retains the exact FIFO head until successful
     try std.testing.expectEqual(original, terminal.consequenceHead().?.id());
     var recovered = try drain(&terminal, allocator, .dark, &statuses);
     defer recovered.deinit(allocator);
-    try std.testing.expectEqualStrings("One", recovered.clipboard.?);
+    try std.testing.expectEqualStrings("One", recovered.clipboard.?.bytes);
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
 }
 
@@ -670,7 +739,7 @@ test "Rex blocked host allocation preserves earlier clipboard attention and repo
     var blocked = try drain(&terminal, allocator, .dark, &index);
     defer blocked.deinit(allocator);
     try std.testing.expect(blocked.status_blocked and blocked.worked and blocked.status_changed and blocked.attention);
-    try std.testing.expectEqualStrings("One", blocked.clipboard.?);
+    try std.testing.expectEqualStrings("One", blocked.clipboard.?.bytes);
     try std.testing.expectEqual(@as(usize, 1), index.len);
     try std.testing.expectEqualStrings("second", terminal.consequenceHead().?.program_status.action.report.id);
     try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
@@ -752,7 +821,7 @@ test "selected clipboard broker drains ordinary consequences without replaying p
         var applied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
         defer applied.deinit(allocator);
         try std.testing.expect(applied.worked and applied.clipboard_waiting);
-        try std.testing.expectEqualStrings("One", applied.clipboard.?);
+        try std.testing.expectEqualStrings("One", applied.clipboard.?.bytes);
     }
     const prompt = broker.prompt(1).?;
     {
@@ -773,7 +842,7 @@ test "selected clipboard broker drains ordinary consequences without replaying p
         var prepared = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 4);
         defer prepared.deinit(allocator);
         try std.testing.expect(prepared.worked and prepared.clipboard_waiting);
-        try std.testing.expectEqualStrings("Two", prepared.clipboard.?);
+        try std.testing.expectEqualStrings("Two", prepared.clipboard.?.bytes);
     }
     var publication = broker.takePublication(prompt.ticket, 4).?;
     defer publication.data.deinit();
