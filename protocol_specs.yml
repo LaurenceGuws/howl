@@ -12546,7 +12546,7 @@ specifications:
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: clipboard broker denies background and primary writes and never reuses revoked consent
+        test: clipboard broker denies background and unsupported primary writes and never reuses revoked consent
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker expires pending and prepared writes before provider admission
@@ -12720,13 +12720,16 @@ specifications:
         test: Kitty read consent is single use and revocable through final atomic admission
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: Kitty payload opt-in excludes duplicate types, surrounding whitespace, markers and primary
+        test: Kitty payload opt-in excludes duplicate types, surrounding whitespace and markers
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: Kitty one consent covers exact ordered formats and discards incomplete or wrong batches
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: Kitty repeated routing overhead selects the worker stream and remains revocable
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: primary read permissions bind the selection through snapshot admission
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
@@ -12799,7 +12802,7 @@ specifications:
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: clipboard broker denies background and primary writes and never reuses revoked consent
+        test: clipboard broker denies background and unsupported primary writes and never reuses revoked consent
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker expires pending and prepared writes before provider admission
@@ -12833,6 +12836,9 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard supersession revokes prepared data without changing focus or replaying a provider
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: primary write and alias publication cannot borrow ordinary consent
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
@@ -12904,7 +12910,7 @@ specifications:
         test: unsupported MIME clipboard policy returns routed errors without granting host access
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: clipboard broker denies background and primary writes and never reuses revoked consent
+        test: clipboard broker denies background and unsupported primary writes and never reuses revoked consent
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker expires pending and prepared writes before provider admission
@@ -13033,7 +13039,7 @@ specifications:
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: clipboard broker denies background and primary writes and never reuses revoked consent
+        test: clipboard broker denies background and unsupported primary writes and never reuses revoked consent
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker reset and retired provider outcomes cannot authorize a successor
@@ -13140,6 +13146,9 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard.zig
         test: prepared Kitty bundle retains opaque direct bytes and shares exact aliases
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: primary write and alias publication cannot borrow ordinary consent
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_03:
@@ -13312,6 +13321,9 @@ specifications:
       - file: howl-app/src/pty_vt.zig
         test: exited child with queued input still yields final PTY output and exit observation
         relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: primary read permissions bind the selection through snapshot admission
+        relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
           scope: Selected negative EPERM branch serializes exact seven-bit Kitty OSC5522 response with sanitized id and consumes
@@ -13390,7 +13402,7 @@ specifications:
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
-        test: clipboard broker denies background and primary writes and never reuses revoked consent
+        test: clipboard broker denies background and unsupported primary writes and never reuses revoked consent
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker expires pending and prepared writes before provider admission
@@ -13424,6 +13436,9 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard supersession revokes prepared data without changing focus or replaying a provider
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: primary write and alias publication cannot borrow ordinary consent
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
@@ -42467,7 +42482,7 @@ reconciliation:
     verified_subset: Exact malformed payload transport, filtered selector rejection, valid and invalid selected start refusal
       with safe routing id, no host clipboard result, FIFO identity and allocation/reply failure recovery, 7-bit status
       framing, ordered host boundary, unsupported DECRPM and ordinary DEC2004 fallback.
-    boundary: Covers fallback refusal and detection. The selected host handles ordinary writes, focused inventory
+    boundary: Covers fallback refusal and detection. The selected host handles writes to both selections, focused inventory
       and approved payload requests under separate decisions.
     not_full_because: The full exchange and positive paste detection remain open.
   applies_to:
@@ -42657,9 +42672,10 @@ reconciliation:
   accepted_interpretation:
     effect: Separate prepared data move from outcome acknowledgement, replacing finish-and-move API. DONE requires earlier
       single-use move. Selected host Broker uses one shared slot with exact terminal occurrence, reset epoch and start/final
-      identity, copied prompt and explicit allow-once decision. Ordinary focused write only; deny background, unavailable
-      primary, occupied slot; no stored or app-supplied password authority. Pending prompt30s and approved staging/prepared30s
-      deadline, focus loss before provider admission irrevocably revokes pending work. Worker services exact VT head,
+      identity, copied prompt and explicit allow-once decision. Bind the focused write to its requested selection. Deny
+      background requests, unavailable selections and an occupied slot. Stored and app-supplied passwords grant no authority.
+      Allow 30 seconds for the prompt and another 30 seconds after approval. Losing focus before provider
+      admission revokes pending work. Worker services exact VT head,
       cancels staging or retains routed error under pressure, moves data without copying into prepared broker slot. Main-side
       takePublication transfers ownership once and is provider admission boundary; recordOutcome fixes result once, retry
       only serializes status. Revocation before take frees staging/prepared data; after provider admission cannot undo/falsify
@@ -42679,7 +42695,7 @@ reconciliation:
     in review; no SDL provider call in this qualification. Compile-negative handoff baseline and synthetic broker/VT tests.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: Selected synthetic host write broker and pre-acknowledgement owned handoff
     intent: target
     status: PARTIAL
@@ -42697,7 +42713,7 @@ reconciliation:
       test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
       relation: protocol-family
     - file: howl-app/src/clipboard_broker.zig
-      test: clipboard broker denies background and primary writes and never reuses revoked consent
+      test: clipboard broker denies background and unsupported primary writes and never reuses revoked consent
       relation: protocol-family
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard broker expires pending and prepared writes before provider admission
@@ -42711,15 +42727,17 @@ reconciliation:
     - file: howl-app/src/consequences.zig
       test: selected clipboard broker refuses malformed replacement and retires the prior grant
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: primary write and alias publication cannot borrow ordinary consent
+      relation: protocol-family
     verified_subset: Single-use prepared ownership move before DONE; synthetic binary/alias identity; exact recorded outcome
-      with full reply queue and retry; focus/primary/background/busy refusals; stale consent, denial, prompt and prepared
+      with full reply queue and retry; focus, missing primary manager, background and busy refusals; stale consent, denial, prompt and prepared
       expiry; reset service and retired provider result; selected consequence drain preserves OSC52 and idle waiting; malformed
-      replacement retires grant.
+      replacement retires grant. Primary write, alias, outcome and approval tickets reject ordinary substitution.
     boundary: Selected synthetic broker and real worker/main scheduling under kitty-clipboard-selected-host-lifecycle; native
       local provider under kitty-clipboard-native-local-submission. Shared slot limits staging, not total provider-owned
-      clipboard bytes. Complete cross-thread stress, ordinary data reads, primary MIME, tokens, native C helper and positive
-      mode5522 remain open. Selected focused native metadata-only inventory is separately assessed by kitty-clipboard-focused-native-inventory;
-      no data-read grant.
+      clipboard bytes. Complete cross-thread stress, tokens, C helper coverage and positive mode 5522 remain open.
+      Inventory and approved payload reads have separate assessments.
     not_full_because: Synthetic handoff tests cover the write broker. They do not establish desktop delivery, read
       consent or paste interoperability.
   applies_to:
@@ -42739,12 +42757,12 @@ reconciliation:
     provider first. Retain earlier host permission and one-slot policies; do not enable native SDL publication until separately
     qualified.'
   accepted_interpretation:
-    effect: The app selects one shared broker when the ordinary clipboard opens. Workers report changes through the
+    effect: The app selects one shared broker when either selection opens. Workers report changes through the
       existing wake descriptor and poll their own deadlines. Main reconciles focus and selection, services notices before
       drawing and wakes workers after decisions and provider outcomes. A write needs a fresh press and release on the
       same displayed prompt and a valid input trigger. Retire held input before showing the prompt. Wait for the frame
       callback, drain earlier input and require current geometry and focus. Fail closed if the prompt cannot be shown.
-      Revoke pending work on focus loss, supersession or owner retirement. Preserve admitted outcomes. A blocked head
+      Revoke pending work on focus loss, same-selection supersession or owner retirement. Preserve admitted outcomes. A blocked head
       must not hide transport hangup. Drop staging before releasing the slot. Only the owning worker expires its deadline.
       No keyboard approval, password grant or positive paste advertisement.
   selects:
@@ -42760,8 +42778,8 @@ reconciliation:
     clipboard provider.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-12-12'
-    scope: PTY worker scheduling, Wattle host consent and revocation on the ordinary clipboard
+    as_of: '2026-12-13'
+    scope: PTY worker scheduling, Wattle host consent and revocation for both selections
     intent: target
     status: PARTIAL
     owners:
@@ -42783,11 +42801,15 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard owner deadline survives expired main queries and unrelated worker turns
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: primary read permissions bind the selection through snapshot admission
+      relation: protocol-family
     verified_subset: The worker test injects broker approval and checks ordered replies and focus revocation. Separate
       tests cover hangup and deadline ownership. On private KWin, the ReleaseFast compute app accepted a fresh pointer
       gesture and denied a second request on the Deny button. Replacing the selection while awaiting consent returned
       EPERM and stale continuations left the new offer intact. An unanswered prompt returned EPERM before the following
-      DSR at 30.03 seconds and left the selection empty.
+      DSR at 30.03 seconds and left the selection empty. Changing the other selection preserved the displayed
+      consent in both directions. Replacing primary revoked pending primary reads and writes before approval.
     boundary: The live trials used a synthetic PTY client and private input. They cover a single host and compositor.
     not_full_because: Concurrent expiry and presentation races and other backends remain open.
   applies_to:
@@ -42805,11 +42827,11 @@ reconciliation:
     OS support. Retain previously approved consent, exact owner, one admitted transaction and revocation policies; no
     external delivery acknowledgement requirement.'
   accepted_interpretation:
-    effect: DONE acknowledges local acceptance of a complete authorized ordinary clipboard offer or clear. It gives
+    effect: DONE acknowledges local acceptance of a complete authorized offer or clear on the requested selection. It gives
       no guarantee of compositor selection or client receipt. Require exact consent and trigger, capture immutable
-      bytes per distinct blob and retain shared aliases. Observed external selection changes and local copies revoke
-      uncommitted work. Record an admitted outcome once even under reply pressure. No primary MIME, payload read,
-      token or paste advertisement follows from publication.
+      bytes per distinct blob and retain shared aliases. An observed replacement or local copy revokes only uncommitted
+      work on that selection. Check the exact release trigger on the corresponding Wattle owner. Record an admitted
+      outcome once even under reply pressure. Publication grants no read, token or paste advertisement.
   selects:
     kitty.clipboard.native-local-submission: effect
   reason: The originating implementation commits locally. The earlier SDL probe also showed that provider return
@@ -42824,8 +42846,8 @@ reconciliation:
     Kitty docs/clipboard.rst lines 129-154 require acceptance of at least 64MB.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-12-12'
-    scope: Wattle ordinary Wayland publication under the provider-local guarantee
+    as_of: '2026-12-13'
+    scope: Wattle Wayland clipboard and primary publication under the provider-local guarantee
     intent: target
     status: PARTIAL
     owners:
@@ -42849,14 +42871,19 @@ reconciliation:
       test: clipboard supersession revokes prepared data without changing focus or replaying a provider
       relation: protocol-family
     - file: howl-app/src/clipboard.zig
-      test: ordinary publication can retain a full Kitty offer while capturing its replacement
+      test: each selection can retain a full Kitty offer while capturing its replacement
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: primary write and alias publication cannot borrow ordinary consent
       relation: protocol-family
     verified_subset: Private KWin, Wattle compute and independent wl-paste verified a binary value, its alias, an
       empty representation, denial preserving the offer and an approved clear. The PTY received DONE before DSR.
       On 20743e3 a 4 MiB write succeeded and the next byte exceeded the provider limit. The revised app accepted two
       distinct consecutive 64 MiB offers sent as 3072-byte chunks. The peer matched each byte. A 64 MiB plus one
       request returned EFBIG before DSR and the peer still retrieved the complete second offer.
-    boundary: Four ordinary sources share 128 MiB of retained payload allocated on demand. This permits capture
+      An independent private Wayland peer also verified consecutive 64 MiB primary offers, EFBIG on the first
+      excess byte, preservation of the second offer and an approved clear. The ordinary bytes stayed unchanged.
+    boundary: Each selection has four sources sharing 128 MiB of retained payload allocated on demand. This permits capture
       before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
       maps to EBUSY. DONE still guarantees only local acceptance.
     not_full_because: The live cases do not exhaust simultaneous slow receivers, allocation failure, transfer cancellation,
@@ -42867,15 +42894,16 @@ reconciliation:
     - kitty_clipboard.write
     - kitty_clipboard.mime-alias
     - kitty_clipboard.write-data
-    scope: Ordinary Wayland publication and local acknowledgement only.
+    scope: Wayland clipboard and primary publication with local acknowledgement only.
 - id: kitty-clipboard-focused-native-inventory
   status: resolved-by-scoped-source-selection
   decision_rule: originating-period-only-listing-and-bounded-focused-host-snapshot
   operator_alignment: '2026-11-27: operator approved continuation into focused metadata-only inventory following selected
     local-provider submission and prior host consent policy. No host payload read or primary access authorized.'
   accepted_interpretation:
-    effect: Only a decoded period by itself permits a prompt-free inventory of the focused live pane's ordinary
-      clipboard. Deny background and mixed requests with EPERM. Focused primary listing returns ENOSYS.
+    effect: Only a decoded period by itself permits a prompt-free inventory of the focused live pane's requested
+      selection. Deny background and mixed requests with EPERM. An unavailable primary manager yields ENOSYS.
+      Never fall back to the other selection. Only the primary opening OK includes loc=primary.
       A payload request needs separate consent under kitty-clipboard-focused-payload-read.
       Use EBUSY for slot contention or temporary inventory validation failure. One broker ticket binds occurrence,
       reset epoch and FIFO head. Copy at most 256 complete names and 4096 bytes including newline separators.
@@ -42896,8 +42924,8 @@ reconciliation:
     uses selection and inventory in wattle-platform/src/clipboard.zig at the build.zig.zon pin 1de4ce5b.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-12-12'
-    scope: Focused ordinary Wayland metadata inventory through Wattle
+    as_of: '2026-12-13'
+    scope: Focused Wayland clipboard and primary inventory through Wattle
     intent: target
     status: PARTIAL
     owners:
@@ -42935,15 +42963,21 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: oversized inventory reports busy only to its focused pane and grants no write authority
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: primary read permissions bind the selection through snapshot admission
+      relation: protocol-family
     verified_subset: VT and broker tests cover rollback, slot contention, allocation retry without provider replay,
       reset, expiry and dead owners. On private KWin, an independent SDL 3.4.22 Wayland provider recorded zero data
       callbacks and one cleanup each across seven offers. The app returned exact ordered lists for initial, replacement,
       empty and recovered selections. Separate offers at 256 names and 4096 metadata bytes included the provider
       marker before filtering. Both passed. Count and byte overflow returned EBUSY before DSR, previously EPERM on
-      20743e3. At 38a5adf background, mixed and payload requests returned EPERM. Focused primary listing returned ENOSYS.
+      20743e3. At 38a5adf background, mixed and payload requests returned EPERM. At that revision primary listing returned ENOSYS.
+      The primary-capable host listed a private peer offer, then direct, alias and empty MIME types and finally
+      an empty inventory after clear. Each primary OK included the location. DATA and DONE omitted it.
+      A separate client retrieved the original bytes from a one-shot primary source after listing and denial.
     boundary: An oversized offer identifies the focused error recipient only. It cannot authorize a write, payload
       transfer or metadata prefix. The Wattle inventory bound applies before transport marker filtering.
-    not_full_because: No exhaustive race or backend matrix. Payload reads, primary MIME and paste events remain separate.
+    not_full_because: No exhaustive race or backend matrix. Payload reads and paste events remain separate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42955,14 +42989,14 @@ reconciliation:
     scope: Selected solicited bare period inventory only; no actual clipboard contents or positive capability grant.
 - id: kitty-clipboard-focused-payload-read
   status: resolved-by-scoped-source-selection
-  decision_rule: one-approved-ordinary-request-and-atomic-admission
+  decision_rule: one-approved-selection-request-and-atomic-admission
   operator_alignment: Continued OSC 5522 coverage on 2026-12-12. The request and byte limits are local implementation choices.
   accepted_interpretation:
     effect: Require a fresh, displayed Allow once gesture for the exact ordered request. Show the number of
-      requested formats. Bind consent to the focused pane occurrence, reset epoch, FIFO head and observed offer.
-      A program name or password grants no authority. Accept up to 256 distinct ordinary names of at most 255
+      requested formats and the selected channel. Bind consent to the focused pane occurrence, reset epoch, FIFO head and observed offer.
+      A program name or password grants no authority. Accept up to 256 distinct MIME names of at most 255
       bytes and at most 4096 bytes with one separator per name. Reject duplicates, mixed period lists, surrounding
-      whitespace, the transport marker and primary payloads. The bare period keeps its separate metadata policy.
+      whitespace and the transport marker. The bare period keeps its separate metadata policy.
       After approval, receive each offered type once in order, one pipe at a time. All formats share 1 MiB
       of decoded data and five seconds total. Each pipe may idle for at most one second. Omit DATA for absent
       or empty formats. Temporary failure, overflow or timeout returns opening EBUSY. Denial, focus loss, expiry
@@ -42985,8 +43019,8 @@ reconciliation:
     Wattle selection and receive use the same build.zig.zon pin as inventory.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-12-12'
-    scope: Focused Wattle host reading an approved list from one ordinary offer
+    as_of: '2026-12-13'
+    scope: Focused Wattle host reading an approved list from one clipboard or primary offer
     intent: target
     status: PARTIAL
     owners:
@@ -43020,7 +43054,7 @@ reconciliation:
       test: Kitty read allocation failure preserves the request and revocation erases the snapshot
       relation: protocol-family
     - file: howl-app/src/clipboard_broker.zig
-      test: Kitty payload opt-in excludes duplicate types, surrounding whitespace, markers and primary
+      test: Kitty payload opt-in excludes duplicate types, surrounding whitespace and markers
       relation: protocol-family
     - file: howl-app/src/clipboard_broker.zig
       test: Kitty one consent covers exact ordered formats and discards incomplete or wrong batches
@@ -43040,6 +43074,9 @@ reconciliation:
     - file: howl-app/src/pty_vt.zig
       test: exited child with queued input still yields final PTY output and exit observation
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: primary read permissions bind the selection through snapshot admission
+      relation: protocol-family
     verified_subset: VT compared a detached response to stepwise framing with 8000 routing bytes, a reset
       and allocation failure armed. Worker tests exercise partial writes, blocked and closed children, reset
       under pressure, exact byte accounting and queue order. Private KWin with an independent SDL 3.4.22 Wayland
@@ -43049,8 +43086,13 @@ reconciliation:
       An empty next format succeeded at the exact limit. A second stalled format returned EBUSY and focus loss
       returned EPERM. Replacing the offer after OK while the child paused preserved the complete original 1 MiB
       and ordered DSR with one provider callback. A separate mid-response child exit retired pending writes.
+      Distinct peer data on both channels exercised the same MIME name. The primary read returned all 1 MiB
+      byte for byte. An ordered request returned the alias then direct bytes, skipping absent and empty types.
+      A ticket for one selection could not approve or complete a request on the other. One extra byte above
+      1 MiB yielded EBUSY with no partial data. A one-shot source exited after sending. Observing withdrawal
+      before commitment produced EPERM. Committing first produced the complete original payload.
     boundary: Synthetic private Wayland selections only. No persistent grant or external delivery acknowledgement.
-    not_full_because: Reads above 1 MiB, primary payloads, permission tokens and positive paste detection remain open.
+    not_full_because: Reads above 1 MiB, permission tokens and positive paste detection remain open.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43059,5 +43101,5 @@ reconciliation:
     - kitty_clipboard.mux-id
     - kitty_clipboard.password
     - kitty_clipboard.base64-admission
-    scope: One bounded ordinary clipboard request per approval.
+    scope: One bounded request on one named selection per approval.
 pending_reconciliation: []

@@ -1151,7 +1151,7 @@ test "committed clipboard stream survives backpressure without interleaving or h
         core.writes.consume(5);
         try std.testing.expectEqual(broker_module.Service.progressed, try broker.serviceInto(terminal, 5, core.clipboardOutbox()));
         try std.testing.expect(terminal.consequenceHead() == null and broker.deadline() == null);
-        broker.supersede();
+        try std.testing.expect(broker.supersede(.clipboard));
         const total = core.writes.pendingCount();
         try std.testing.expect(total > write_queue_bytes);
         const buffer = try a.alloc(u8, total);

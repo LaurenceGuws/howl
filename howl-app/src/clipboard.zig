@@ -33,7 +33,6 @@ const Origin = union(enum) { selection: Offer, drop: DragId };
 // Wattle captures the replacement before the compositor retires the
 // previous source. Neither budget allocates payload storage up front.
 const source_count = 4;
-const ordinary_budget = 2 * Terminal.KittyWriteData.max_bytes;
 
 /// Exact local destination occurrence; no borrowed pane or field pointer.
 pub const Destination = struct {
@@ -134,13 +133,14 @@ fn Selection(comptime primary: bool) type {
     const Owner = if (primary) clip.PrimaryOwner(api) else clip.Owner(api);
     return struct {
         const Self = @This();
+        const location: Terminal.KittyLocation = if (primary) .primary else .clipboard;
         owner: *Owner,
         read: ?Read = null,
 
         const publication_limits: clip.PublicationLimits = .{
             .writers = writers,
             .sources = source_count,
-            .retained_bytes = if (primary) source_count * copy_limit else ordinary_budget,
+            .retained_bytes = 2 * Terminal.KittyWriteData.max_bytes,
             .total_ns = total_ns,
             .idle_ns = idle_ns,
         };
@@ -149,7 +149,7 @@ fn Selection(comptime primary: bool) type {
         pub fn open(display: *api.Window.Display) !Self {
             return .{ .owner = try Owner.open(allocator, display, .{
                 .readers = 1,
-                .committed_bytes = if (primary) paste_limit else @max(paste_limit, broker.Batch.limit),
+                .committed_bytes = @max(paste_limit, broker.Batch.limit),
                 .accept_drops = !primary,
                 .publication = publication_limits,
             }) };
@@ -262,9 +262,8 @@ fn Selection(comptime primary: bool) type {
         /// Aliases retain a single captured blob; the terminal write is not
         /// coerced to text and no source payload is exposed before admission.
         pub fn publishKitty(self: *Self, trigger: api.Window.DataTrigger, data: *const Terminal.KittyWriteData) Terminal.KittyWriteStatus {
-            if (comptime primary) return .ENOSYS;
             const view = data.view();
-            if (view.location != .clipboard) return .ENOSYS;
+            if (view.location != location) return .EPERM;
             if (view.bytes.len > Terminal.KittyWriteData.max_bytes) return .EFBIG;
             if (view.count() == 0) {
                 self.owner.clear(trigger) catch |failure| return writeFailure(failure);
@@ -292,8 +291,8 @@ fn Selection(comptime primary: bool) type {
         /// One consent, one exact offer and one deadline across the list.
         /// Synchronous completion means no representation was available.
         pub fn beginKitty(self: *Self, ticket: broker.Ticket, approved: ?Offer, requested: broker.Inventory, now: u64) !?*broker.Batch {
-            if (comptime primary) return error.ClipboardUnavailable;
-            if (self.read != null or try self.owner.pendingDrop() != null) return error.ReadLimit;
+            if (ticket.location != location) return error.StaleDataTrigger;
+            if (self.read != null or (!primary and try self.owner.pendingDrop() != null)) return error.ReadLimit;
             if (!std.meta.eql(try self.owner.selection(), approved)) return error.ClipboardSuperseded;
             const batch = try broker.Batch.create(allocator, ticket, requested, now +| total_ns);
             errdefer batch.destroy();
@@ -587,9 +586,9 @@ test "Kitty inventory hides only the transport identity and rejects a malformed 
     try std.testing.expectEqual(0, kittyInventory(&names).available.count);
 }
 
-test "ordinary publication can retain a full Kitty offer while capturing its replacement" {
+test "each selection can retain a full Kitty offer while capturing its replacement" {
     try std.testing.expectEqual(64 * 1024 * 1024, Terminal.KittyWriteData.max_bytes);
     try std.testing.expectEqual(128 * 1024 * 1024, Clipboard.publication_limits.retained_bytes);
     try std.testing.expectEqual(4, Clipboard.publication_limits.sources);
-    try std.testing.expectEqual(4 * 1024 * 1024, Primary.publication_limits.retained_bytes);
+    try std.testing.expectEqual(128 * 1024 * 1024, Primary.publication_limits.retained_bytes);
 }

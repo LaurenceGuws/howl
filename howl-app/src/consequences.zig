@@ -305,7 +305,7 @@ test "OSC 52 focused writes retain exact input and coalesce independently of cli
     defer clear.deinit(allocator);
     try std.testing.expectEqualStrings("", clear.clipboard.?.bytes);
     try std.testing.expect(clear.primary == null);
-    broker.supersede();
+    try std.testing.expect(broker.supersede(.clipboard));
     try std.testing.expectEqual(0, broker.writeTicket(owner).?);
 }
 

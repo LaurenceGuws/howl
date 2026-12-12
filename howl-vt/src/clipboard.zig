@@ -144,7 +144,8 @@ pub const KittyReadRequest = struct {
         // Seven-bit OSC/ST, longest fixed header, unfiltered id and
         // up to one extra Base64 quartet per independently padded chunk.
         const header = "\x1b]5522;type=read:status=DATA:id=:mime=;\x1b\\".len + self.routing_bytes;
-        return (packets + 2) * header + metadata + encoder.calcSize(snapshot_limit) + packets * 4 <= replies.max_bytes;
+        const opening_extra: usize = if (self.location == .primary) ":loc=primary".len else 0;
+        return opening_extra + (packets + 2) * header + metadata + encoder.calcSize(snapshot_limit) + packets * 4 <= replies.max_bytes;
     }
 };
 
@@ -303,10 +304,10 @@ fn appendKittyResponse(output: *replies.Buffer, request: KittyStart, status: Kit
 
 // Validate every representation before committing the FIFO head. Empty
 // items stand for unavailable or empty types in their exact requested slot.
-fn validateSnapshot(raw: []const u8, items: []const Representation, scratch: *KittyReadScratch) KittyReadError!KittyStart {
+fn validateSnapshot(raw: []const u8, location: KittyLocation, items: []const Representation, scratch: *KittyReadScratch) KittyReadError!KittyStart {
     if (raw.len > consequences.retained_packet_bytes_max) return error.InvalidClipboardResponse;
     const request = kittyStart(raw, scratch) orelse return error.InvalidClipboardResponse;
-    if (!request.valid or request.kind != .read or request.location != .clipboard) return error.InvalidClipboardResponse;
+    if (!request.valid or request.kind != .read or request.location != location) return error.InvalidClipboardResponse;
     var types = readRequest(request).names();
     var remaining: usize = std.math.maxInt(u32);
     for (items) |item| {
@@ -323,6 +324,7 @@ fn validateSnapshot(raw: []const u8, items: []const Representation, scratch: *Ki
 pub const ReadStream = struct {
     /// A complete maximum packet always fits this caller-owned window.
     pub const window = replies.max_bytes;
+    location: KittyLocation,
     route: KittyReadScratch = undefined,
     route_len: usize = 0,
     items: []const Representation,
@@ -332,10 +334,10 @@ pub const ReadStream = struct {
 
     /// Copy routing before the request retires. Compute the exact pending
     /// byte count without touching payload contents or allocating wire data.
-    pub fn init(raw: []const u8, items: []const Representation) KittyReadError!ReadStream {
+    pub fn init(raw: []const u8, location: KittyLocation, items: []const Representation) KittyReadError!ReadStream {
         var scratch: KittyReadScratch = undefined;
-        const request = try validateSnapshot(raw, items, &scratch);
-        var stream: ReadStream = .{ .items = items };
+        const request = try validateSnapshot(raw, location, items, &scratch);
+        var stream: ReadStream = .{ .location = location, .items = items };
         for (request.id) |byte| {
             if (!routeByte(byte)) continue;
             stream.route[stream.route_len] = byte;
@@ -344,6 +346,7 @@ pub const ReadStream = struct {
         const common = "\x1b]5522;type=read:status=\x1b\\".len + if (stream.route_len == 0) 0 else ":id=".len + stream.route_len;
         const encoder = std.base64.standard.Encoder;
         var total: u64 = 2 * common + "OKDONE".len;
+        if (location == .primary) total += ":loc=primary".len;
         for (items) |item| {
             const header = common + "DATA:mime=;".len + encoder.calcSize(item.mime.len);
             const whole: u64 = item.bytes.len / max_read_chunk;
@@ -358,7 +361,7 @@ pub const ReadStream = struct {
     // Only advance after each whole packet has been admitted. A partially
     // filled window can stop before any DATA or the final DONE.
     fn append(self: *ReadStream, output: *replies.Buffer) replies.AppendError!void {
-        const request: KittyStart = .{ .kind = .read, .id = self.route[0..self.route_len], .valid = true, .location = .clipboard, .mime_types = "" };
+        const request: KittyStart = .{ .kind = .read, .id = self.route[0..self.route_len], .valid = true, .location = self.location, .mime_types = "" };
         if (!self.started) {
             try appendKittyResponse(output, request, .OK, "", "");
             self.started = true;
@@ -395,8 +398,8 @@ pub const ReadStream = struct {
 };
 
 /// Small responses use the same packet serializer in a single VT turn.
-pub fn appendSnapshot(output: *replies.Buffer, raw: []const u8, items: []const Representation) KittyReadError!void {
-    var stream = try ReadStream.init(raw, items);
+pub fn appendSnapshot(output: *replies.Buffer, raw: []const u8, location: KittyLocation, items: []const Representation) KittyReadError!void {
+    var stream = try ReadStream.init(raw, location, items);
     var remaining: usize = snapshot_limit;
     for (items) |item| {
         if (item.bytes.len > remaining) return error.InvalidClipboardResponse;

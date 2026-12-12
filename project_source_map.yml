@@ -109,8 +109,8 @@ experimental:
     into the existing canonical worker or checked field. clipboard_ui.zig
     owns focus, service turns, prompt painting and consent gestures.
     Wattle retains a real release ticket for opaque
-    Kitty MIME publication; its selection observation revokes older
-    uncommitted consent. clipboard_broker.zig remains the sole transaction
+    Kitty MIME publication. A replacement revokes uncommitted consent
+    for that selection only. clipboard_broker.zig remains the sole transaction
     owner. Primary selection specializes the same Wattle transfer owner
     with a separate lease, byte budget and reactor interests. Shared
     gesture routing chooses local highlight release/middle paste only
@@ -124,12 +124,13 @@ experimental:
     and transfers owned bytes. Window checks and consumes the original
     trigger once per channel. Failed writes never wait for later input.
     One fresh read approval binds an ordered MIME list to the current
-    ordinary offer. clipboard.zig schedules one Wattle pipe at a time
+    clipboard or primary offer. clipboard.zig schedules one Wattle pipe at a time
     against the same deadline. It moves the complete opaque batch to
     clipboard_broker.zig. VT validates the complete representation list
     before admission. Large replies move to pty_vt.zig for ordered writes
     from a VT packet cursor. The broker can serve other panes immediately.
-    Primary Kitty MIME payloads remain refused. Incoming copy drops share the ordinary
+    VT checks the selection on inventory, payload and streamed replies.
+    Incoming copy drops share the ordinary
     receive owner, with exact hover/drop/pane occurrence and geometry
     checked by main.zig; desktop.zig owns local URI-list decoding
     and path quoting/text admission. Finish follows copied

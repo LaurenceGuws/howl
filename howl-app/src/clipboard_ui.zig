@@ -29,7 +29,7 @@ pub fn wakeClipboardWorkers(self: *Host) void {
 /// Bind or revoke the exact broker focus occurrence.
 pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
     const broker = self.broker orelse return;
-    if (!broker.updateFocus(owner, self.clipboard_selection == .oversized, self.clipboardNow())) return;
+    if (!broker.updateFocus(owner, .{ .clipboard = self.clipboard_selection.availability(), .primary = self.primary_selection.availability() }, self.clipboardNow())) return;
     reset(self);
     self.retireClipboardApproval();
     wakeClipboardWorkers(self);
@@ -38,9 +38,9 @@ pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
 // A newer local copy or observed external selection invalidates consent
 // for an earlier uncommitted write, even if the pane remains focused.
 /// A newer selection revokes uncommitted clipboard work.
-pub fn clipboardSuperseded(self: *Host) void {
+pub fn clipboardSuperseded(self: *Host, location: @import("howl_vt").Terminal.KittyLocation) void {
     const broker = self.broker orelse return;
-    broker.supersede();
+    if (!broker.supersede(location)) return;
     reset(self);
     self.retireClipboardApproval();
     wakeClipboardWorkers(self);
@@ -58,7 +58,7 @@ fn reset(self: *Host) void {
 pub fn syncClipboardFocus(self: *Host) void {
     if (self.broker == null) return;
     const owner: ?u64 = blk: {
-        if (!self.workspace.running or !self.focused or self.window.closed or self.clipboard_selection == .unknown or self.workspace.tab_count == 0 or
+        if (!self.workspace.running or !self.focused or self.window.closed or self.workspace.tab_count == 0 or
             self.rename_editor != null or self.palette != null or self.settings_editor != null or
             self.chooser != null or self.pane().finder != null) break :blk null;
         const worker = self.pane().owner orelse break :blk null;
@@ -117,7 +117,7 @@ pub fn turn(self: *Host) void {
         .inventory => |ticket| {
             reset(self);
             if (!broker.takeInventory(ticket, self.clipboardNow())) return;
-            const result = self.clipboardInventory();
+            const result = self.clipboardInventory(ticket.location);
             const recorded = broker.recordInventory(ticket, result, self.clipboardNow());
             std.debug.assert(recorded);
             wakeClipboardWorkers(self);
@@ -209,14 +209,18 @@ pub fn draw(self: *Host, sink: *Chrome) !?Consent {
     try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = box.width - 2, .height = box.height - 2 }, colors.title, chrome.Geometry.chip_radius - 1);
     const inner = box.x + 14;
     const line_width = box.width - 28;
-    try sink.plainLabel(if (prompt_value.read_count != 0) "Allow one clipboard read?" else "Allow one clipboard write?", .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
+    const primary = prompt_value.ticket.location == .primary;
+    const heading = if (primary)
+        (if (prompt_value.read_count != 0) "Allow one primary read?" else "Allow one primary write?")
+    else if (prompt_value.read_count != 0) "Allow one clipboard read?" else "Allow one clipboard write?";
+    try sink.plainLabel(heading, .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
     var identity: [96]u8 = undefined;
-    const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · ordinary clipboard", .{ self.workspace.active + 1, self.tab().tree.active + 1 });
+    const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · {s}", .{ self.workspace.active + 1, self.tab().tree.active + 1, if (primary) "primary selection" else "ordinary clipboard" });
     try sink.menuLabel(label, .{ .x = inner, .y = box.y + 38, .width = line_width, .height = 24 }, inner, colors.muted);
     const detail = switch (prompt_value.read_count) {
-        0 => "This terminal may replace the clipboard once.",
-        1 => "Send clipboard data to this terminal once.",
-        else => try std.fmt.bufPrint(&identity, "Send up to {d} clipboard formats once.", .{prompt_value.read_count}),
+        0 => if (primary) "This terminal may replace the selection once." else "This terminal may replace the clipboard once.",
+        1 => if (primary) "Send selected data to this terminal once." else "Send clipboard data to this terminal once.",
+        else => try std.fmt.bufPrint(&identity, "Send up to {d} {s} formats once.", .{ prompt_value.read_count, if (primary) "selected" else "clipboard" }),
     };
     try sink.menuLabel(detail, .{ .x = inner, .y = box.y + 65, .width = line_width, .height = 24 }, inner, colors.text);
     try Paint.drawSettingsControl(self, sink, buttons.allow, false);

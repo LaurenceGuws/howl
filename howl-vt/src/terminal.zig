@@ -9125,8 +9125,8 @@ pub const Terminal = struct {
 
     /// Atomically answer a period-only inventory query with one bounded
     /// metadata packet. No partial read cursor or reply survives rejection.
-    pub fn replyKittyClipboardInventory(self: *Terminal, generation: u64, names: []const []const u8) KittyReadReplyError!void {
-        return self.replyKittySnapshot(generation, .{ .inventory = names });
+    pub fn replyKittyClipboardInventory(self: *Terminal, generation: u64, location: KittyLocation, names: []const []const u8) KittyReadReplyError!void {
+        return self.replyKittySnapshot(generation, location, .{ .inventory = names });
     }
 
     /// Total decoded bytes across all representations in one reply.
@@ -9139,22 +9139,22 @@ pub const Terminal = struct {
 
     /// Irreversibly admit the exact ordered snapshot into an exclusive
     /// caller-owned output tail. Keep all item borrows stable until DONE.
-    pub fn takeKittyClipboardStream(self: *Terminal, generation: u64, items: []const KittyRepresentation) KittyReadReplyError!KittyReadStream {
+    pub fn takeKittyClipboardStream(self: *Terminal, generation: u64, location: KittyLocation, items: []const KittyRepresentation) KittyReadReplyError!KittyReadStream {
         self.requireNoPreparedResize();
         const request = try self.kittyClipboardHead(generation);
         if (request.read_started) return error.InvalidClipboardResponse;
         if (self.reply_buffer.len() != 0) return error.ReplyLimit;
-        const stream = try KittyReadStream.init(request.payload, items);
+        const stream = try KittyReadStream.init(request.payload, location, items);
         self.consequences.consumeHead(generation) catch return error.StaleClipboardRequest;
         advanceIdentity(&self.semantic_sequence);
         self.content_sequence = self.semantic_sequence;
         return stream;
     }
 
-    /// Admit all requested ordinary representations together. Missing
+    /// Admit all requested representations for this selection together. Missing
     /// and empty types occupy their exact slot without emitting DATA.
-    pub fn replyKittyClipboardPayload(self: *Terminal, generation: u64, items: []const KittyRepresentation) KittyReadReplyError!void {
-        return self.replyKittySnapshot(generation, .{ .payload = items });
+    pub fn replyKittyClipboardPayload(self: *Terminal, generation: u64, location: KittyLocation, items: []const KittyRepresentation) KittyReadReplyError!void {
+        return self.replyKittySnapshot(generation, location, .{ .payload = items });
     }
 
     const KittySnapshot = union(enum) {
@@ -9162,7 +9162,7 @@ pub const Terminal = struct {
         payload: []const KittyRepresentation,
     };
 
-    fn replyKittySnapshot(self: *Terminal, generation: u64, snapshot: KittySnapshot) KittyReadReplyError!void {
+    fn replyKittySnapshot(self: *Terminal, generation: u64, location: KittyLocation, snapshot: KittySnapshot) KittyReadReplyError!void {
         self.requireNoPreparedResize();
         const request = try self.kittyClipboardHead(generation);
         if (request.read_started) return error.InvalidClipboardResponse;
@@ -9174,12 +9174,12 @@ pub const Terminal = struct {
                 var scratch: KittyReadScratch = undefined;
                 const read = clipboard_mod.inspectKittyRead(request.payload, &scratch) orelse return error.InvalidClipboardResponse;
                 if (!std.mem.eql(u8, read.mime_types, ".")) return error.InvalidClipboardResponse;
-                const start = try clipboard_mod.appendKittyRead(output, request.payload, null, .{ .begin = read.location });
+                const start = try clipboard_mod.appendKittyRead(output, request.payload, null, .{ .begin = location });
                 const listed = try clipboard_mod.appendKittyRead(output, request.payload, start, .{ .list = .{ .names = names, .last = true } });
                 const done = try clipboard_mod.appendKittyRead(output, request.payload, listed, .done);
                 std.debug.assert(done == null);
             },
-            .payload => |items| try clipboard_mod.appendSnapshot(output, request.payload, items),
+            .payload => |items| try clipboard_mod.appendSnapshot(output, request.payload, location, items),
         }
         self.consequences.consumeHead(generation) catch return error.StaleClipboardRequest;
         advanceIdentity(&self.semantic_sequence);

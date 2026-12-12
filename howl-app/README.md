@@ -443,20 +443,21 @@ delivery. The Kitty clipboard broker owns consent requests. Wattle arms a succes
 prompt after its frame callback and earlier input drain. A matching
 fresh press/release authorizes only that broker ticket; publication uses
 the release's exact one-use selection authority, retired on newer input,
-focus/selection replacement or expiry. Explicit approval can publish
-opaque MIME bundles or clear the ordinary selection; aliases share a
-captured blob. Each approved Kitty write can carry up to 64 MiB of
-unique payload. The ordinary provider retains up to 128 MiB across four
-sources so a full replacement can coexist with the previous offer. It
-allocates on demand. VT staging has its own 64 MiB bound. Source or byte
-contention returns EBUSY. DONE acknowledges local queue admission.
-Text copy still caps each offer at 1 MiB and primary retains at most
-4 MiB. Focused period-only queries copy MIME names without fetching
+focus loss, replacement of that selection or expiry. Each prompt names
+the requested selection. Approval can publish an opaque MIME bundle
+or clear that selection. Aliases share a captured blob. Each approved Kitty
+write can carry up to 64 MiB of unique payload. Each selection retains
+up to 128 MiB across four sources so a full replacement can coexist
+with the previous offer. It allocates on demand. VT staging has its own
+64 MiB bound. Source or byte contention returns EBUSY. DONE acknowledges local queue admission.
+Local text copy still caps each offer at 1 MiB. Focused period-only
+queries copy MIME names from the requested selection without fetching
 payloads. Oversized inventories return EBUSY without granting authority.
-A focused terminal can request up to 256 distinct ordinary clipboard
-formats with OSC 5522. Each name is limited to 255 bytes, with 4096 bytes
-total including one separator per name. Allow once covers the displayed
-format count for that exact request and offer. Program names and passwords
+A focused terminal can request up to 256 distinct formats from either
+the clipboard or primary selection with OSC 5522. Each name is limited
+to 255 bytes, with 4096 bytes total including one separator per name.
+Allow once covers the displayed format count for that exact request and
+offer. Program names and passwords
 grant no access. Howl reads in request order and skips missing and empty
 types. All formats share 1 MiB of opaque data and a 5 s transfer deadline.
 Each pipe also has a 1 s idle limit. Overflow or timeout returns EBUSY
@@ -469,8 +470,13 @@ PTY becomes writable. Later input and replies stay behind DONE. After
 commit, replacing the offer cannot change the approved response. A PTY
 hangup discards the undelivered suffix and preserves final child output.
 Denial, lost focus, expiry or a replaced offer before admission yields
-EPERM. Duplicate names, a period mixed with formats, the transport marker
-and primary-channel Kitty payloads are refused.
+EPERM. This includes a one-shot source that withdraws its offer before
+commitment. Howl refuses duplicate names, a period mixed with formats and
+the transport marker. Both selections share one admission slot. Replacing
+the other selection leaves a pending request intact. When the primary
+manager is absent, a focused primary request returns ENOSYS. Howl never
+substitutes ordinary clipboard data. Only the opening OK of a successful
+primary read echoes loc=primary.
 Legacy OSC 52 text writes require a focused worker and a live input ticket.
 The empty selector, c and s target the clipboard. The p selector targets
 primary. A refused write cannot wait for another input event. Howl

@@ -287,6 +287,22 @@ fn innerField(rect: layout.Rect) layout.Rect {
 
 /// Actual Local workspace with selected Window and renderer owners.
 pub const App = struct {
+    const Selection = union(enum) {
+        unavailable,
+        unknown,
+        oversized,
+        known: ?selection_clipboard.Offer,
+
+        /// Only a successfully observed selection can authorize a transfer.
+        pub fn availability(self: Selection) clipboard_broker.Broker.Availability {
+            return switch (self) {
+                .known => .ready,
+                .unknown => .unknown,
+                .unavailable => .unavailable,
+                .oversized => .oversized,
+            };
+        }
+    };
     init: std.process.Init,
     configuration: *config.Config,
     fonts: *fonts_module.Fonts,
@@ -321,7 +337,8 @@ pub const App = struct {
     clipboard_trigger: ?W.DataTrigger = null,
     osc52_trigger: ?W.DataTrigger = null,
     broker: ?*clipboard_broker.Broker = null,
-    clipboard_selection: union(enum) { unknown, oversized, known: ?selection_clipboard.Offer } = .unknown,
+    clipboard_selection: Selection = .unavailable,
+    primary_selection: Selection = .unavailable,
     clipboard_input_prompt: ?clipboard_broker.Ticket = null,
     clipboard_displayed: ?clipboard_ui.Consent = null,
     clipboard_press: ?clipboard_ui.Press = null,
@@ -382,22 +399,33 @@ pub const App = struct {
     pub fn clipboardNow(self: *const App) u64 {
         return @intCast(std.Io.Clock.awake.now(self.init.io).toNanoseconds());
     }
-    /// Metadata only; never fetch a clipboard payload on child request.
-    pub fn clipboardInventory(self: *App) clipboard_broker.InventoryResult {
-        const clipboard = if (self.clipboard) |*value| value else return .unavailable;
-        return clipboard.inventory();
+    fn checkClipboardTrigger(self: *App, location: VT.KittyLocation, trigger: W.DataTrigger) !void {
+        switch (location) {
+            .clipboard => try self.display.input.checkDataTrigger(.clipboard, trigger),
+            .primary => try self.display.input.checkDataTrigger(.primary, trigger),
+        }
+    }
+
+    /// Copy metadata from exactly the requested selection.
+    pub fn clipboardInventory(self: *App, location: VT.KittyLocation) clipboard_broker.InventoryResult {
+        return switch (location) {
+            .clipboard => if (self.clipboard) |*channel| channel.inventory() else .unavailable,
+            .primary => if (self.primary) |*channel| channel.inventory() else .unavailable,
+        };
     }
     /// Begin one batch for this release. The provider cannot
     /// choose a later offer or replace an ongoing paste.
     pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, requested: clipboard_broker.Inventory) !?*clipboard_broker.Batch {
-        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
         const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
         if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
-        try self.display.input.checkDataTrigger(.clipboard, approval.trigger);
-        return clipboard.beginKitty(ticket, approval.offer, requested, self.now);
+        try self.checkClipboardTrigger(ticket.location, approval.trigger);
+        return switch (ticket.location) {
+            .clipboard => if (self.clipboard) |*channel| channel.beginKitty(ticket, approval.offer, requested, self.now) else error.ClipboardUnavailable,
+            .primary => if (self.primary) |*channel| channel.beginKitty(ticket, approval.offer, requested, self.now) else error.ClipboardUnavailable,
+        };
     }
 
-    fn kittyReadTurn(self: *App, clipboard: *selection_clipboard.Clipboard) void {
+    fn kittyReadTurn(self: *App, comptime Channel: type, clipboard: *Channel) void {
         const ticket = clipboard.kittyTicket() orelse return;
         const broker = self.broker.?;
         if (!broker.receiving(ticket, self.clipboardNow())) {
@@ -414,17 +442,23 @@ pub const App = struct {
 
     /// Publish using only the real release ticket of this exact consent.
     pub fn clipboardPublish(self: *App, ticket: clipboard_broker.Ticket, data: *VT.KittyWriteData) VT.KittyWriteStatus {
-        const clipboard = if (self.clipboard) |*value| value else return .ENOSYS;
         const approved = self.clipboard_approval orelse return .EPERM;
         if (!std.meta.eql(approved.ticket, ticket)) return .EPERM;
-        return clipboard.publishKitty(approved.trigger, data);
+        return switch (ticket.location) {
+            .clipboard => if (self.clipboard) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
+            .primary => if (self.primary) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
+        };
     }
     /// Record the real, already delivered approval release occurrence.
     pub fn admitClipboardApproval(self: *App, ticket: clipboard_broker.Ticket) bool {
         const trigger = self.clipboard_trigger orelse return false;
-        self.display.input.checkDataTrigger(.clipboard, trigger) catch return false;
-        if (self.clipboard_selection != .known) return false;
-        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger, .offer = self.clipboard_selection.known };
+        self.checkClipboardTrigger(ticket.location, trigger) catch return false;
+        const selected = switch (ticket.location) {
+            .clipboard => self.clipboard_selection,
+            .primary => self.primary_selection,
+        };
+        if (selected != .known) return false;
+        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger, .offer = selected.known };
         return true;
     }
     /// Retire transport authority independently of the broker's copied payload.
@@ -461,16 +495,23 @@ pub const App = struct {
     const clipboardSuperseded = clipboard_ui.clipboardSuperseded;
 
     fn observeClipboard(self: *App) void {
-        const clipboard = if (self.clipboard) |*value| value else return;
-        const selected: @FieldType(App, "clipboard_selection") = if (clipboard.selection()) |offer|
-            .{ .known = offer }
-        else |failure| switch (failure) {
-            error.MimeLimit => .oversized,
-            else => .unknown,
-        };
-        if (std.meta.eql(selected, self.clipboard_selection)) return;
-        if (self.clipboard_selection == .known) self.clipboardSuperseded();
-        self.clipboard_selection = selected;
+        var changed = false;
+        inline for (.{ &self.clipboard, &self.primary }, .{ &self.clipboard_selection, &self.primary_selection }, .{ VT.KittyLocation.clipboard, VT.KittyLocation.primary }) |channel, observed, location| {
+            if (channel.*) |*owner| {
+                const selected: Selection = if (owner.selection()) |offer|
+                    .{ .known = offer }
+                else |failure| switch (failure) {
+                    error.MimeLimit => .oversized,
+                    else => .unknown,
+                };
+                if (!std.meta.eql(selected, observed.*)) {
+                    if (observed.* == .known) self.clipboardSuperseded(location);
+                    observed.* = selected;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) return;
         clipboard_ui.syncClipboardFocus(self);
     }
 
@@ -515,7 +556,7 @@ pub const App = struct {
                 const y = mouse.logical(b.at.y);
                 var fresh = self.clipboardGeometryCurrent();
                 if (self.clipboard_trigger) |trigger| {
-                    self.display.input.checkDataTrigger(.clipboard, trigger) catch {
+                    self.checkClipboardTrigger(if (prompt) |value| value.ticket.location else .clipboard, trigger) catch {
                         fresh = false;
                     };
                 } else fresh = false;
@@ -822,7 +863,9 @@ pub const App = struct {
             if (drop.phase == .awaiting_read) {
                 // Share the ordinary receive lane and revoke any previous
                 // primary paste; a drop is never a second pending paste.
-                if (self.primary) |*primary| try primary.cancel();
+                if (self.primary) |*primary| {
+                    if (primary.kittyTicket() == null) try primary.cancel();
+                }
                 try clipboard.beginDrop(drop.id, destination_target.destination, self.now);
             } else if (drop.phase != .reading) return error.DropNotComplete;
             const complete = (try clipboard.readTurn(destination_target.destination, self.now)) orelse return;
@@ -865,13 +908,14 @@ pub const App = struct {
 
     fn cancelClipboardRead(self: *App) void {
         self.drop_choice = null;
-        if (self.clipboard) |*clipboard| {
-            if (clipboard.kittyTicket()) |ticket| {
-                if (self.broker.?.receiving(ticket, self.clipboardNow())) self.clipboardSuperseded();
+        inline for (.{ &self.clipboard, &self.primary }) |slot| {
+            if (slot.*) |*channel| {
+                if (channel.kittyTicket()) |ticket| {
+                    if (self.broker.?.receiving(ticket, self.clipboardNow())) self.clipboardSuperseded(ticket.location);
+                }
+                channel.cancel() catch |failure| self.report(failure);
             }
-            clipboard.cancel() catch |failure| self.report(failure);
         }
-        if (self.primary) |*primary| primary.cancel() catch |failure| self.report(failure);
     }
 
     /// Publish the exact completed user selection on primary only.
@@ -887,7 +931,7 @@ pub const App = struct {
         };
         defer allocator.free(bytes);
         if (bytes.len == 0) return;
-        // No ordinary broker supersession: the channels are independent.
+        self.clipboardSuperseded(.primary);
         try primary.publish(trigger, bytes);
     }
 
@@ -912,15 +956,17 @@ pub const App = struct {
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
         const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
-        self.clipboardSuperseded();
+        self.clipboardSuperseded(.clipboard);
         try clipboard.publish(self.clipboard_trigger, bytes);
     }
 
     fn clipboardTurn(self: *App) void {
-        if (self.clipboard != null) {
+        if (self.broker != null) {
             self.observeClipboard();
             clipboard_ui.turn(self);
-            self.kittyReadTurn(&self.clipboard.?);
+            inline for (.{ &self.clipboard, &self.primary }) |slot| {
+                if (slot.*) |*channel| self.kittyReadTurn(@TypeOf(channel.*), channel);
+            }
             if (self.clipboard_approval) |approved| {
                 if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
             }
@@ -1648,7 +1694,7 @@ pub const App = struct {
             self.clipboard_trigger = event.dataTrigger();
             defer self.clipboard_trigger = null;
             if (self.clipboard_approval != null and (self.clipboard_trigger != null or event.value == .keyboard_map or event.value == .pointer_leave))
-                self.clipboardSuperseded();
+                self.clipboardSuperseded(self.clipboard_approval.?.ticket.location);
             // Keep the delivered occurrence for asynchronous terminal output.
             // Window owns the serial and consumes it once per selection.
             if (self.broker) |broker| {
@@ -2229,11 +2275,11 @@ pub fn main(initial: std.process.Init) !void {
         error.ClipboardUnavailable, error.SeatRequired => null,
         else => return failure,
     };
-    if (app.clipboard != null) app.broker = &broker;
     app.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
         error.PrimarySelectionUnavailable, error.SeatRequired => null,
         else => return failure,
     };
+    if (app.clipboard != null or app.primary != null) app.broker = &broker;
     app.now = try api.wait.nowNs();
     try workspace.createTab(&app, try workspace.startup(&app), null);
     while (app.workspace.running and !surface.closed) {

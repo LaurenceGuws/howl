@@ -4993,27 +4993,28 @@ test "Kitty period inventory reply admits all three packets atomically or retain
     const fill = try reply_fill.fill(&terminal, std.testing.allocator, expected_reply_bytes - expected.len + 1, false);
     defer std.testing.allocator.free(fill);
     const sequence = terminal.semanticSequence();
-    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardInventory(id, &.{ "text/plain", "image/png" }));
+    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardInventory(id, .clipboard, &.{ "text/plain", "image/png" }));
     try std.testing.expectEqualStrings(fill, terminal.replyBytes());
     try std.testing.expectEqual(sequence, terminal.semanticSequence());
     try std.testing.expectEqual(id, terminal.consequenceHead().?.id());
     try std.testing.expect(!terminal.consequenceHead().?.requiresReply());
     try consumeReplies(&terminal);
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardInventory(id, &.{"bad name"}));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardInventory(id, .clipboard, &.{"bad name"}));
     try std.testing.expectEqualStrings("", terminal.replyBytes());
-    try terminal.replyKittyClipboardInventory(id, &.{ "text/plain", "image/png" });
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardInventory(id, .primary, &.{}));
+    try terminal.replyKittyClipboardInventory(id, .clipboard, &.{ "text/plain", "image/png" });
     try std.testing.expectEqualStrings(expected, terminal.replyBytes());
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
-    try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardInventory(id, &.{}));
+    try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardInventory(id, .clipboard, &.{}));
     try consumeReplies(&terminal);
     try feed(&terminal, "\x1b]5522;type=read;LiB0ZXh0L3BsYWlu\x07");
     const mixed = terminal.consequenceHead().?.id();
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardInventory(mixed, &.{"text/plain"}));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardInventory(mixed, .clipboard, &.{"text/plain"}));
     try std.testing.expectEqualStrings("", terminal.replyBytes());
     try terminal.declineKittyClipboard(mixed);
     try consumeReplies(&terminal);
     try feed(&terminal, start);
-    try terminal.replyKittyClipboardInventory(terminal.consequenceHead().?.id(), &.{});
+    try terminal.replyKittyClipboardInventory(terminal.consequenceHead().?.id(), .clipboard, &.{});
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=meta\x1b\\\x1b]5522;type=read:status=DATA:id=meta:mime=Lg==\x1b\\\x1b]5522;type=read:status=DONE:id=meta\x1b\\", terminal.replyBytes());
 }
 
@@ -5027,21 +5028,21 @@ test "Kitty single MIME snapshot rolls back every packet before retry and reject
     const fill = try reply_fill.fill(&terminal, std.testing.allocator, expected_reply_bytes - expected.len + 1, false);
     defer std.testing.allocator.free(fill);
     const sequence = terminal.semanticSequence();
-    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardPayload(id, &.{.{ .mime = "a", .bytes = "\x00\xff" }}));
+    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "a", .bytes = "\x00\xff" }}));
     try std.testing.expectEqualStrings(fill, terminal.replyBytes());
     try std.testing.expectEqual(sequence, terminal.semanticSequence());
     try std.testing.expectEqual(id, terminal.consequenceHead().?.id());
     try consumeReplies(&terminal);
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(id, &.{.{ .mime = "b", .bytes = "bad" }}));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "b", .bytes = "bad" }}));
     const excess: [Terminal.kitty_snapshot_limit + 1]u8 = @splat(0);
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(id, &.{.{ .mime = "a", .bytes = &excess }}));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "a", .bytes = &excess }}));
     try std.testing.expectEqualStrings("", terminal.replyBytes());
-    try terminal.replyKittyClipboardPayload(id, &.{.{ .mime = "a", .bytes = "\x00\xff" }});
+    try terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "a", .bytes = "\x00\xff" }});
     try std.testing.expectEqualStrings(expected, terminal.replyBytes());
-    try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardPayload(id, &.{.{ .mime = "a", .bytes = "" }}));
+    try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "a", .bytes = "" }}));
     try consumeReplies(&terminal);
     try feed(&terminal, start);
-    try terminal.replyKittyClipboardPayload(terminal.consequenceHead().?.id(), &.{.{ .mime = "a", .bytes = "" }});
+    try terminal.replyKittyClipboardPayload(terminal.consequenceHead().?.id(), .clipboard, &.{.{ .mime = "a", .bytes = "" }});
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=ab\x1b\\\x1b]5522;type=read:status=DONE:id=ab\x1b\\", terminal.replyBytes());
     try consumeReplies(&terminal);
     for ([_][]const u8{ "type=read;Lg==", "type=read;YSBi", "type=read:loc=primary;YQ==" }) |raw| {
@@ -5049,7 +5050,7 @@ test "Kitty single MIME snapshot rolls back every packet before retry and reject
         try feed(&terminal, raw);
         try feed(&terminal, "\x07");
         const next = terminal.consequenceHead().?.id();
-        try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(next, &.{.{ .mime = "a", .bytes = "bad" }}));
+        try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(next, .clipboard, &.{.{ .mime = "a", .bytes = "bad" }}));
         try std.testing.expectEqualStrings("", terminal.replyBytes());
         try terminal.declineKittyClipboard(next);
         try consumeReplies(&terminal);
@@ -5062,7 +5063,7 @@ test "Kitty maximum atomic payload fits with a near maximum routing id and three
     const routing: [8100]u8 = @splat('x');
     try feed(&terminal, "\x1b]5522;type=read:id=" ++ routing ++ ";YQ==\x07");
     const data: [12288]u8 = @splat(0xff);
-    try terminal.replyKittyClipboardPayload(terminal.consequenceHead().?.id(), &.{.{ .mime = "a", .bytes = &data }});
+    try terminal.replyKittyClipboardPayload(terminal.consequenceHead().?.id(), .clipboard, &.{.{ .mime = "a", .bytes = &data }});
     const response = terminal.replyBytes();
     try std.testing.expectEqual(5, std.mem.count(u8, response, &routing));
     try std.testing.expectEqual(3, std.mem.count(u8, response, "status=DATA"));
@@ -5081,24 +5082,24 @@ test "Kitty batch preserves order across absent types and rolls back a blocked f
         .{ .mime = "b", .bytes = "" },
         .{ .mime = "c", .bytes = "\x01" },
     };
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(head, items[0..2]));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(head, .clipboard, items[0..2]));
     std.mem.swap(Terminal.KittyRepresentation, &items[0], &items[2]);
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(head, &items));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(head, .clipboard, &items));
     std.mem.swap(Terminal.KittyRepresentation, &items[0], &items[2]);
     const full: [Terminal.kitty_snapshot_limit]u8 = @splat(0xff);
     items[1].bytes = &full;
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(head, &items));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardPayload(head, .clipboard, &items));
     items[1].bytes = "";
     try std.testing.expectEqualStrings("", terminal.replyBytes());
     const fill = try reply_fill.fill(&terminal, std.testing.allocator, expected_reply_bytes - expected.len + 1, false);
     defer std.testing.allocator.free(fill);
     const sequence = terminal.semanticSequence();
-    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardPayload(head, &items));
+    try std.testing.expectError(error.ReplyLimit, terminal.replyKittyClipboardPayload(head, .clipboard, &items));
     try std.testing.expectEqual(sequence, terminal.semanticSequence());
     try std.testing.expectEqualStrings(fill, terminal.replyBytes());
     try std.testing.expectEqual(head, terminal.consequenceHead().?.id());
     try consumeReplies(&terminal);
-    try terminal.replyKittyClipboardPayload(head, &items);
+    try terminal.replyKittyClipboardPayload(head, .clipboard, &items);
     try std.testing.expectEqualStrings(expected, terminal.replyBytes());
 }
 
@@ -5108,7 +5109,7 @@ test "Kitty detached reply matches stepwise framing across windows after reset w
     var terminal = try Terminal.init(failing.allocator(), 3, 8);
     defer terminal.deinit();
     const route: [8000]u8 = @splat('r');
-    const packet = "\x1b]5522;type=read:id=a/" ++ route ++ ";YSBiIGM=\x07";
+    const packet = "\x1b]5522;type=read:loc=primary:id=a/" ++ route ++ ";YSBiIGM=\x07";
     const data = try a.alloc(u8, 65537);
     defer a.free(data);
     for (data, 0..) |*byte, i| byte.* = @truncate(i);
@@ -5123,7 +5124,7 @@ test "Kitty detached reply matches stepwise framing across windows after reset w
     defer expected.deinit(a);
     try feed(&terminal, packet);
     const first = terminal.consequenceHead().?.id();
-    try terminal.replyKittyClipboardRead(first, .{ .begin = .clipboard });
+    try terminal.replyKittyClipboardRead(first, .{ .begin = .primary });
     for (items) |item| {
         var rest = item.bytes;
         while (rest.len > 0) {
@@ -5140,20 +5141,21 @@ test "Kitty detached reply matches stepwise framing across windows after reset w
     try feed(&terminal, "\x1b[5n" ++ packet);
     const id = terminal.consequenceHead().?.id();
     const before = terminal.semanticSequence();
-    try std.testing.expectError(error.ReplyLimit, terminal.takeKittyClipboardStream(id, &items));
+    try std.testing.expectError(error.ReplyLimit, terminal.takeKittyClipboardStream(id, .primary, &items));
     try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
     try std.testing.expectEqual(before, terminal.semanticSequence());
     try consumeReplies(&terminal);
     const sequence = terminal.semanticSequence();
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardStream(id, items[0..2]));
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardStream(id, .primary, items[0..2]));
     try std.testing.expectEqual(sequence, terminal.semanticSequence());
     try std.testing.expectEqual(id, terminal.consequenceHead().?.id());
 
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
-    var stream = try terminal.takeKittyClipboardStream(id, &items);
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardStream(id, .clipboard, &items));
+    var stream = try terminal.takeKittyClipboardStream(id, .primary, &items);
     try std.testing.expect(terminal.consequenceHead() == null);
-    try std.testing.expectError(error.StaleClipboardRequest, terminal.takeKittyClipboardStream(id, &items));
+    try std.testing.expectError(error.StaleClipboardRequest, terminal.takeKittyClipboardStream(id, .primary, &items));
     terminal.hardReset();
     try std.testing.expectEqual(expected.items.len, stream.remaining);
     var bytes: [Terminal.KittyReadStream.window]u8 = undefined;
