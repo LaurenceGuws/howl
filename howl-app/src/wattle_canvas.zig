@@ -37,6 +37,17 @@ fn outsideBand(command: commands.Command, offset: i32, width: u16) bool {
     return left >= width or left + ink.width <= 0;
 }
 
+const RetentionAdmission = enum {
+    replay,
+    compare,
+    favorable,
+    denied,
+
+    fn wantsDamage(self: RetentionAdmission) bool {
+        return self == .compare or self == .favorable;
+    }
+};
+
 const RepairWork = struct {
     snapshot: *const Snapshot,
     visits: u64 = 0,
@@ -59,17 +70,19 @@ const RepairWork = struct {
         }
     }
 
-    fn worthwhile(self: RepairWork) bool {
+    fn assess(self: RepairWork, resident: bool) RetentionAdmission {
         const full = range(self.snapshot, 0, self.snapshot.rows) + 1;
-        if (self.visits >= full) return false;
-        const avoided = full - self.visits;
         const pixels = @as(u64, self.snapshot.surface.width) * self.snapshot.surface.height;
-        // R54/R56: about 0.1us per avoided visit on the large ASCII
-        // scenes, with ~0.2ms typical 1080p composition. Require at
-        // least a quarter of full work and 1 saved visit per 256 pixels
-        // (~0.8ms estimated saving at 1080p). Conservative initial
-        // policy, not a device-independent timing guarantee.
-        return avoided * 4 >= full and avoided * 256 >= pixels;
+        // R54/R56: require one saved visit per 256 pixels to seed a
+        // target. Below that many total visits even perfect damage
+        // cannot qualify, so skip the extra VT comparison.
+        if (full * 256 < pixels) return .replay;
+        const avoided = full -| self.visits;
+        // R86: applying the seed cost again on every repair repeatedly
+        // discarded useful targets near the boundary. Keep the quarter
+        // saving requirement for both admission and reuse.
+        if (avoided * 4 < full or (!resident and avoided * 256 < pixels)) return .compare;
+        return .favorable;
     }
 };
 
@@ -88,8 +101,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             // Last observed cut when replaying, actual completed repair
             // witness when a target is retained.
             witness: policy.Damage = .{},
-            favorable: u8 = 0,
-            denied: bool = false,
+            admission: RetentionAdmission = .replay,
             drawable: bool = false,
         };
         allocator: std.mem.Allocator,
@@ -140,10 +152,10 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pub fn update(self: *Self, owner: *terminal.Terminal) !void {
             if (self.owner != null and self.owner != owner) return error.WrongTerminal;
             const previous = if (self.lease) |*held| held else null;
-            // Spend at most one command per cell across both cuts under
-            // the worker lock, and only when a retained target can benefit.
-            const retained = if (!cpu and self.retention.target != null) previous else null;
-            const cut = (if (retained) |held|
+            // The last cut can qualify for comparison before allocation.
+            // Bound comparison under the lock to one grid across both cuts.
+            const compare = if (!cpu and self.retention.admission.wantsDamage()) previous else null;
+            const cut = (if (compare) |held|
                 try owner.replaceFrameWithDamage(held, &self.selection_paint, @as(usize, held.snapshot.cols) * held.snapshot.rows)
             else
                 try owner.replaceFrame(previous, &self.selection_paint)) orelse return;
@@ -177,8 +189,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             if (comptime !cpu) {
                 self.retention.witness.invalidate();
                 self.retention.drawable = false;
-                self.retention.favorable = 0;
-                self.retention.denied = false;
+                self.retention.admission = .replay;
             }
         }
 
@@ -188,7 +199,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             if (comptime !cpu) {
                 if (self.retention.target) |id| {
                     try self.renderer.destroyTarget(id);
-                } else if (self.retention.witness.content_revision == null and !self.retention.denied and self.retention.favorable == 0) return;
+                } else if (self.retention.witness.content_revision == null and self.retention.admission == .replay) return;
                 self.retention = .{};
             }
         }
@@ -269,7 +280,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 // discard optional residency and replay once.
                 error.CommandBudget, error.MappingBudget => {
                     try self.releaseRetention();
-                    self.retention.denied = true;
+                    self.retention.admission = .denied;
                 },
                 else => return failure,
             };
@@ -300,24 +311,24 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             var next = state.witness;
             var work: RepairWork = .{ .snapshot = snapshot };
             try next.repair(snapshot, &work);
-            if (state.denied or !work.worthwhile()) {
+            const prior = state.admission;
+            if (prior != .denied) state.admission = work.assess(state.target != null);
+            if (state.admission != .favorable) {
                 if (state.target) |id| try self.renderer.destroyTarget(id);
                 state.target = null;
-                state.favorable = 0;
                 state.witness = next;
                 return;
             }
             if (state.target == null) {
                 // One favorable cut is not enough to justify allocation
                 // and a full initial repair. Avoid admission churn.
-                state.favorable = @min(state.favorable + 1, 2);
-                if (state.favorable < 2) {
+                if (prior != .favorable) {
                     state.witness = next;
                     return;
                 }
                 state.target = self.renderer.createTarget(size) catch |failure| switch (failure) {
                     error.MemoryBudget, error.MappingBudget, error.TargetLimit, error.OutOfMemory, error.DeviceMemoryExhausted, error.HostMemoryExhausted, error.FormatUnavailable => {
-                        state.denied = true;
+                        state.admission = .denied;
                         state.witness = next;
                         return;
                     },
@@ -382,7 +393,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                     // after returning our exact optional target.
                     if (failure == error.MemoryBudget and self.retention.target != null) {
                         try self.releaseRetention();
-                        self.retention.denied = true;
+                        self.retention.admission = .denied;
                         break :blk try self.renderer.createTexture(view);
                     }
                 }
@@ -1263,7 +1274,8 @@ test "active pane retention follows damage admits one target and returns to repl
     defer a.free(actual);
     const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
     const surround: render.Rgb = .{ .red = 11, .green = 23, .blue = 37 };
-    const row_a: [42]u8 = @splat('a');
+    var row_a: [42]u8 = @splat('a');
+    row_a[0] = 'D';
     const row_b: [79]u8 = @splat('b');
     var escaped: [64]u8 = undefined;
     var blocker: ?gpu.TargetId = null;
@@ -1275,9 +1287,10 @@ test "active pane retention follows damage admits one target and returns to repl
                 try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H", .{row + 1}));
                 try owner.feed(if (step == 5) &row_b else &row_a);
             }
-        } else if (step == 3) {
-            // Touch most rows, but only a single resident glyph in each.
-            for (1..22) |row| try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};9HD", .{row}));
+        } else if (step <= 3) {
+            // Touch most rows before and after admission, changing only
+            // one resident glyph per row. Whole rows cannot qualify.
+            for (1..22) |row| try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};9H{s}", .{ row, if (step == 2) "a" else "D" }));
         } else if (step == 4) {
             // Cursor-only changes may retain the same content target.
             try owner.feed("\x1b[12;12H");
@@ -1293,7 +1306,8 @@ test "active pane retention follows damage admits one target and returns to repl
         try owner.flush();
         // Keep the previous cut pinned for the same comparison as the worker.
         var hint: state.HeldDamage = .{};
-        if (step == 3) {
+        if (step >= 1 and step <= 3) {
+            try std.testing.expect(candidate.retention.admission.wantsDamage());
             try std.testing.expectEqual(.budget, owner.damageFromHeld(0).status);
             hint = owner.damageFromHeld(24 * 80);
             try std.testing.expectEqual(.ready, hint.status);
@@ -1305,9 +1319,17 @@ test "active pane retention follows damage admits one target and returns to repl
         try std.testing.expect(snap.surface.width <= extent.width and snap.surface.height <= extent.height);
         // The CPU oracle repairs whole rows from the unmodified cut.
         var supplied = cut;
-        if (step == 3) supplied.row_damage = hint.bands;
+        if (hint.status == .ready) supplied.row_damage = hint.bands;
         try candidate.prepareCut(1, &supplied);
         try candidate.prepareRetainedCut(&supplied);
+        if (step == 0) {
+            // One visit short of cold admission still repays a resident target.
+            const full = RepairWork.range(snap, 0, snap.rows) + 1;
+            const pixels = @as(u64, snap.surface.width) * snap.surface.height;
+            const work: RepairWork = .{ .snapshot = snap, .visits = full - (pixels - 1) / 256 };
+            try std.testing.expectEqual(.compare, work.assess(false));
+            try std.testing.expectEqual(.favorable, work.assess(true));
+        }
         try reference.prepareCut(1, snap);
         try std.testing.expectEqual(window_target, renderer.currentTarget());
         // At least two favorable cuts are required for cold admission.
@@ -1317,7 +1339,7 @@ test "active pane retention follows damage admits one target and returns to repl
             try std.testing.expect(candidate.retention.drawable);
             try std.testing.expect(candidate.retention.target != null);
         }
-        if (step >= 7 and step <= 10) try std.testing.expect(candidate.retention.denied);
+        if (step >= 7 and step <= 10) try std.testing.expect(candidate.retention.admission == .denied);
         candidate.selection_paint = .{ .rows = snap.rows };
         candidate.selection_paint.add(0, 0, 2);
         reference.selection_paint = candidate.selection_paint;
@@ -1389,8 +1411,8 @@ test "active pane retention follows damage admits one target and returns to repl
         try std.testing.expectEqual(small_output, small_renderer.currentTarget());
         try std.testing.expectEqual(@as(u32, 1), small_renderer.info().target_count);
         try std.testing.expect(!small.retention.drawable and small.retention.target == null);
-        try std.testing.expectEqual(step >= 2, small.retention.denied);
-        if (step == 1) try std.testing.expectEqual(@as(u8, 1), small.retention.favorable);
+        try std.testing.expectEqual(step >= 2, small.retention.admission == .denied);
+        if (step == 1) try std.testing.expectEqual(.favorable, small.retention.admission);
         try reference.prepareCut(2, snap);
         reference.selection_paint = .{};
         const pane: render.Rect = .{ .x = 7, .y = 5, .width = 2 * @as(u32, snap.cell_width), .height = 2 * @as(u32, snap.cell_height) };
