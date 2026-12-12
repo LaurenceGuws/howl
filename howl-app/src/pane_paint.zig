@@ -61,18 +61,13 @@ pub const Damage = struct {
                     snapshot.content_revision > previous and snapshot.content_revision - previous == 1
                 else
                     false;
-                var changed_rows: usize = 0;
-                if (consecutive) for (0..snapshot.rows) |index| {
-                    if (self.row_generations[index] != snapshot.row_generations[index]) changed_rows += 1;
-                };
-                const narrow = consecutive and changed_rows <= 4;
                 var row: u16 = 0;
                 while (row < snapshot.rows) {
                     if (self.row_generations[row] == snapshot.row_generations[row]) {
                         row += 1;
                         continue;
                     }
-                    if (narrow) if (snapshot.row_damage[row]) |band| {
+                    if (consecutive) if (snapshot.row_damage[row]) |band| {
                         const first = row;
                         row += 1;
                         if (band.first != band.after) try sink.repairRange(first, row, .{
@@ -85,7 +80,7 @@ pub const Damage = struct {
                     };
                     const first = row;
                     row += 1;
-                    while (row < snapshot.rows and self.row_generations[row] != snapshot.row_generations[row] and (!narrow or snapshot.row_damage[row] == null)) row += 1;
+                    while (row < snapshot.rows and self.row_generations[row] != snapshot.row_generations[row] and (!consecutive or snapshot.row_damage[row] == null)) row += 1;
                     try sink.repairRange(first, row, .{
                         .x = 0,
                         .y = @intCast(@as(u32, first) * snapshot.cell_height),

@@ -257,10 +257,15 @@ pub const Terminal = opaque {
     pub fn replaceFrame(self: *Terminal, previous: ?*Frame, paint: ?*selection.Paint) FrameError!?Frame {
         return self.state().replaceFrame(previous, paint);
     }
-    /// Optionally compare the exact old pin with the accepted cut before
-    /// replacing it. No ready cut leaves both the pin and hint unchanged.
-    pub fn replaceFrameWithDamage(self: *Terminal, previous: ?*Frame, hint: *@import("output_state").HeldDamage, budget: usize) FrameError!?Frame {
-        return self.state().replaceFrameWithDamage(previous, null, hint, budget);
+    /// Transfer selection and content together. A snapshot's row bands
+    /// must describe a single revision, even when the host skipped cuts.
+    pub fn replaceFrameWithDamage(self: *Terminal, previous: *Frame, paint: *selection.Paint, budget: usize) FrameError!?Frame {
+        var hint: @import("output_state").HeldDamage = undefined;
+        var next = (try self.state().replaceFrameWithDamage(previous, paint, &hint, budget)) orelse return null;
+        if (hint.status == .ready and hint.after_revision == next.snapshot.content_revision and
+            hint.after_revision -| hint.before_revision == 1)
+            next.snapshot.row_damage = hint.bands;
+        return next;
     }
 
     /// Retires the host's held cut before destroying the terminal worker.

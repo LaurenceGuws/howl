@@ -27,9 +27,16 @@ fn pixelView(bytes: []const u8, size: commands.Size, format: render.PixelFormat)
     });
 }
 
-// Prospective canonical command visits, using the existing Damage owner.
-// Narrow clips and blink rejection may make real repair cheaper. Counting
-// whole row lists conservatively avoids walking the individual commands.
+fn outsideBand(command: commands.Command, offset: i32, width: u16) bool {
+    const ink = switch (command) {
+        .solid => |solid| solid.rect,
+        .alpha_mask => |mask| mask.destination,
+        .rgba => |image| image.destination,
+    };
+    const left = @as(i64, ink.x) + offset;
+    return left >= width or left + ink.width <= 0;
+}
+
 const RepairWork = struct {
     snapshot: *const Snapshot,
     visits: u64 = 0,
@@ -40,9 +47,16 @@ const RepairWork = struct {
         return result;
     }
 
-    /// Count the upper-bound work of an existing damage repair range.
-    pub fn repairRange(self: *RepairWork, first: u16, end: u16, _: ?commands.Rect, _: bool, clear: bool) error{}!void {
+    /// Bound repair submissions conservatively, discounting only glyphs
+    /// outside the same proven horizontal band used during replay.
+    pub fn repairRange(self: *RepairWork, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) error{}!void {
         self.visits += range(self.snapshot, first, end) + @intFromBool(clear);
+        if (narrow) {
+            const band = region.?;
+            for (self.snapshot.glyphs[first]) |glyph| {
+                if (outsideBand(glyph, -band.x, band.width)) self.visits -= 1;
+            }
+        }
     }
 
     fn worthwhile(self: RepairWork) bool {
@@ -125,7 +139,14 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         /// A backend failure never leaves a candidate cut pinned or accepted.
         pub fn update(self: *Self, owner: *terminal.Terminal) !void {
             if (self.owner != null and self.owner != owner) return error.WrongTerminal;
-            const cut = (try owner.replaceFrame(if (self.lease) |*previous| previous else null, &self.selection_paint)) orelse return;
+            const previous = if (self.lease) |*held| held else null;
+            // Spend at most one command per cell across both cuts under
+            // the worker lock, and only when a retained target can benefit.
+            const retained = if (!cpu and self.retention.target != null) previous else null;
+            const cut = (if (retained) |held|
+                try owner.replaceFrameWithDamage(held, &self.selection_paint, @as(usize, held.snapshot.cols) * held.snapshot.rows)
+            else
+                try owner.replaceFrame(previous, &self.selection_paint)) orelse return;
             self.lease = null;
             // zig-audit: acknowledge catch_unreachable
             // reason: Candidate ownership transfers from this worker exactly once.
@@ -513,13 +534,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             /// clipped subrectangle. Atlas alpha stays alpha8, intrinsic RGB stays RGBA.
             pub fn emit(self: Sink, row: i32, command: commands.Command) !void {
                 if (self.narrow_width) |width| {
-                    const ink = switch (command) {
-                        .solid => |solid| solid.rect,
-                        .alpha_mask => |mask| mask.destination,
-                        .rgba => |image| image.destination,
-                    };
-                    const left = @as(i64, ink.x) + self.x;
-                    if (left >= width or left + ink.width <= 0) return;
+                    if (outsideBand(command, self.x, width)) return;
                 }
                 switch (command) {
                     .solid => |solid| {
@@ -1213,10 +1228,10 @@ test "active pane retention follows damage admits one target and returns to repl
     const a = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 10 } });
     defer font.deinit();
-    const owner = try output.Terminal.initConfig(a, font, .{ .history_capacity = 8 });
-    // zig-audit: acknowledge catch_unreachable
-    // reason: Each exact lease retires within its iteration.
-    defer owner.deinit() catch unreachable;
+    const state = @import("output_state");
+    const owner = try state.State(false).initConfig(a, font, .{ .history_capacity = 8 });
+    defer owner.deinit();
+    defer if (owner.leased) owner.release();
     try owner.resize(24, 80);
     const extent: render.Extent = .{ .width = 1000, .height = 650 };
     const renderer = try gpu.Renderer.init(a, .{
@@ -1248,7 +1263,7 @@ test "active pane retention follows damage admits one target and returns to repl
     defer a.free(actual);
     const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
     const surround: render.Rgb = .{ .red = 11, .green = 23, .blue = 37 };
-    const row_a: [79]u8 = @splat('a');
+    const row_a: [42]u8 = @splat('a');
     const row_b: [79]u8 = @splat('b');
     var escaped: [64]u8 = undefined;
     var blocker: ?gpu.TargetId = null;
@@ -1260,6 +1275,9 @@ test "active pane retention follows damage admits one target and returns to repl
                 try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H", .{row + 1}));
                 try owner.feed(if (step == 5) &row_b else &row_a);
             }
+        } else if (step == 3) {
+            // Touch most rows, but only a single resident glyph in each.
+            for (1..22) |row| try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};9HD", .{row}));
         } else if (step == 4) {
             // Cursor-only changes may retain the same content target.
             try owner.feed("\x1b[12;12H");
@@ -1273,14 +1291,23 @@ test "active pane retention follows damage admits one target and returns to repl
         }
         if (step == 11) candidate.invalidateContent();
         try owner.flush();
+        // Keep the previous cut pinned for the same comparison as the worker.
+        var hint: state.HeldDamage = .{};
+        if (step == 3) {
+            try std.testing.expectEqual(.budget, owner.damageFromHeld(0).status);
+            hint = owner.damageFromHeld(24 * 80);
+            try std.testing.expectEqual(.ready, hint.status);
+            try std.testing.expectEqual(@as(usize, 21), hint.compared_rows);
+        }
+        if (owner.leased) owner.release();
         const cut = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Both completed comparisons share this exact immutable cut.
-        defer owner.release(cut) catch unreachable;
-        const snap = &cut.snapshot;
+        const snap = &cut;
         try std.testing.expect(snap.surface.width <= extent.width and snap.surface.height <= extent.height);
-        try candidate.prepareCut(1, snap);
-        try candidate.prepareRetainedCut(snap);
+        // The CPU oracle repairs whole rows from the unmodified cut.
+        var supplied = cut;
+        if (step == 3) supplied.row_damage = hint.bands;
+        try candidate.prepareCut(1, &supplied);
+        try candidate.prepareRetainedCut(&supplied);
         try reference.prepareCut(1, snap);
         try std.testing.expectEqual(window_target, renderer.currentTarget());
         // At least two favorable cuts are required for cold admission.
@@ -1315,6 +1342,7 @@ test "active pane retention follows damage admits one target and returns to repl
         try std.testing.expectEqual(@as(usize, 0), candidate.pixels.len);
         checks += 1;
     }
+    owner.release();
     try candidate.releaseRetention();
     try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
     try renderer.resizeWithExecution(.{ .width = 1920, .height = 1080 });
@@ -1354,10 +1382,8 @@ test "active pane retention follows damage admits one target and returns to repl
         }
         try owner.flush();
         const cut = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: All synchronous draws borrow this exact held cut.
-        defer owner.release(cut) catch unreachable;
-        const snap = &cut.snapshot;
+        defer owner.release();
+        const snap = &cut;
         try small.prepareCut(2, snap);
         try small.prepareRetainedCut(snap);
         try std.testing.expectEqual(small_output, small_renderer.currentTarget());
