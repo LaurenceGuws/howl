@@ -381,7 +381,7 @@ const State = struct {
     count: usize = 0,
     input_bytes: usize = 0,
     // Accepted GUI intents that could no longer enter the canonical PTY outbox.
-    // Core.undelivered_bytes accounts only for bytes already encoded there.
+    // Core.undelivered_bytes accounts for committed output, including lazy packets.
     write_closed_intents: usize = 0,
     write_closed_payload_bytes: usize = 0,
     stopping: bool = false,
@@ -1041,8 +1041,9 @@ const State = struct {
         if (result.stream_closed or result.child_exit != null) self.retireClipboard();
         var host: consequences.Applied = .{};
         defer host.deinit(self.allocator);
-        if (self.status_retry_at == null or now >= self.status_retry_at.?) {
-            host = try consequences.drainSelected(&self.core.terminal, self.allocator, self.color_preference, &self.program_status_index, if (self.clipboard_retired) null else self.broker, now);
+        const waiting_for_stream = self.core.clipboardStreamActive() and self.core.terminal.hasPendingKittyClipboard();
+        if (!waiting_for_stream and (self.status_retry_at == null or now >= self.status_retry_at.?)) {
+            host = try consequences.drainSelected(&self.core.terminal, self.allocator, self.color_preference, &self.program_status_index, if (self.clipboard_retired) null else self.broker, now, self.core.clipboardOutbox());
             self.status_retry_at = if (host.status_blocked) now +| status_retry_ns else null;
         }
         self.consequence_worked = host.worked;
@@ -1276,6 +1277,7 @@ const State = struct {
             // reason: Readiness is consumed from each exact revents mask below; the aggregate ready count adds no authority.
             _ = try posix.poll(&fds, timeout);
             if (fds[1].revents & posix.POLL.IN != 0) self.drainWake();
+            if (fds[0].revents & posix.POLL.HUP != 0) self.core.markWriteClosed();
             if (watch_clipboard and fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) self.retireClipboard();
             readable = fds[0].revents & (posix.POLL.IN | posix.POLL.HUP) != 0 or self.core.bufferedOutputRunnable();
             writable = fds[0].revents & posix.POLL.OUT != 0;

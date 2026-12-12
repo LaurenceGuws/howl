@@ -259,6 +259,13 @@ fn readRequest(request: KittyStart) KittyReadRequest {
     return .{ .location = request.location, .mime_types = request.mime_types, .routing_bytes = request.id.len };
 }
 
+fn routeByte(byte: u8) bool {
+    return switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '+', '.' => true,
+        else => false,
+    };
+}
+
 // Serialize the response through one bounded owner for both positive and
 // negative paths. A caller-selected MIME token comes from the original
 // request (or the special period), so encoded metadata is also bounded.
@@ -272,13 +279,11 @@ fn appendKittyResponse(output: *replies.Buffer, request: KittyStart, status: Kit
     }) catch return error.ReplyLimit;
     const id_start = header.len + ":id=".len;
     var end = id_start;
-    for (request.id) |byte| switch (byte) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '+', '.' => {
-            response[end] = byte;
-            end += 1;
-        },
-        else => {},
-    };
+    for (request.id) |byte| {
+        if (!routeByte(byte)) continue;
+        response[end] = byte;
+        end += 1;
+    }
     if (end == id_start)
         end = header.len
     else
@@ -296,36 +301,112 @@ fn appendKittyResponse(output: *replies.Buffer, request: KittyStart, status: Kit
     try output.appendString(.kitty, .osc, response[0..end]);
 }
 
-//// Caller owns rollback if any step fails. Parse once even for many
-/// representations. An empty entry denotes a missing or empty type.
-pub fn appendSnapshot(output: *replies.Buffer, raw: []const u8, items: []const Representation) KittyReadError!void {
-    var scratch: KittyReadScratch = undefined;
-    const request = kittyStart(raw, &scratch) orelse return error.InvalidClipboardResponse;
+// Validate every representation before committing the FIFO head. Empty
+// items stand for unavailable or empty types in their exact requested slot.
+fn validateSnapshot(raw: []const u8, items: []const Representation, scratch: *KittyReadScratch) KittyReadError!KittyStart {
+    if (raw.len > consequences.retained_packet_bytes_max) return error.InvalidClipboardResponse;
+    const request = kittyStart(raw, scratch) orelse return error.InvalidClipboardResponse;
     if (!request.valid or request.kind != .read or request.location != .clipboard) return error.InvalidClipboardResponse;
-    const read = readRequest(request);
-    if (!read.fitsSnapshot()) return error.InvalidClipboardResponse;
-    var types = read.names();
-    var remaining: usize = snapshot_limit;
+    var types = readRequest(request).names();
+    var remaining: usize = std.math.maxInt(u32);
     for (items) |item| {
         const name = types.next() orelse return error.InvalidClipboardResponse;
         if (!std.mem.eql(u8, name, item.mime) or !validMimeName(name) or item.bytes.len > remaining) return error.InvalidClipboardResponse;
         remaining -= item.bytes.len;
     }
     if (types.next() != null) return error.InvalidClipboardResponse;
-
-    try appendKittyResponse(output, request, .OK, "", "");
-    for (items) |item| {
-        var rest = item.bytes;
-        while (rest.len != 0) {
-            const n = @min(rest.len, max_read_chunk);
-            try appendKittyResponse(output, request, .DATA, item.mime, rest[0..n]);
-            rest = rest[n..];
-        }
-    }
-    try appendKittyResponse(output, request, .DONE, "", "");
+    return request;
 }
 
-// Serializes the caller's refusal of an OSC 5522 packet. No clipboard
+/// A committed response borrows the complete immutable item array and
+/// payloads until DONE. The original VT request may retire immediately.
+pub const ReadStream = struct {
+    /// A complete maximum packet always fits this caller-owned window.
+    pub const window = replies.max_bytes;
+    route: KittyReadScratch = undefined,
+    route_len: usize = 0,
+    items: []const Representation,
+    offset: usize = 0,
+    started: bool = false,
+    remaining: usize = 0,
+
+    /// Copy routing before the request retires. Compute the exact pending
+    /// byte count without touching payload contents or allocating wire data.
+    pub fn init(raw: []const u8, items: []const Representation) KittyReadError!ReadStream {
+        var scratch: KittyReadScratch = undefined;
+        const request = try validateSnapshot(raw, items, &scratch);
+        var stream: ReadStream = .{ .items = items };
+        for (request.id) |byte| {
+            if (!routeByte(byte)) continue;
+            stream.route[stream.route_len] = byte;
+            stream.route_len += 1;
+        }
+        const common = "\x1b]5522;type=read:status=\x1b\\".len + if (stream.route_len == 0) 0 else ":id=".len + stream.route_len;
+        const encoder = std.base64.standard.Encoder;
+        var total: u64 = 2 * common + "OKDONE".len;
+        for (items) |item| {
+            const header = common + "DATA:mime=;".len + encoder.calcSize(item.mime.len);
+            const whole: u64 = item.bytes.len / max_read_chunk;
+            const last = item.bytes.len % max_read_chunk;
+            total += whole * (header + encoder.calcSize(max_read_chunk));
+            if (last != 0) total += header + encoder.calcSize(last);
+        }
+        stream.remaining = std.math.cast(usize, total) orelse return error.InvalidClipboardResponse;
+        return stream;
+    }
+
+    // Only advance after each whole packet has been admitted. A partially
+    // filled window can stop before any DATA or the final DONE.
+    fn append(self: *ReadStream, output: *replies.Buffer) replies.AppendError!void {
+        const request: KittyStart = .{ .kind = .read, .id = self.route[0..self.route_len], .valid = true, .location = .clipboard, .mime_types = "" };
+        if (!self.started) {
+            try appendKittyResponse(output, request, .OK, "", "");
+            self.started = true;
+        }
+        while (self.items.len != 0) {
+            const item = self.items[0];
+            while (self.offset < item.bytes.len) {
+                const n = @min(item.bytes.len - self.offset, max_read_chunk);
+                try appendKittyResponse(output, request, .DATA, item.mime, item.bytes[self.offset..][0..n]);
+                self.offset += n;
+            }
+            self.offset = 0;
+            self.items = self.items[1..];
+        }
+        try appendKittyResponse(output, request, .DONE, "", "");
+    }
+
+    /// Fill a fresh window with whole packets. No allocation or provider
+    /// access is possible after admission. Zero remaining bytes means DONE.
+    pub fn fill(self: *ReadStream, destination: *[window]u8) usize {
+        std.debug.assert(self.remaining != 0);
+        var fixed = std.heap.FixedBufferAllocator.init(&.{});
+        var output: replies.Buffer = .{ .allocator = fixed.allocator(), .bytes_storage = .initBuffer(destination) };
+        self.append(&output) catch |failure| switch (failure) {
+            error.ReplyLimit => std.debug.assert(output.len() < self.remaining),
+            // zig-audit: acknowledge unreachable
+            // reason: The supplied array covers the entire bounded reply window.
+            error.OutOfMemory => unreachable,
+        };
+        std.debug.assert(output.len() != 0);
+        self.remaining -= output.len();
+        return output.len();
+    }
+};
+
+/// Small responses use the same packet serializer in a single VT turn.
+pub fn appendSnapshot(output: *replies.Buffer, raw: []const u8, items: []const Representation) KittyReadError!void {
+    var stream = try ReadStream.init(raw, items);
+    var remaining: usize = snapshot_limit;
+    for (items) |item| {
+        if (item.bytes.len > remaining) return error.InvalidClipboardResponse;
+        remaining -= item.bytes.len;
+    }
+    if (stream.remaining > replies.max_bytes) return error.InvalidClipboardResponse;
+    try stream.append(output);
+}
+
+/// Serializes the caller's refusal of an OSC 5522 packet. No clipboard
 /// data, permission token, or host action is accepted. Invalid reads and
 /// unassociated write continuations are silent; valid starts receive EPERM.
 /// The original packet is bounded by the canonical consequence owner.

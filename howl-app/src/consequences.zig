@@ -48,7 +48,7 @@ pub fn drain(
     preference: vt.Terminal.ColorSchemePreference,
     statuses: *host_status.Index,
 ) Error!Applied {
-    return drainSelected(terminal, allocator, preference, statuses, null, 0);
+    return drainSelected(terminal, allocator, preference, statuses, null, 0, null);
 }
 
 /// Selects an explicitly supplied host broker. Unselected requests retain
@@ -60,6 +60,7 @@ pub fn drainSelected(
     statuses: *host_status.Index,
     broker: ?*clipboard_broker.Broker,
     now: u64,
+    destination: ?*?*clipboard_broker.Batch,
 ) Error!Applied {
     var result: Applied = .{};
     errdefer result.deinit(allocator);
@@ -68,7 +69,7 @@ pub fn drainSelected(
     const current_reset = terminal.resetSequence();
     while (true) {
         if (broker) |selected| {
-            const service = selected.service(terminal, now) catch |failure| switch (failure) {
+            const service = selected.serviceInto(terminal, now, destination) catch |failure| switch (failure) {
                 error.ReplyLimit => {
                     result.clipboard_waiting = true;
                     return result;
@@ -278,14 +279,14 @@ test "OSC 52 focused writes retain exact input and coalesce independently of cli
     broker.setFocus(owner, 0);
     const both = "\x1b]52;cp;T25l\x07";
     try std.testing.expect((try terminal.feed(both)).stateChanged());
-    var denied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
+    var denied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1, null);
     defer denied.deinit(allocator);
     try std.testing.expect(denied.clipboard == null and denied.primary == null);
     try std.testing.expectEqual(0, terminal.consequenceCount());
 
     broker.setWriteTicket(7);
     try std.testing.expect((try terminal.feed(both ++ "\x1b]52;s;VHdv\x07\x1b]52;q07;T25l\x07\x1b]52;c;?\x07")).stateChanged());
-    var sets = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2);
+    var sets = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2, null);
     defer sets.deinit(allocator);
     try std.testing.expectEqualStrings("Two", sets.clipboard.?.bytes);
     try std.testing.expectEqualStrings("One", sets.primary.?.bytes);
@@ -300,7 +301,7 @@ test "OSC 52 focused writes retain exact input and coalesce independently of cli
     broker.setWriteTicket(8);
     try std.testing.expectEqual(0, broker.writeTicket(owner +% 1).?);
     try std.testing.expect((try terminal.feed("\x1b]52;;\x07")).stateChanged());
-    var clear = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 5);
+    var clear = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 5, null);
     defer clear.deinit(allocator);
     try std.testing.expectEqualStrings("", clear.clipboard.?.bytes);
     try std.testing.expect(clear.primary == null);
@@ -818,14 +819,14 @@ test "selected clipboard broker drains ordinary consequences without replaying p
     broker.setFocus(terminal.observation().occurrenceIdentity(), 1);
     try std.testing.expect((try terminal.feed("\x1b]52;c;T25l\x07\x1b]5522;type=write:id=route\x07")).stateChanged());
     {
-        var applied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
+        var applied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1, null);
         defer applied.deinit(allocator);
         try std.testing.expect(applied.worked and applied.clipboard_waiting);
         try std.testing.expectEqualStrings("One", applied.clipboard.?.bytes);
     }
     const prompt = broker.prompt(1).?;
     {
-        var idle = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2);
+        var idle = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2, null);
         defer idle.deinit(allocator);
         try std.testing.expect(!idle.worked and idle.clipboard_waiting);
         try std.testing.expect(idle.clipboard == null);
@@ -833,13 +834,13 @@ test "selected clipboard broker drains ordinary consequences without replaying p
     }
     try std.testing.expect(broker.decide(prompt.ticket, true, 3));
     {
-        var accepted = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 3);
+        var accepted = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 3, null);
         defer accepted.deinit(allocator);
         try std.testing.expect(accepted.worked and !accepted.clipboard_waiting);
     }
     try std.testing.expect((try terminal.feed("\x1b]5522;type=wdata:mime=YQ==;QQ==\x07\x1b]52;c;VHdv\x07\x1b]5522;type=wdata\x07")).stateChanged());
     {
-        var prepared = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 4);
+        var prepared = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 4, null);
         defer prepared.deinit(allocator);
         try std.testing.expect(prepared.worked and prepared.clipboard_waiting);
         try std.testing.expectEqualStrings("Two", prepared.clipboard.?.bytes);
@@ -850,7 +851,7 @@ test "selected clipboard broker drains ordinary consequences without replaying p
     try std.testing.expectEqualStrings("", terminal.replyBytes());
     try std.testing.expect(broker.recordOutcome(publication.completion, .DONE));
     {
-        var acknowledged = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 5);
+        var acknowledged = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 5, null);
         defer acknowledged.deinit(allocator);
         try std.testing.expect(acknowledged.worked and !acknowledged.clipboard_waiting);
         try std.testing.expect(acknowledged.clipboard == null);
@@ -873,20 +874,20 @@ test "selected clipboard broker refuses malformed replacement and retires the pr
     broker.setFocus(terminal.observation().occurrenceIdentity(), 1);
     try std.testing.expect((try terminal.feed("\x1b]5522;type=write:id=old\x07")).stateChanged());
     {
-        var pending = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
+        var pending = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1, null);
         defer pending.deinit(allocator);
         try std.testing.expect(pending.clipboard_waiting);
     }
     const ticket = broker.prompt(1).?.ticket;
     try std.testing.expect(broker.decide(ticket, true, 1));
     {
-        var accepted = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
+        var accepted = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1, null);
         defer accepted.deinit(allocator);
         try std.testing.expect(accepted.worked);
     }
     try std.testing.expect((try terminal.feed("\x1b]5522;type=wdata:mime=YQ==;QQ==\x07\x1b]5522;type=write:id=bad:name=!!!!\x07\x1b]5522;type=wdata\x07")).stateChanged());
     {
-        var refused = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2);
+        var refused = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2, null);
         defer refused.deinit(allocator);
         try std.testing.expect(refused.worked and !refused.clipboard_waiting);
     }
@@ -910,7 +911,7 @@ test "selected inventory retries reply allocation without repeating provider acc
     broker.setFocus(terminal.observation().occurrenceIdentity(), 1);
     try std.testing.expect((try terminal.feed("\x1b]5522;type=read:id=meta;Lg==\x07")).stateChanged());
     {
-        var pending = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1);
+        var pending = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1, null);
         defer pending.deinit(allocator);
         try std.testing.expect(!pending.worked and pending.clipboard_waiting and !pending.status_blocked);
     }
@@ -924,7 +925,7 @@ test "selected inventory retries reply allocation without repeating provider acc
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
     {
-        var blocked = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2);
+        var blocked = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2, null);
         defer blocked.deinit(allocator);
         try std.testing.expect(!blocked.worked and blocked.clipboard_waiting and blocked.status_blocked);
     }
@@ -935,7 +936,7 @@ test "selected inventory retries reply allocation without repeating provider acc
     failing.fail_index = std.math.maxInt(usize);
     failing.resize_fail_index = std.math.maxInt(usize);
     {
-        var applied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 3);
+        var applied = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 3, null);
         defer applied.deinit(allocator);
         try std.testing.expect(applied.worked and !applied.clipboard_waiting and !applied.status_blocked);
     }

@@ -25,12 +25,16 @@ pub const Prompt = struct {
 /// One allocation after consent. The provider moves it to the broker
 /// only at complete EOF. Missing and empty types have equal end offsets.
 pub const Batch = struct {
+    /// Shared on-demand storage across all formats.
+    pub const limit = 1024 * 1024;
     allocator: std.mem.Allocator,
     ticket: Ticket,
     requested: Inventory,
     deadline_ns: u64,
-    data: [Terminal.kitty_snapshot_limit]u8 = undefined,
-    ends: [Inventory.max_names]u16 = undefined,
+    data: [limit]u8 = undefined,
+    used: usize = 0,
+    items: [Inventory.max_names]Terminal.KittyRepresentation = undefined,
+    stream: Terminal.KittyReadStream = undefined,
     count: u16 = 0,
     offset: u16 = 0,
 
@@ -43,7 +47,7 @@ pub const Batch = struct {
 
     /// Include any partially received suffix on failure or cancellation.
     pub fn destroy(self: *Batch) void {
-        std.crypto.secureZero(u8, &self.data);
+        std.crypto.secureZero(u8, self.data[0..self.used]);
         self.allocator.destroy(self);
     }
 
@@ -55,21 +59,13 @@ pub const Batch = struct {
 
     /// Seal one complete or unavailable representation.
     pub fn finish(self: *Batch, end: usize) void {
-        std.debug.assert(end <= self.data.len and (self.count == 0 or end >= self.ends[self.count - 1]));
-        self.offset += @intCast(self.current().?.len + 1);
-        self.ends[self.count] = @intCast(end);
+        std.debug.assert(self.used <= end and end <= self.data.len);
+        const mime = self.current().?;
+        // The allocation stays pinned through the final PTY write turn.
+        self.items[self.count] = .{ .mime = mime, .bytes = self.data[self.used..end] };
+        self.offset += @intCast(mime.len + 1);
+        self.used = end;
         self.count += 1;
-    }
-
-    fn reply(self: *const Batch, terminal: *Terminal) Terminal.KittyReadReplyError!void {
-        var items: [Inventory.max_names]Terminal.KittyRepresentation = undefined;
-        var types = std.mem.tokenizeScalar(u8, self.requested.bytes[0..self.requested.len], '\n');
-        var begin: usize = 0;
-        for (self.ends[0..self.count], 0..) |end, i| {
-            items[i] = .{ .mime = types.next().?, .bytes = self.data[begin..end] };
-            begin = end;
-        }
-        try terminal.replyKittyClipboardPayload(self.ticket.start, items[0..self.count]);
     }
 };
 
@@ -151,6 +147,7 @@ const Slot = struct {
     expires_ns: u64,
     phase: Phase,
     read_count: u16 = 0,
+    stream_required: bool = false,
     retired: bool = false,
 };
 
@@ -491,6 +488,12 @@ pub const Broker = struct {
     /// Unselected requests retain the default policy. No provider/GUI
     /// wait occurs in this turn; the broker retains at most one transaction.
     pub fn service(self: *Broker, terminal: *Terminal, now: u64) Terminal.KittyReadReplyError!Service {
+        return self.serviceInto(terminal, now, null);
+    }
+
+    /// A free outbox may accept a whole immutable response. Revocation
+    /// remains possible until the worker takes exclusive ownership.
+    pub fn serviceInto(self: *Broker, terminal: *Terminal, now: u64, destination: ?*?*Batch) Terminal.KittyReadReplyError!Service {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const owner = terminal.observation().occurrenceIdentity();
@@ -557,7 +560,15 @@ pub const Broker = struct {
                     .inventory_pending, .inventory_fetching, .read_authorized, .receiving => return .waiting,
                     .read_ready => |result| {
                         if (result) |batch| {
-                            try batch.reply(terminal);
+                            if (slot.stream_required or batch.used > Terminal.kitty_snapshot_limit) {
+                                const out = destination orelse return .waiting;
+                                if (out.* != null) return .waiting;
+                                batch.stream = try terminal.takeKittyClipboardStream(slot.ticket.start, batch.items[0..batch.count]);
+                                out.* = batch;
+                                self.slot = null;
+                                return .progressed;
+                            }
+                            try terminal.replyKittyClipboardPayload(slot.ticket.start, batch.items[0..batch.count]);
                         } else try terminal.replyKittyClipboardRead(slot.ticket.start, .busy);
                         self.clear();
                         return .progressed;
@@ -609,7 +620,7 @@ pub const Broker = struct {
                 try terminal.replyKittyClipboardRead(id, .denied);
             } else if (read.location != .clipboard) {
                 try terminal.replyKittyClipboardRead(id, .unavailable);
-            } else if (self.slot != null or (requested.count != 0 and !read.fitsSnapshot())) {
+            } else if (self.slot != null) {
                 try terminal.replyKittyClipboardRead(id, .busy);
             } else {
                 if (requested.count != 0) self.requested = requested;
@@ -618,6 +629,7 @@ pub const Broker = struct {
                     .expires_ns = now +| deadline_ns,
                     .phase = if (requested.count != 0) .pending else .inventory_pending,
                     .read_count = requested.count,
+                    .stream_required = requested.count != 0 and !read.fitsSnapshot(),
                 };
                 return .waiting;
             }
@@ -1295,7 +1307,7 @@ test "Kitty one consent covers exact ordered formats and discards incomplete or 
     }
 }
 
-test "Kitty repeated routing overhead refuses impossible snapshots before prompting" {
+test "Kitty repeated routing overhead selects the worker stream and remains revocable" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -1307,7 +1319,17 @@ test "Kitty repeated routing overhead refuses impossible snapshots before prompt
     broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
     const routing: [8100]u8 = @splat('r');
     try feed(&terminal, "\x1b]5522;type=read:id=" ++ routing ++ ";YSBiIGM=\x07");
-    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1));
-    try std.testing.expect(broker.prompt(1) == null);
-    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EBUSY:id=" ++ routing ++ "\x1b\\", terminal.replyBytes());
+    try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+    try std.testing.expect(broker.slot.?.stream_required);
+    const ticket = broker.prompt(1).?.ticket;
+    try std.testing.expect(broker.decide(ticket, true, 1));
+    const requested = broker.takeRead(ticket, 1).?;
+    const batch = try Batch.create(a, ticket, requested, deadline_ns);
+    for (0..3) |_| batch.finish(0);
+    try std.testing.expect(broker.recordRead(ticket, batch, 2));
+    try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2));
+    try std.testing.expectEqualStrings("", terminal.replyBytes());
+    broker.supersede();
+    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
+    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=" ++ routing ++ "\x1b\\", terminal.replyBytes());
 }

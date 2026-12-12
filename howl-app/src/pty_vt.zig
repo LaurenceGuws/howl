@@ -3,6 +3,7 @@
 const std = @import("std");
 const pty = @import("howl_pty");
 const vt = @import("howl_vt");
+const Batch = @import("clipboard_broker.zig").Batch;
 
 const write_queue_bytes = 64 * 1024;
 /// Largest standalone pasted payload, allowing room for its VT delimiters.
@@ -56,9 +57,11 @@ const WriteQueue = struct {
     // blocks later input/replies until retired, without enlarging idle panes.
     tail: vt.Terminal.EncodedInput = .{},
     tail_offset: usize = 0,
+    // An admitted read owns the FIFO through the last encoded packet.
+    stream: ?*Batch = null,
 
     fn remaining(self: *const WriteQueue) usize {
-        return if (self.tail.bytes.len != 0) 0 else self.bytes.len - self.count;
+        return if (self.stream != null or self.tail.bytes.len != 0) 0 else self.bytes.len - self.count;
     }
 
     fn pending(self: *const WriteQueue) []const u8 {
@@ -66,10 +69,12 @@ const WriteQueue = struct {
     }
 
     fn pendingCount(self: *const WriteQueue) usize {
-        return self.count + self.tail.bytes.len - self.tail_offset;
+        return self.count + self.tail.bytes.len - self.tail_offset + if (self.stream) |batch| batch.stream.remaining else 0;
     }
 
     fn clear(self: *WriteQueue) void {
+        if (self.stream) |batch| batch.destroy();
+        self.stream = null;
         self.count = 0;
         self.tail.deinit();
         self.tail_offset = 0;
@@ -181,7 +186,7 @@ pub const Core = struct {
     /// machinery is not copied because the app has no streaming paste caller.
     pub fn input(self: *Core, event: vt.Terminal.InputEvent) InputError!void {
         if (self.write_closed) return error.ChildClosed;
-        if (self.writes.tail.bytes.len != 0) return error.WriteQueueFull;
+        if (self.writes.stream != null or self.writes.tail.bytes.len != 0) return error.WriteQueueFull;
         if (event == .committed_text) {
             if (event.committed_text.len > input_event_limit) return error.KeyTextLimit;
             if (self.terminal.replyBytes().len > self.writes.remaining()) return error.WriteQueueFull;
@@ -226,6 +231,18 @@ pub const Core = struct {
     /// Accepted input or replies await PTY writability.
     pub fn writePending(self: *const Core) bool {
         return !self.write_closed and self.writes.pendingCount() != 0;
+    }
+
+    /// A stalled child cannot reserve the shared broker a second time.
+    pub fn clipboardStreamActive(self: *const Core) bool {
+        return self.writes.stream != null;
+    }
+
+    /// Offer the exclusive queue only after all earlier input and replies
+    /// have drained. The worker cannot interleave another tail.
+    pub fn clipboardOutbox(self: *Core) ?*?*Batch {
+        if (self.write_closed or self.writes.remaining() != write_queue_bytes or self.terminal.replyBytes().len != 0) return null;
+        return &self.writes.stream;
     }
 
     /// Capacity reclaimed by PTY writes lets the worker retry its retained FIFO head.
@@ -278,7 +295,10 @@ pub const Core = struct {
         self.terminal.consumeReplyBytes(bytes.len) catch unreachable;
     }
 
-    fn markWriteClosed(self: *Core) void {
+    /// A hung-up slave can leave the master permanently non-writable.
+    /// Retire pending writes once and still drain final child output.
+    pub fn markWriteClosed(self: *Core) void {
+        if (self.write_closed) return;
         self.write_closed = true;
         self.undelivered_bytes +|= self.writes.pendingCount();
         self.writes.clear();
@@ -321,6 +341,7 @@ pub const Core = struct {
                     error.Interrupted, error.WouldBlock => 0,
                     error.EndOfStream => closed: {
                         self.stream_closed = true;
+                        self.markWriteClosed();
                         break :closed 0;
                     },
                     else => return failure,
@@ -416,6 +437,15 @@ fn inputAdmissionBytes(event: vt.Terminal.InputEvent) error{WriteQueueFull}!usiz
 // zig-audit: acknowledge anytype
 // reason: Production specializes for Owned PTY; scripted writers prove partial and error progress.
 fn flushWrites(owner: anytype, queue: *WriteQueue) pty.WriteError!void {
+    if (queue.count == 0) {
+        if (queue.stream) |batch| {
+            queue.count = batch.stream.fill(&queue.bytes);
+            if (batch.stream.remaining == 0) {
+                queue.stream = null;
+                batch.destroy();
+            }
+        }
+    }
     const bytes = queue.pending();
     var calls: usize = 0;
     var written: usize = 0;
@@ -867,7 +897,8 @@ test "exited child with queued input still yields final PTY output and exit obse
     var observed_exit = false;
     for (0..5000) |_| {
         const now: u64 = @intCast(std.Io.Clock.awake.now(threaded.io()).toNanoseconds());
-        const result = try core.service(true, true, now);
+        // Reproduce a hung-up master with no further POLLOUT signal.
+        const result = try core.service(true, false, now);
         saw_final = saw_final or if (core.terminal.title()) |title| std.mem.eql(u8, title, "LAST") else false;
         observed_exit = observed_exit or result.child_exit != null;
         if (saw_final and observed_exit and result.stream_closed) break;
@@ -876,9 +907,8 @@ test "exited child with queued input still yields final PTY output and exit obse
     try std.testing.expect(saw_final);
     try std.testing.expect(observed_exit);
     try std.testing.expect(core.stream_closed);
-    // PTY masters may still accept a write after the child has exited; the
-    // scripted ChildClosed writer above independently proves that branch.
-    if (core.write_closed) try std.testing.expect(core.undelivered_bytes != 0);
+    try std.testing.expect(core.write_closed and !core.writePending());
+    try std.testing.expectEqual("undeliverable".len, core.undelivered_bytes);
 }
 
 test "Rex buffered PTY reports reach the host in order without pressure drops" {
@@ -1066,4 +1096,104 @@ test "MIME clipboard request yields before later device status reply" {
     try core.processBuffered(2, &synchronized);
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=list\x1b\\\x1b[0n", core.writes.pending());
     try std.testing.expectEqual(@as(usize, 0), core.read_end);
+}
+
+test "committed clipboard stream survives backpressure without interleaving or holding the broker" {
+    const broker_module = @import("clipboard_broker.zig");
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = broker_module.Broker.init(threaded.io());
+    defer broker.deinit();
+    broker.payload_reads = true;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&core.terminal, a, 3, 12, 0);
+    defer core.terminal.deinit();
+    defer core.writes.clear();
+    const terminal = &core.terminal;
+    const owner = terminal.observation().occurrenceIdentity();
+    broker.setFocus(owner, 0);
+
+    const Writer = struct {
+        output: []u8,
+        count: usize = 0,
+        calls: usize = 0,
+        close: bool = false,
+
+        fn write(self: *@This(), bytes: []const u8) pty.WriteError!usize {
+            if (self.close) return error.ChildClosed;
+            self.calls += 1;
+            if (self.calls % 3 == 1) return error.WouldBlock;
+            const n = @min(bytes.len, 4093);
+            @memcpy(self.output[self.count..][0..n], bytes[0..n]);
+            self.count += n;
+            return n;
+        }
+    };
+    const End = enum { done, closed, hangup };
+    for ([_]End{ .done, .hangup, .closed }) |end| {
+        try std.testing.expect((try terminal.feed("\x1b]5522;type=read:id=x/y;YSBi\x07")).stateChanged());
+        try std.testing.expectEqual(broker_module.Service.waiting, try broker.service(terminal, 1));
+        const ticket = broker.prompt(1).?.ticket;
+        try std.testing.expect(broker.decide(ticket, true, 2));
+        const batch = try Batch.create(a, ticket, broker.takeRead(ticket, 2).?, 100);
+        @memset(batch.data[0..65536], 0xff);
+        batch.finish(65536);
+        batch.data[65536] = 0;
+        batch.finish(65537);
+        try std.testing.expect(broker.recordRead(ticket, batch, 3));
+        try core.writes.append("prior");
+        try std.testing.expect(core.clipboardOutbox() == null);
+        try std.testing.expectEqual(broker_module.Service.waiting, try broker.serviceInto(terminal, 4, core.clipboardOutbox()));
+        try std.testing.expect(!broker.receiving(ticket, 4));
+        core.writes.consume(5);
+        try std.testing.expectEqual(broker_module.Service.progressed, try broker.serviceInto(terminal, 5, core.clipboardOutbox()));
+        try std.testing.expect(terminal.consequenceHead() == null and broker.deadline() == null);
+        broker.supersede();
+        const total = core.writes.pendingCount();
+        try std.testing.expect(total > write_queue_bytes);
+        const buffer = try a.alloc(u8, total);
+        defer a.free(buffer);
+        var writer: Writer = .{ .output = buffer };
+        try core.flushWriteTurn(&writer);
+        try std.testing.expectEqual(total, core.writes.pendingCount());
+        try std.testing.expectError(error.WriteQueueFull, core.input(.{ .bytes = "late" }));
+        try std.testing.expectError(error.WriteQueueFull, core.input(.{ .committed_text = "text" }));
+        try std.testing.expect((try terminal.feed("\x1b[5n")).stateChanged());
+        try std.testing.expectError(error.WriteQueueFull, core.collectReplies());
+        try core.flushWriteTurn(&writer);
+        try std.testing.expect(writer.count > 0);
+        if (end == .hangup) {
+            core.markWriteClosed();
+            core.markWriteClosed();
+            try std.testing.expect(!core.writePending() and !core.clipboardStreamActive());
+            try std.testing.expectEqual(total - writer.count + 4, core.undelivered_bytes);
+            try std.testing.expect(core.readAdmissible());
+            core.write_closed = false;
+            core.undelivered_bytes = 0;
+            continue;
+        }
+        writer.close = end == .closed;
+        for (0..100) |_| {
+            if (!core.writePending()) break;
+            const before = writer.count;
+            try core.flushWriteTurn(&writer);
+            try std.testing.expect(writer.count - before <= write_bytes_per_turn);
+        }
+        try std.testing.expect(!core.writePending() and core.writes.stream == null);
+        if (end == .closed) {
+            try std.testing.expectEqual(total - writer.count + 4, core.undelivered_bytes);
+        } else {
+            try std.testing.expectEqual(total, writer.count);
+            try std.testing.expect(std.mem.startsWith(u8, buffer, "\x1b]5522;type=read:status=OK:id=xy\x1b\\"));
+            try std.testing.expectEqual(16, std.mem.count(u8, buffer, "status=DATA:id=xy:mime=YQ==;"));
+            try std.testing.expectEqual(16, std.mem.count(u8, buffer, "/w==\x1b\\"));
+            try std.testing.expect(std.mem.endsWith(u8, buffer, "\x1b]5522;type=read:status=DATA:id=xy:mime=Yg==;AA==\x1b\\\x1b]5522;type=read:status=DONE:id=xy\x1b\\"));
+            try core.input(.{ .bytes = "late" });
+            try std.testing.expectEqualStrings("\x1b[0nlate", core.writes.pending());
+            core.writes.clear();
+        }
+    }
 }

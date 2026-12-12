@@ -52,7 +52,10 @@ const Read = struct {
     fn discard(self: Read) void {
         switch (self.target) {
             .local => allocator.free(self.storage),
-            .kitty => |batch| batch.destroy(),
+            .kitty => |batch| {
+                batch.used = self.len;
+                batch.destroy();
+            },
         }
     }
 };
@@ -146,7 +149,7 @@ fn Selection(comptime primary: bool) type {
         pub fn open(display: *api.Window.Display) !Self {
             return .{ .owner = try Owner.open(allocator, display, .{
                 .readers = 1,
-                .committed_bytes = paste_limit,
+                .committed_bytes = if (primary) paste_limit else @max(paste_limit, broker.Batch.limit),
                 .accept_drops = !primary,
                 .publication = publication_limits,
             }) };

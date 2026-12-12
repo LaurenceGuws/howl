@@ -9134,6 +9134,23 @@ pub const Terminal = struct {
     /// Each item is borrowed only while admitting this reply.
     pub const KittyRepresentation = clipboard_mod.Representation;
 
+    /// Caller-owned progress for a complete, committed read response.
+    pub const KittyReadStream = clipboard_mod.ReadStream;
+
+    /// Irreversibly admit the exact ordered snapshot into an exclusive
+    /// caller-owned output tail. Keep all item borrows stable until DONE.
+    pub fn takeKittyClipboardStream(self: *Terminal, generation: u64, items: []const KittyRepresentation) KittyReadReplyError!KittyReadStream {
+        self.requireNoPreparedResize();
+        const request = try self.kittyClipboardHead(generation);
+        if (request.read_started) return error.InvalidClipboardResponse;
+        if (self.reply_buffer.len() != 0) return error.ReplyLimit;
+        const stream = try KittyReadStream.init(request.payload, items);
+        self.consequences.consumeHead(generation) catch return error.StaleClipboardRequest;
+        advanceIdentity(&self.semantic_sequence);
+        self.content_sequence = self.semantic_sequence;
+        return stream;
+    }
+
     /// Admit all requested ordinary representations together. Missing
     /// and empty types occupy their exact slot without emitting DATA.
     pub fn replyKittyClipboardPayload(self: *Terminal, generation: u64, items: []const KittyRepresentation) KittyReadReplyError!void {

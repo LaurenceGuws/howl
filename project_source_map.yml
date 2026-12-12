@@ -126,8 +126,9 @@ experimental:
     One fresh read approval binds an ordered MIME list to the current
     ordinary offer. clipboard.zig schedules one Wattle pipe at a time
     against the same deadline. It moves the complete opaque batch to
-    clipboard_broker.zig. VT bounds routing and payload overhead before
-    consent and admits all representations in one reply transaction.
+    clipboard_broker.zig. VT validates the complete representation list
+    before admission. Large replies move to pty_vt.zig for ordered writes
+    from a VT packet cursor. The broker can serve other panes immediately.
     Primary Kitty MIME payloads remain refused. Incoming copy drops share the ordinary
     receive owner, with exact hover/drop/pane occurrence and geometry
     checked by main.zig; desktop.zig owns local URI-list decoding

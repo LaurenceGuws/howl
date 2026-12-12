@@ -5101,3 +5101,69 @@ test "Kitty batch preserves order across absent types and rolls back a blocked f
     try terminal.replyKittyClipboardPayload(head, &items);
     try std.testing.expectEqualStrings(expected, terminal.replyBytes());
 }
+
+test "Kitty detached reply matches stepwise framing across windows after reset without allocation" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var terminal = try Terminal.init(failing.allocator(), 3, 8);
+    defer terminal.deinit();
+    const route: [8000]u8 = @splat('r');
+    const packet = "\x1b]5522;type=read:id=a/" ++ route ++ ";YSBiIGM=\x07";
+    const data = try a.alloc(u8, 65537);
+    defer a.free(data);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i);
+    const items = [_]Terminal.KittyRepresentation{
+        .{ .mime = "a", .bytes = data },
+        .{ .mime = "b", .bytes = "" },
+        .{ .mime = "c", .bytes = "\x00\xff" },
+    };
+
+    // Independent stepwise caller supplies the expected wire sequence.
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(a);
+    try feed(&terminal, packet);
+    const first = terminal.consequenceHead().?.id();
+    try terminal.replyKittyClipboardRead(first, .{ .begin = .clipboard });
+    for (items) |item| {
+        var rest = item.bytes;
+        while (rest.len > 0) {
+            const n = @min(rest.len, 4096);
+            try terminal.replyKittyClipboardRead(first, .{ .data = .{ .mime = item.mime, .bytes = rest[0..n], .last = n == rest.len } });
+            try expected.appendSlice(a, terminal.replyBytes());
+            try consumeReplies(&terminal);
+            rest = rest[n..];
+        }
+    }
+    try terminal.replyKittyClipboardRead(first, .done);
+    try expected.appendSlice(a, terminal.replyBytes());
+    try consumeReplies(&terminal);
+    try feed(&terminal, "\x1b[5n" ++ packet);
+    const id = terminal.consequenceHead().?.id();
+    const before = terminal.semanticSequence();
+    try std.testing.expectError(error.ReplyLimit, terminal.takeKittyClipboardStream(id, &items));
+    try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+    try std.testing.expectEqual(before, terminal.semanticSequence());
+    try consumeReplies(&terminal);
+    const sequence = terminal.semanticSequence();
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardStream(id, items[0..2]));
+    try std.testing.expectEqual(sequence, terminal.semanticSequence());
+    try std.testing.expectEqual(id, terminal.consequenceHead().?.id());
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    var stream = try terminal.takeKittyClipboardStream(id, &items);
+    try std.testing.expect(terminal.consequenceHead() == null);
+    try std.testing.expectError(error.StaleClipboardRequest, terminal.takeKittyClipboardStream(id, &items));
+    terminal.hardReset();
+    try std.testing.expectEqual(expected.items.len, stream.remaining);
+    var bytes: [Terminal.KittyReadStream.window]u8 = undefined;
+    var offset: usize = 0;
+    while (stream.remaining != 0) {
+        const count = stream.fill(&bytes);
+        try std.testing.expect(count > 0 and std.mem.endsWith(u8, bytes[0..count], "\x1b\\"));
+        try std.testing.expectEqualSlices(u8, expected.items[offset..][0..count], bytes[0..count]);
+        offset += count;
+        try std.testing.expectEqual(expected.items.len - offset, stream.remaining);
+    }
+    try std.testing.expectEqual(expected.items.len, offset);
+}

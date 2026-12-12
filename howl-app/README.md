@@ -458,10 +458,16 @@ formats with OSC 5522. Each name is limited to 255 bytes, with 4096 bytes
 total including one separator per name. Allow once covers the displayed
 format count for that exact request and offer. Program names and passwords
 grant no access. Howl reads in request order and skips missing and empty
-types. All formats share 12 KiB of opaque data and a 5 s deadline. Each
-pipe also has a 1 s idle limit. The complete response enters the queue
-together. If the worst-case reply would exceed 64 KiB, Howl returns EBUSY
-before prompting. Overflow or a stalled transfer also yields EBUSY.
+types. All formats share 1 MiB of opaque data and a 5 s transfer deadline.
+Each pipe also has a 1 s idle limit. Overflow or timeout returns EBUSY
+before any payload reaches the child. The provider must finish the entire
+request before Howl commits OK. A small reply fits in the VT queue.
+Above 12 KiB, or when repeated routing could exceed that queue, the
+worker takes the complete batch and releases the shared clipboard slot.
+It encodes whole packets into the existing 64 KiB write queue as the
+PTY becomes writable. Later input and replies stay behind DONE. After
+commit, replacing the offer cannot change the approved response. A PTY
+hangup discards the undelivered suffix and preserves final child output.
 Denial, lost focus, expiry or a replaced offer before admission yields
 EPERM. Duplicate names, a period mixed with formats, the transport marker
 and primary-channel Kitty payloads are refused.
