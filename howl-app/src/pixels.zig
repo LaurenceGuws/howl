@@ -62,14 +62,8 @@ fn scale(renderer: *c.SDL_Renderer) error{SDL}![2]f32 {
 }
 
 fn bounds(rect: layout.Rect, factor: [2]f32) c.SDL_FRect {
-    const x = @round(rect.x * factor[0]);
-    const y = @round(rect.y * factor[1]);
-    return .{
-        .x = x,
-        .y = y,
-        .w = @max(1, @round((rect.x + rect.width) * factor[0]) - x),
-        .h = @max(1, @round((rect.y + rect.height) * factor[1]) - y),
-    };
+    const r = layout.pixelBounds(rect, factor);
+    return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
 }
 
 fn physicalRect(rect: c.SDL_Rect, factor: [2]f32) c.SDL_Rect {
@@ -214,15 +208,8 @@ pub fn outline(renderer: *c.SDL_Renderer, rect: layout.Rect, value: c.SDL_Color)
 /// Centers a constant physical-width stroke in a logical split hit lane.
 pub fn divider(renderer: *c.SDL_Renderer, lane: layout.Rect, axis: layout.Axis, thickness: f32, value: c.SDL_Color) error{SDL}!void {
     const factor = try scale(renderer);
-    var r = bounds(lane, factor);
-    if (axis == .horizontal) {
-        r.w = @max(1, @round(thickness * factor[0]));
-        r.x = @round((lane.x + lane.width / 2) * factor[0] - r.w / 2);
-    } else {
-        r.h = @max(1, @round(thickness * factor[1]));
-        r.y = @round((lane.y + lane.height / 2) * factor[1] - r.h / 2);
-    }
-    try paint(renderer, &.{r}, factor, value);
+    const r = layout.dividerStroke(lane, axis, thickness, factor);
+    try paint(renderer, &.{.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }}, factor, value);
 }
 
 test "cursor strokes follow font pixels including display scale and bounded extremes" {

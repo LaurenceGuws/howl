@@ -1335,29 +1335,18 @@ pub const App = struct {
         self.cursor_shape = shape;
     }
     fn pointerHover(self: *App, x: f32, y: f32) !void {
-        self.hover_divider = null;
         if (self.chooser != null) {
             ChooserUI.chooserHover(self, x, y);
-            return self.setPointer(if (self.chooserField().contains(x, y)) 2 else null);
-        }
-        if (self.settings_editor) |*e| {
-            try InputUI.settingsHover(self, x, y);
-            if (InputUI.settingsFormView(self) != null) {
-                const text_field = e.editing != null and !(settings.Row{ .page = e.page, .label = "", .target = e.editing.? }).choice();
-                return self.setPointer(if (text_field and InputUI.settingsField(self).contains(x, y)) 2 else null);
-            }
-            return self.setPointer(if ((e.search or (e.editing != null and !(settings.Row{ .page = e.page, .label = "", .target = e.editing.? }).choice())) and InputUI.settingsField(self).contains(x, y)) 2 else null);
-        }
-        if (self.rename_editor != null) return self.setPointer(if ((try self.renameField()).contains(x, y)) 2 else null);
-        if (self.palette != null) return self.setPointer(if (self.paletteField().contains(x, y)) 2 else null);
-        if (self.drag == .divider) {
-            const held = self.drag.divider;
-            return self.setPointer(if (held.corner()) 3 else if (held.dividers[0].axis == .horizontal) 0 else 1);
-        }
-        self.hover_divider = self.tab().tree.hover(self.terminalBody(), x, y);
-        if (self.hover_divider) |held|
-            return self.setPointer(if (held.corner()) 3 else if (held.dividers[0].axis == .horizontal) 0 else 1);
-        try self.setPointer(null);
+        } else if (self.settings_editor != null) try InputUI.settingsHover(self, x, y);
+        const hover = try Gestures.hover(self);
+        self.hover_divider = hover.preview;
+        try self.setPointer(switch (hover.shape) {
+            .default => null,
+            .ew_resize => 0,
+            .ns_resize => 1,
+            .text => 2,
+            .move => 3,
+        });
     }
     fn chromeEvent(self: *App, event_value: c.SDL_Event) !bool {
         if (event_value.type == c.SDL_EVENT_WINDOW_FOCUS_LOST) {

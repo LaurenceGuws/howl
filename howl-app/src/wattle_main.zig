@@ -99,6 +99,10 @@ const HeaderSink = struct {
     pub fn fill(self: HeaderSink, r: layout.Rect, c: Color) !void {
         try self.canvas.fillFractionalRect(physical(r, self.scale), rgb(c));
     }
+    fn dividerStroke(self: HeaderSink, divider: layout.Divider, thickness: f32, color: Color) !void {
+        const r = layout.dividerStroke(divider.rect, divider.axis, thickness, .{ self.scale, self.scale });
+        try self.canvas.fillFractionalRect(.{ .x = r.x, .y = r.y, .width = r.w, .height = r.h }, rgb(color));
+    }
     /// Paint shared rounded chrome at physical density.
     pub fn rounded(self: HeaderSink, r: layout.Rect, c: Color, radius: f32) !void {
         try self.canvas.roundedRect(physical(r, self.scale), .{ .radius = @as(f64, radius) * self.scale, .color = rgb(c) });
@@ -351,6 +355,7 @@ pub const App = struct {
     drag: gestures.Drag = .none,
     chrome_pressed: chrome.Button = .none,
     hover_point: ?struct { x: f32, y: f32 } = null,
+    hover_divider: ?layout.Drag = null,
     consume_left_release: bool = false,
     window_grab: bool = false,
     cursor_deadline: ?u64 = null,
@@ -1647,6 +1652,25 @@ pub const App = struct {
             _ = try self.route(&fact);
         }
     }
+    fn pointerHover(self: *App) !void {
+        self.hover_divider = null;
+        const focus = self.display.input.cursorFocus() orelse return;
+        const hover: gestures.Hover = if (self.window_grab or ClipboardUI.prompt(self) != null) .{} else try Gestures.hover(self);
+        self.hover_divider = hover.preview;
+        const shape: api.cursor.Shape = switch (hover.shape) {
+            .default => .default,
+            .text => .text,
+            .ew_resize => .ew_resize,
+            .ns_resize => .ns_resize,
+            .move => .move,
+        };
+        self.display.setCursor(focus, shape) catch |failure| switch (failure) {
+            // The SHM cursor is a single immutable arrow.
+            error.CursorShapeUnavailable => try self.display.setCursor(focus, .default),
+            else => return failure,
+        };
+    }
+
     fn pointerFact(self: *App, event: api.input.Event) !void {
         if (self.clipboardPointer(event)) return;
         if (try self.axes.observe(event)) |batch| {
@@ -1664,7 +1688,6 @@ pub const App = struct {
             .pointer_enter => |e| {
                 self.hover_point = .{ .x = mouse.logical(e.at.x), .y = mouse.logical(e.at.y) };
                 self.consume_left_release = false;
-                if (self.display.input.cursorFocus()) |focus| try self.display.setCursor(focus, .default);
             },
             .pointer_leave => {
                 try self.finishPointer();
@@ -1974,8 +1997,9 @@ pub const App = struct {
                         p.graphics_failure = failure;
                     };
                 if (p.graphics_failure == null) if (scrollbar.Bar.fromFrame(placed, cut, self.scale)) |bar| {
-                    try sink.fill(bar.track, colors.idle);
-                    try sink.fill(bar.thumb, colors.border);
+                    const dragging = if (self.scrolling) |held| held.pane == p else false;
+                    try sink.fill(bar.track, if (dragging or self.isHovered(bar.track)) Palette.hover(colors.idle) else colors.idle);
+                    try sink.fill(bar.thumb, if (dragging or self.isHovered(bar.thumb)) Palette.hover(colors.border) else colors.border);
                 };
                 if (focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
             }
@@ -1998,7 +2022,10 @@ pub const App = struct {
         }
         for (dividers[0..result.dividers]) |divider| {
             const active = self.drag == .divider and self.drag.divider.contains(divider.node);
-            try sink.fill(divider.rect, if (active) colors.accent else colors.border);
+            try sink.dividerStroke(divider, if (active) 2 else 1, if (active) colors.accent else colors.border);
+        }
+        if (self.hover_divider) |held| {
+            for (held.dividers[0..held.count]) |divider| try sink.dividerStroke(divider, 2, colors.accent);
         }
         if (self.toastState(self.now / ms)) |view| {
             const width = try self.ui_painter.width(view.text()) / self.scale;
@@ -2369,7 +2396,8 @@ pub fn main(initial: std.process.Init) !void {
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try app.selectionTick();
-        if (app.canPaint() and surface.dirty) {
+        const paint = app.canPaint() and surface.dirty;
+        if (paint) {
             if (comptime compute) {
                 const size = try Presentation.extent(surface);
                 if (!std.meta.eql(renderer.extent(), size)) {
@@ -2380,8 +2408,10 @@ pub fn main(initial: std.process.Init) !void {
                 }
             }
             try app.prepare();
-            try presentation.draw(&app);
         }
+        // Cursor requests need pointer focus, even while a frame is pending.
+        if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
+        if (paint) try presentation.draw(&app);
         try app.imeTurn();
         const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null);
         app.now = try api.wait.nowNs();
@@ -2396,6 +2426,51 @@ test {
     // zig-audit: acknowledge discard
     // reason: Compile and collect actual Wattle field paint proofs.
     _ = @import("field_presentation.zig");
+}
+
+test "hover tracks stationary pointers, split junctions, grabs and modal fields" {
+    var cfg = config.Config.defaults(std.testing.allocator);
+    defer cfg.deinit();
+    cfg.value.hide_single_tab = true;
+    var tab: Types.Tab = .{ .recipe = undefined };
+    var app: App = .{ .init = undefined, .configuration = &cfg, .fonts = undefined, .display = undefined, .window = undefined, .renderer = undefined, .wake_fd = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined, .workspace = .{ .tab_count = 1 } };
+    app.workspace.tabs[0] = &tab;
+    app.hover_point = .{ .x = 500, .y = 325 };
+    try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
+    try std.testing.expectEqual(1, try tab.tree.split(.horizontal));
+    const split = try Gestures.hover(&app);
+    try std.testing.expectEqual(.ew_resize, split.shape);
+    try std.testing.expectEqual(1, split.preview.?.count);
+    app.width = 1200;
+    try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
+    app.width = 1000;
+    try std.testing.expectEqual(2, try tab.tree.split(.vertical));
+    tab.tree.active = 0;
+    try std.testing.expectEqual(3, try tab.tree.split(.vertical));
+    const before = tab.tree;
+    const corner = try Gestures.hover(&app);
+    try std.testing.expectEqual(.move, corner.shape);
+    try std.testing.expectEqual(3, corner.preview.?.count);
+    app.hover_point = .{ .x = 500, .y = 100 };
+    const segment = try Gestures.hover(&app);
+    try std.testing.expectEqual(1, segment.preview.?.count);
+    try std.testing.expect(segment.preview.?.dividers[0].rect.height < app.height);
+    try std.testing.expectEqualDeep(before, tab.tree);
+    app.hover_point = .{ .x = 100, .y = 325 };
+    try std.testing.expectEqual(.ns_resize, (try Gestures.hover(&app)).shape);
+    app.drag = .{ .divider = tab.tree.grab(app.terminalBody(), 100, 325).? };
+    app.hover_point = .{ .x = 30, .y = 20 };
+    const held = try Gestures.hover(&app);
+    try std.testing.expectEqual(.ns_resize, held.shape);
+    try std.testing.expect(held.preview == null);
+    app.drag = .none;
+    app.rename_editor = .{ .tab = &tab };
+    try std.testing.expectEqual(.text, (try Gestures.hover(&app)).shape);
+    app.hover_point = .{ .x = 500, .y = 325 };
+    try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
+    app.rename_editor = null;
+    app.hover_point = null;
+    try std.testing.expectEqualDeep(gestures.Hover{}, try Gestures.hover(&app));
 }
 
 test "painted context keeps committed scalar offsets and clamps physical anchor to surface" {

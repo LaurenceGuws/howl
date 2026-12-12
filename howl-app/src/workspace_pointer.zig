@@ -16,6 +16,13 @@ const SelectionHit = @import("workspace.zig").SelectionHit;
 /// Active logical chrome or divider gesture.
 pub const Drag = union(enum) { none, divider: layout.Drag, tab: chrome.Drag };
 
+/// A preview may transpose aligned splits. Paint its exact segments,
+/// never interpret their node indices against the unmodified tree.
+pub const Hover = struct {
+    shape: enum { default, text, ew_resize, ns_resize, move } = .default,
+    preview: ?layout.Drag = null,
+};
+
 /// Preserve the accepted final cut below an exited-pane banner.
 pub fn terminalContent(rect: layout.Rect, closed: bool) layout.Rect {
     var content = rect;
@@ -41,6 +48,30 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
         pub const ScrollDrag = struct { pane: *Pane, bar: scrollbar.Bar, grab: f32, last: ?u32 = null };
         /// Selection endpoint and edge-scroll state for one pane.
         pub const SelectionDrag = struct { pane: *Pane, x: f32, y: f32, edge: i8 = 0, anchor: ?SelectionHit = null, whole_unit: bool = false };
+
+        /// Resolve against current geometry even when only the layout moved.
+        pub fn hover(self: *Host) !Hover {
+            const point = self.hover_point orelse return .{};
+            if (self.chooser != null) return .{ .shape = if (self.isHovered(self.chooserField())) .text else .default };
+            if (self.settings_editor) |*editor| {
+                const settings = @import("settings.zig");
+                const input = @import("settings_input.zig").ForHost(Host);
+                const editing = if (editor.editing) |target| !(settings.Row{ .page = editor.page, .label = "", .target = target }).choice() else false;
+                const search = editor.search and input.settingsFormView(self) == null;
+                return .{ .shape = if ((editing or search) and self.isHovered(input.settingsField(self))) .text else .default };
+            }
+            if (self.rename_editor != null) return .{ .shape = if (self.isHovered(try self.renameField())) .text else .default };
+            if (self.palette != null) return .{ .shape = if (self.isHovered(self.paletteField())) .text else .default };
+
+            const tree = &self.tab().tree;
+            if (tree.count == 1 or tree.zoomed) return .{};
+            const dragging = self.drag == .divider;
+            const held = if (dragging) self.drag.divider else tree.hover(self.terminalBody(), point.x, point.y) orelse return .{};
+            return .{
+                .shape = if (held.corner()) .move else if (held.dividers[0].axis == .horizontal) .ew_resize else .ns_resize,
+                .preview = if (dragging) null else held,
+            };
+        }
 
         /// Shared app gesture or accepted-lattice operation.
         pub fn scrollPoint(self: *Host, y: f32) !void {

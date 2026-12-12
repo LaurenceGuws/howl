@@ -18,6 +18,34 @@ pub const Rect = struct {
         return x >= self.x and y >= self.y and x < self.x + self.width and y < self.y + self.height;
     }
 };
+/// Rounded physical edges shared by the two host painters.
+pub const PixelBounds = struct { x: f32, y: f32, w: f32, h: f32 };
+
+/// Round opposite edges together so adjacent rectangles meet.
+pub fn pixelBounds(rect: Rect, factor: [2]f32) PixelBounds {
+    const x = @round(rect.x * factor[0]);
+    const y = @round(rect.y * factor[1]);
+    return .{
+        .x = x,
+        .y = y,
+        .w = @max(1, @round((rect.x + rect.width) * factor[0]) - x),
+        .h = @max(1, @round((rect.y + rect.height) * factor[1]) - y),
+    };
+}
+
+/// Center a narrow visible stroke inside the full pointer hit lane.
+pub fn dividerStroke(lane: Rect, axis: Axis, thickness: f32, factor: [2]f32) PixelBounds {
+    var r = pixelBounds(lane, factor);
+    if (axis == .horizontal) {
+        r.w = @max(1, @round(thickness * factor[0]));
+        r.x = @round((lane.x + lane.width / 2) * factor[0] - r.w / 2);
+    } else {
+        r.h = @max(1, @round(thickness * factor[1]));
+        r.y = @round((lane.y + lane.height / 2) * factor[1] - r.h / 2);
+    }
+    return r;
+}
+
 /// One visible pane slot and its current application rectangle.
 pub const Placement = struct { pane: u8, rect: Rect };
 /// One split's draggable divider; node identity stays inside its exact tab.
