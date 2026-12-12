@@ -82,18 +82,31 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
             dragging.last = offset;
         }
 
-        /// Shared app gesture or accepted-lattice operation.
-        pub fn selectPoint(self: *Host, p: *Pane, x: f32, y: f32, kind: terminal.SelectKind, captured: bool) !void {
-            const frame = p.canvas.frame() orelse return;
-            const location = self.pointerLocation(p, x, y, captured) orelse return;
+        // A resize already in the worker FIFO precedes this gesture. Never
+        // reinterpret the old frame's columns on the new grid. Vertical
+        // resizes can retain canonical rows, which the worker validates.
+        fn selectPoint(self: *Host, p: *Pane, x: f32, y: f32, kind: terminal.SelectKind) !bool {
+            const frame = p.canvas.frame() orelse return false;
             const context = try selection.Context.fromFrame(frame);
+            if (p.columns != 0 and context.columns != p.columns) return false;
+            const location = self.pointerLocation(p, x, y, kind == .extend) orelse return false;
             const hit: SelectionHit = .{ .point = .{ .row = try context.row(@intCast(location.row)), .col = location.col }, .columns = context.columns, .alternate = context.alternate };
-            if (kind == .extend and p.selection_hit != null and std.meta.eql(p.selection_hit.?, hit)) return;
+            if (kind == .extend) {
+                const prior = p.selection_hit orelse return false;
+                if (prior.columns != hit.columns or prior.alternate != hit.alternate) return false;
+                if (std.meta.eql(prior, hit)) return true;
+            }
             if (p.selection_serial == std.math.maxInt(u64)) return error.SelectionSerialLimit;
             const serial = p.selection_serial + 1;
             try p.submit(.{ .select = .{ .serial = serial, .kind = kind, .context = context, .point = hit.point } });
             p.selection_serial = serial;
             p.selection_hit = hit;
+            return true;
+        }
+
+        /// Motion and edge scrolling must retire a drag that lost its anchor.
+        pub fn extendSelection(self: *Host, p: *Pane, x: f32, y: f32) !void {
+            if (!try selectPoint(self, p, x, y, .extend)) self.cancelPaneDrag();
         }
 
         /// Extract the actual clicked canonical OSC 8 cell, then hand off
@@ -250,9 +263,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                     try self.pointerPress(p, point, button, mods);
                 } else if (button == .left) {
                     const kind: terminal.SelectKind = if (clicks >= 3) .row else if (clicks == 2) .word else .start;
-                    const prior = p.selection_serial;
-                    try self.selectPoint(p, x, y, kind, false);
-                    if (p.selection_serial == prior) return;
+                    if (!try selectPoint(self, p, x, y, kind)) return;
                     self.selecting = .{ .pane = p, .x = x, .y = y, .anchor = p.selection_hit, .whole_unit = kind != .start };
                     self.selectionEdge();
                     self.selection_tick = self.nowNs();
@@ -278,8 +289,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                 const completed = self.selecting.?;
                 const p = completed.pane;
                 self.selecting = null;
-                if (self.pointerLocation(p, x, y, true) == null) return;
-                try self.selectPoint(p, x, y, .extend, true);
+                if (!try selectPoint(self, p, x, y, .extend)) return;
                 // A simple click (or a drag returned to its anchor) does
                 // not replace primary ownership with a single cell.
                 if (completed.anchor != null and (completed.whole_unit or !std.meta.eql(completed.anchor, p.selection_hit)))
@@ -297,7 +307,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
             } else if (self.selecting) |*dragging| {
                 dragging.x = x;
                 dragging.y = y;
-                try self.selectPoint(dragging.pane, dragging.x, dragging.y, .extend, true);
+                try extendSelection(self, dragging.pane, dragging.x, dragging.y);
                 self.selectionEdge();
             } else if (self.capture) |held| {
                 try PointerCapture.motion(&self.capture, self.pointerLocation(held.target, x, y, true), mods);
@@ -373,4 +383,47 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
             }
         }
     };
+}
+
+test "selection waits for reflow and never extends an old anchor onto a new grid" {
+    const Canvas = struct {
+        info: FrameInfo = .{ .surface = .{ .width = 720, .height = 740 }, .cell_size = .{ .width = 9, .height = 20 } },
+        fn frame(self: *const @This()) ?FrameInfo {
+            return self.info;
+        }
+    };
+    const Pane = struct {
+        canvas: Canvas = .{},
+        columns: u16 = 88,
+        selection_serial: u64 = 0,
+        selection_hit: ?SelectionHit = null,
+        fn submit(self: *@This(), task: terminal.Task) !void {
+            try std.testing.expectEqual(self.columns, task.select.context.columns);
+            try std.testing.expectEqual(self.selection_serial + 1, task.select.serial);
+        }
+    };
+    const Host = struct {
+        fn pointerLocation(_: *@This(), _: *Pane, _: f32, _: f32, _: bool) ?pointer.Location {
+            return .{ .row = 2, .col = 3, .pixel_x = 27, .pixel_y = 40 };
+        }
+    };
+    const gesture = ForHost(Host, Pane);
+    var host: Host = .{};
+    var pane: Pane = .{};
+    for ([_]terminal.SelectKind{ .start, .word, .row }) |kind|
+        try std.testing.expect(!try gesture.selectPoint(&host, &pane, 27, 40, kind));
+    try std.testing.expect(pane.selection_serial == 0 and pane.selection_hit == null);
+    pane.canvas.info.surface.width = 792;
+    try std.testing.expect(try gesture.selectPoint(&host, &pane, 27, 40, .start));
+    pane.canvas.info.surface.height = 520;
+    try std.testing.expect(try gesture.selectPoint(&host, &pane, 27, 40, .extend));
+    try std.testing.expectEqual(1, pane.selection_serial);
+    pane.columns = 80;
+    try std.testing.expect(!try gesture.selectPoint(&host, &pane, 27, 40, .extend));
+    pane.canvas.info.surface.width = 720;
+    try std.testing.expect(!try gesture.selectPoint(&host, &pane, 27, 40, .extend));
+    try std.testing.expect(try gesture.selectPoint(&host, &pane, 27, 40, .word));
+    pane.canvas.info.alternate_screen = true;
+    try std.testing.expect(!try gesture.selectPoint(&host, &pane, 27, 40, .extend));
+    try std.testing.expectEqual(2, pane.selection_serial);
 }

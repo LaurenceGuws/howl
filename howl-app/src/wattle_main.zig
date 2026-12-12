@@ -428,7 +428,7 @@ pub const App = struct {
     /// Shared app gesture or accepted-lattice operation.
     pub const scrollPoint = Gestures.scrollPoint;
     /// Shared app gesture or accepted-lattice operation.
-    pub const selectPoint = Gestures.selectPoint;
+    pub const extendSelection = Gestures.extendSelection;
     /// Shared app gesture or accepted-lattice operation.
     pub const selectionEdge = Gestures.selectionEdge;
     /// Shared app gesture or accepted-lattice operation.
@@ -1958,7 +1958,7 @@ pub const App = struct {
                     };
                 }
             }
-            if (self.selecting) |dragging| if (dragging.pane == p and dragging.edge != 0) try self.selectPoint(p, dragging.x, dragging.y, .extend, true);
+            if (self.selecting) |dragging| if (dragging.pane == p and dragging.edge != 0) try self.extendSelection(p, dragging.x, dragging.y);
             if (p.owner) |owner| if (owner.takeInputActivity()) p.blink.reset();
             const status = p.snapshot();
             if (place.pane == self.tab().tree.active and status.selection_serial == p.selection_serial and status.selection_failure != null and p.selection_failure_reported != status.selection_serial) {
