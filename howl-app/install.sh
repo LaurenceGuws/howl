@@ -36,7 +36,7 @@ done
 
 package_version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' "$root/build.zig.zon")
 [ -n "$package_version" ] || { echo 'Package version missing.' >&2; exit 1; }
-expected="Howl $package_version (Zig SDL app)"
+expected="Howl $package_version (Zig Wattle app)"
 verify_version() {
     actual=$(timeout 5 "$1" --version 2>&1) ||
         { echo "Version probe failed: $1" >&2; exit 1; }

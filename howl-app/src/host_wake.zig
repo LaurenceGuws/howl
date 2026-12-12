@@ -4,24 +4,6 @@
 const std = @import("std");
 const posix = std.posix;
 
-/// Immutable caller-selected wake target. A false callback result records
-/// a presentation notification failure, never a canonical service failure.
-/// The callback must be thread-safe, nonblocking and not call into the worker.
-pub const Notification = struct {
-    cookie: u32,
-    send: *const fn (u32) bool,
-
-    /// Signal the selected host target.
-    pub fn signal(self: Notification) bool {
-        return self.send(self.cookie);
-    }
-
-    /// Borrow a caller-owned, live nonblocking eventfd.
-    pub fn eventFd(fd: posix.fd_t) Notification {
-        return .{ .cookie = @intCast(fd), .send = signalCookie };
-    }
-};
-
 /// Open one caller-owned Linux event counter, close-on-exec and nonblocking.
 pub fn open() error{WakeFailed}!posix.fd_t {
     const fd = std.c.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
@@ -50,10 +32,6 @@ pub fn signal(fd: posix.fd_t) bool {
     }
 }
 
-fn signalCookie(cookie: u32) bool {
-    return signal(@intCast(cookie));
-}
-
 /// Drain one accumulated counter. A signal racing this read stays ready
 /// for the next host turn. Zero means no pending wake.
 pub fn drain(fd: posix.fd_t) error{WakeFailed}!u64 {
@@ -72,10 +50,9 @@ pub fn drain(fd: posix.fd_t) error{WakeFailed}!u64 {
 test "eventfd notification coalesces pending signals and reports actual readiness" {
     const fd = try open();
     defer close(fd);
-    const wake = Notification.eventFd(fd);
     try std.testing.expectEqual(@as(u64, 0), try drain(fd));
-    try std.testing.expect(wake.signal());
-    try std.testing.expect(wake.signal());
+    try std.testing.expect(signal(fd));
+    try std.testing.expect(signal(fd));
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 0));
     try std.testing.expect(fds[0].revents & posix.POLL.IN != 0);
@@ -83,7 +60,7 @@ test "eventfd notification coalesces pending signals and reports actual readines
     try std.testing.expectEqual(@as(usize, 0), try posix.poll(&fds, 0));
     const maximum: u64 = std.math.maxInt(u64) - 1;
     try std.testing.expectEqual(@as(isize, 8), posix.system.write(fd, std.mem.asBytes(&maximum).ptr, 8));
-    try std.testing.expect(wake.signal());
+    try std.testing.expect(signal(fd));
     try std.testing.expectEqual(maximum, try drain(fd));
     try std.testing.expect(!signal(-1));
     try std.testing.expectError(error.WakeFailed, drain(-1));

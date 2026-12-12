@@ -1,2346 +1,1599 @@
-//! Retains content pixels and paints the cursor from complete immutable frames.
+//! Wattle pane backend: exact immutable worker cut, retained resource
+//! residency and selected content execution. App paint decisions
+//! live in pane_paint; no terminal semantics or window lifetime here.
 const std = @import("std");
-const c = @import("desktop");
-const paint = @import("pane_paint.zig");
-const Rgb = @import("howl_vt").Terminal.Rgb;
-const app_presentation = @import("presentation.zig");
+const render = @import("wattle_render");
+const output = @import("howl_vt_output");
+const commands = @import("howl_vt_output_commands");
+const limits = @import("howl_vt_output_limits");
 const terminal = @import("terminal.zig");
-const sdl_wake = @import("sdl_wake.zig");
 const selection = @import("selection.zig");
+const policy = @import("pane_paint.zig");
 const cursor_effects = @import("cursor.zig");
-const output_commands = @import("howl_vt_output_commands");
-const output_limits = @import("howl_vt_output_limits");
-const drawing = @import("pixels.zig");
 
-/// Host focus/blink composition over one immutable cursor frame.
-pub const CursorDisplay = paint.CursorDisplay;
+const Snapshot = output.Snapshot;
+const Slot = struct { residency: commands.Residency, texture: render.Texture };
 
-// One alpha atlas, one optional colour atlas, and VT's bounded image resources.
-const resource_limit = output_limits.maximum_output_resources;
-// SDL3.4.18 merges queued geometry. Historical NVIDIA client-array uploads
-// above 4 MiB retained growing storage. Bound the whole content queue, including
-// colour-only copies: 2048 quads need at most 393216 bytes of GL vertex data.
-const batch_quads = 2048;
-const quad_indices = blk: {
-    @setEvalBranchQuota(batch_quads * 8);
-    var indices: [batch_quads * 6]c_int = undefined;
-    for (0..batch_quads) |quad| {
-        const vertex: c_int = @intCast(quad * 4);
-        indices[quad * 6 ..][0..6].* = .{ vertex, vertex + 1, vertex + 2, vertex, vertex + 2, vertex + 3 };
-    }
-    break :blk indices;
-};
+fn rgb(color: commands.Color) render.Rgb {
+    return .{ .red = color.r, .green = color.g, .blue = color.b };
+}
 
-const Texture = struct {
-    residency: output_commands.Residency,
-    texture: *c.SDL_Texture,
-};
+fn pixelView(bytes: []const u8, size: commands.Size, format: render.PixelFormat) !render.PixelView {
+    return render.PixelView.init(bytes, .{
+        .extent = .{ .width = size.width, .height = size.height },
+        .stride_bytes = @as(usize, size.width) * format.bytesPerPixel(),
+        .max_bytes = bytes.len,
+        .format = format,
+    });
+}
 
-/// One graphical-thread scratch batch shared by all panes.
-pub const Geometry = struct {
-    vertices: [batch_quads * 4]c.SDL_Vertex = undefined,
-    count: usize = 0,
-    queued_quads: usize = 0,
-    texture: ?*c.SDL_Texture = null,
-    clip: c.SDL_Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+fn outsideBand(command: commands.Command, offset: i32, width: u16) bool {
+    const ink = switch (command) {
+        .solid => |solid| solid.rect,
+        .alpha_mask => |mask| mask.destination,
+        .rgba => |image| image.destination,
+    };
+    const left = @as(i64, ink.x) + offset;
+    return left >= width or left + ink.width <= 0;
+}
 
-    // SDL owns copied vertex data after RenderGeometry returns. Bound the
-    // entire queued content batch, including RGBA copies, rather than forcing
-    // a backend submission whenever texture or clip changes.
-    fn reserve(self: *Geometry, renderer: *c.SDL_Renderer, quads: usize) !void {
-        std.debug.assert(self.queued_quads <= batch_quads and quads <= batch_quads);
-        if (self.queued_quads > batch_quads - quads) try self.submit(renderer);
-    }
+const RetentionAdmission = enum {
+    replay,
+    compare,
+    favorable,
+    denied,
 
-    fn submit(self: *Geometry, renderer: *c.SDL_Renderer) !void {
-        if (self.queued_quads == 0) return;
-        if (!c.SDL_FlushRenderer(renderer)) return error.SDLGeometry;
-        self.queued_quads = 0;
-    }
-
-    fn flush(self: *Geometry, renderer: *c.SDL_Renderer) !void {
-        if (self.count == 0) return;
-        try self.reserve(renderer, self.count);
-        if (!c.SDL_SetRenderClipRect(renderer, &self.clip) or
-            !c.SDL_RenderGeometry(renderer, self.texture, &self.vertices, @intCast(self.count * 4), &quad_indices, @intCast(self.count * 6)))
-            return error.SDLGeometry;
-        self.queued_quads += self.count;
-        self.count = 0;
-    }
-
-    fn finish(self: *Geometry, renderer: *c.SDL_Renderer) !void {
-        try self.flush(renderer);
-        try self.submit(renderer);
-    }
-
-    fn append(
-        self: *Geometry,
-        renderer: *c.SDL_Renderer,
-        texture: ?*c.SDL_Texture,
-        clip: c.SDL_Rect,
-        dest: c.SDL_FRect,
-        source: c.SDL_FRect,
-        color: output_commands.Color,
-    ) !void {
-        if (self.count == batch_quads or self.texture != texture or !rectEqual(self.clip, clip)) try self.flush(renderer);
-        self.texture = texture;
-        self.clip = clip;
-        const base = self.count * 4;
-        const rgba: c.SDL_FColor = .{
-            .r = @as(f32, @floatFromInt(color.r)) / 255,
-            .g = @as(f32, @floatFromInt(color.g)) / 255,
-            .b = @as(f32, @floatFromInt(color.b)) / 255,
-            .a = @as(f32, @floatFromInt(color.a)) / 255,
-        };
-        self.vertices[base..][0..4].* = .{
-            .{ .position = .{ .x = dest.x, .y = dest.y }, .color = rgba, .tex_coord = .{ .x = source.x, .y = source.y } },
-            .{ .position = .{ .x = dest.x + dest.w, .y = dest.y }, .color = rgba, .tex_coord = .{ .x = source.x + source.w, .y = source.y } },
-            .{ .position = .{ .x = dest.x + dest.w, .y = dest.y + dest.h }, .color = rgba, .tex_coord = .{ .x = source.x + source.w, .y = source.y + source.h } },
-            .{ .position = .{ .x = dest.x, .y = dest.y + dest.h }, .color = rgba, .tex_coord = .{ .x = source.x, .y = source.y + source.h } },
-        };
-        self.count += 1;
+    fn wantsDamage(self: RetentionAdmission) bool {
+        return self == .compare or self == .favorable;
     }
 };
 
-/// Holds one immutable canonical frame until a newer publication replaces it.
-/// The producer retains two free/replaceable slots and never waits for this lease.
-pub const Canvas = struct {
-    allocator: std.mem.Allocator,
-    lease: ?terminal.Frame = null,
-    owner: ?*terminal.Terminal = null,
-    selection_paint: selection.Paint = .{},
-    // Text-only panes keep their two atlas slots without an allocation.
-    // Dense image identities index only the on-demand image slots.
-    atlas_textures: [output_limits.first_image_resource - 1]?Texture = @splat(null),
-    image_textures: []?Texture = &.{},
-    converted: std.ArrayList(u8) = .empty,
-    generation: u64 = 0,
-    content: ?*c.SDL_Texture = null,
-    damage: paint.Damage = .{},
-    content_size: output_commands.Size = .{ .width = 1, .height = 1 },
+const RepairWork = struct {
+    snapshot: *const Snapshot,
+    visits: u64 = 0,
 
-    /// Creates an empty backend resource owner with no canonical or frame authority.
-    pub fn init(allocator: std.mem.Allocator) Canvas {
-        return .{ .allocator = allocator };
+    fn range(snapshot: *const Snapshot, first: u16, end: u16) u64 {
+        var result: u64 = 1 + snapshot.graphics.deep.len + snapshot.graphics.negative.len + snapshot.graphics.positive.len;
+        for (first..end) |row| result += snapshot.backgrounds[row].len + snapshot.decorations[row].len + snapshot.glyphs[row].len;
+        return result;
     }
 
-    /// Retires the held frame before releasing graphical resources and scratch.
-    pub fn deinit(self: *Canvas) void {
-        if (self.lease) |lease| {
-            // zig-audit: acknowledge catch_unreachable
-            // reason: Canvas owns this exact live direct pin until teardown.
-            self.owner.?.releaseFrame(lease) catch unreachable;
-        }
-        self.clearTextures();
-        self.converted.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    /// Copies interaction facts from the same held cut used for drawing.
-    pub fn frame(self: *const Canvas) ?@import("frame_info.zig").Info {
-        if (self.lease) |*lease| return @import("frame_info.zig").Info.fromSnapshot(&lease.snapshot, lease.presentation_generation, lease.serial);
-        return null;
-    }
-
-    /// Transfers an immutable publication only when ready; duplicate wakeups keep the old lease.
-    pub fn update(self: *Canvas, renderer: *c.SDL_Renderer, owner: *terminal.Terminal) !void {
-        const direct = (try owner.replaceFrame(if (self.lease) |*previous| previous else null, &self.selection_paint)) orelse return;
-        self.lease = null;
-        // zig-audit: acknowledge catch_unreachable
-        // reason: The just-acquired pin belongs to this live terminal owner.
-        errdefer owner.releaseFrame(direct) catch unreachable;
-        try self.applySnapshotResources(renderer, direct.presentation_generation, &direct.snapshot);
-        self.lease = direct;
-        self.owner = owner;
-    }
-
-    /// Upload one exact borrowed resource; the snapshot owner decides generation
-    /// changes and stale-resource retirement before calling this helper.
-    /// On failure, the caller must retry the whole snapshot before drawing.
-    fn uploadResource(
-        self: *Canvas,
-        renderer: *c.SDL_Renderer,
-        residency: output_commands.Residency,
-        source: []const u8,
-    ) !void {
-        const id = try residency.resource.resource.identity();
-        if (id > resource_limit) return error.ResourceLimit;
-        const slot = if (id < output_limits.first_image_resource)
-            &self.atlas_textures[@intCast(id - 1)]
-        else blk: {
-            const index: usize = @intCast(id - output_limits.first_image_resource);
-            try self.ensureImageSlots(index + 1);
-            break :blk &self.image_textures[index];
-        };
-        const width: usize = residency.size.width;
-        const height: usize = residency.size.height;
-        // Every VT snapshot atlas and image plane is a tightly packed slice.
-        const source_stride = width * (if (residency.format == .alpha8) @as(usize, 1) else 4);
-        var upload_pixels: []const u8 = source;
-        var stride = source_stride;
-        if (residency.format == .alpha8) {
-            // Each upload replaces the whole scratch image; geometric slack buys no reuse.
-            const bytes = width * height * 4;
-            try self.converted.ensureTotalCapacityPrecise(self.allocator, bytes);
-            self.converted.items.len = bytes;
-            for (0..height) |y| for (0..width) |x| {
-                const at = (y * width + x) * 4;
-                self.converted.items[at..][0..4].* = .{ 255, 255, 255, source[y * source_stride + x] };
-            };
-            upload_pixels = self.converted.items;
-            stride = width * 4;
-        }
-        // SDL 3.4.18's software renderer RLE-compresses static textures;
-        // alternating clipped scales can corrupt subsequent colour draws.
-        const access: c.SDL_TextureAccess = if (residency.format == .rgba8) c.SDL_TEXTUREACCESS_STREAMING else c.SDL_TEXTUREACCESS_STATIC;
-        const texture = c.SDL_CreateTexture(renderer, c.SDL_PIXELFORMAT_RGBA32, access, residency.size.width, residency.size.height) orelse return error.SDLTexture;
-        var owned = true;
-        errdefer if (owned) c.SDL_DestroyTexture(texture);
-        if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST) or
-            !c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND) or
-            !c.SDL_UpdateTexture(texture, null, upload_pixels.ptr, @intCast(stride))) return error.SDLTexture;
-        if (slot.*) |prior| c.SDL_DestroyTexture(prior.texture);
-        slot.* = .{ .texture = texture, .residency = residency };
-        owned = false;
-    }
-
-    /// Brings the held VT snapshot's immutable atlas planes into the backend.
-    /// Existing exact generations need no transfer; a failed upload can be retried.
-    fn applySnapshotResources(
-        self: *Canvas,
-        renderer: *c.SDL_Renderer,
-        presentation_generation: u64,
-        snapshot: *const @import("howl_vt_output").Snapshot,
-    ) !void {
-        try paint.validateResources(snapshot);
-        if (self.generation != presentation_generation) {
-            self.clearTextures();
-            self.generation = presentation_generation;
-        }
-        // Grow the image slots before retiring any accepted resource.
-        // Keep the prior alpha atlas until its replacement upload succeeds.
-        try self.ensureImageSlots(snapshot.graphics.images.len);
-        if (self.atlas_textures[1]) |existing| {
-            if (snapshot.color_resource == null or !std.meta.eql(existing.residency.resource, snapshot.color_resource.?)) {
-                c.SDL_DestroyTexture(existing.texture);
-                self.atlas_textures[1] = null;
+    /// Bound repair submissions conservatively, discounting only glyphs
+    /// outside the same proven horizontal band used during replay.
+    pub fn repairRange(self: *RepairWork, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) error{}!void {
+        self.visits += range(self.snapshot, first, end) + @intFromBool(clear);
+        if (narrow) {
+            const band = region.?;
+            for (self.snapshot.glyphs[first]) |glyph| {
+                if (outsideBand(glyph, -band.x, band.width)) self.visits -= 1;
             }
         }
-        for (self.image_textures, 0..) |*slot, index| {
-            const existing = slot.* orelse continue;
-            if (index >= snapshot.graphics.images.len or
-                !std.meta.eql(existing.residency.resource, snapshot.graphics.images[index].resource))
+    }
+
+    fn assess(self: RepairWork, resident: bool) RetentionAdmission {
+        const full = range(self.snapshot, 0, self.snapshot.rows) + 1;
+        const pixels = @as(u64, self.snapshot.surface.width) * self.snapshot.surface.height;
+        // R54/R56: require one saved visit per 256 pixels to seed a
+        // target. Below that many total visits even perfect damage
+        // cannot qualify, so skip the extra VT comparison.
+        if (full * 256 < pixels) return .replay;
+        const avoided = full -| self.visits;
+        // R86: applying the seed cost again on every repair repeatedly
+        // discarded useful targets near the boundary. Keep the quarter
+        // saving requirement for both admission and reuse.
+        if (avoided * 4 < full or (!resident and avoided * 256 < pixels)) return .compare;
+        return .favorable;
+    }
+};
+
+/// Default CPU retained pane owner.
+pub const Canvas = CanvasFor(render.Renderer, render.Canvas);
+
+/// One pane owns its exact cut, backend residency and retained content.
+/// The caller owns the selected renderer, which outlives all panes.
+pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
+    const cpu = Owner == render.Renderer;
+    return struct {
+        const Self = @This();
+        const TargetId = if (cpu) void else @typeInfo(@TypeOf(Owner.currentTarget)).@"fn".return_type.?;
+        const Retention = struct {
+            target: ?TargetId = null,
+            // Last observed cut when replaying, actual completed repair
+            // witness when a target is retained.
+            witness: policy.Damage = .{},
+            admission: RetentionAdmission = .replay,
+            drawable: bool = false,
+        };
+        allocator: std.mem.Allocator,
+        renderer: *Owner,
+        max_content_bytes: usize,
+        lease: ?terminal.Frame = null,
+        owner: ?*terminal.Terminal = null,
+        selection_paint: selection.Paint = .{},
+        atlas: [2]?Slot = @splat(null),
+        images: []?Slot = &.{},
+        generation: u64 = 0,
+        pixels: []u8 = &.{},
+        size: commands.Size = .{ .width = 0, .height = 0 },
+        damage: policy.Damage = .{},
+        retention: if (cpu) void else Retention = if (cpu) {} else .{},
+
+        /// No allocation until the first admitted cut.
+        pub fn init(allocator: std.mem.Allocator, renderer: *Owner, max_content_bytes: usize) Self {
+            return .{ .allocator = allocator, .renderer = renderer, .max_content_bytes = max_content_bytes };
+        }
+
+        /// Retire the live cut before its worker, then all owned render resources.
+        pub fn deinit(self: *Self) void {
+            if (self.lease) |lease| {
+                // zig-audit: acknowledge catch_unreachable
+                // reason: This owner holds the exact live immutable worker cut.
+                self.owner.?.releaseFrame(lease) catch unreachable;
+            }
+            if (comptime !cpu) self.releaseRetention() catch |failure| switch (failure) {
+                // A fatal submission failure can still own the execution
+                // lane. Renderer teardown owns all remaining target storage.
+                error.GpuBusy, error.BackendFailed => {},
+                else => std.debug.panic("retained pane retirement: {t}", .{failure}),
+            };
+            self.clearResources();
+            self.allocator.free(self.pixels);
+            self.* = undefined;
+        }
+
+        /// Copy input and presentation facts from the accepted prepared cut.
+        pub fn frame(self: *const Self) ?@import("frame_info.zig").Info {
+            if (self.lease) |*lease| return @import("frame_info.zig").Info.fromSnapshot(&lease.snapshot, lease.presentation_generation, lease.serial);
+            return null;
+        }
+
+        /// Adopt a new immutable cut before the window frame begins.
+        /// A backend failure never leaves a candidate cut pinned or accepted.
+        pub fn update(self: *Self, owner: *terminal.Terminal) !void {
+            if (self.owner != null and self.owner != owner) return error.WrongTerminal;
+            const previous = if (self.lease) |*held| held else null;
+            // The last cut can qualify for comparison before allocation.
+            // Bound comparison under the lock to one grid across both cuts.
+            const compare = if (!cpu and self.retention.admission.wantsDamage()) previous else null;
+            const cut = (if (compare) |held|
+                try owner.replaceFrameWithDamage(held, &self.selection_paint, @as(usize, held.snapshot.cols) * held.snapshot.rows)
+            else
+                try owner.replaceFrame(previous, &self.selection_paint)) orelse return;
+            self.lease = null;
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Candidate ownership transfers from this worker exactly once.
+            errdefer owner.releaseFrame(cut) catch unreachable;
+            try self.prepareCut(cut.presentation_generation, &cut.snapshot);
+            self.owner = owner;
+            self.lease = cut;
+        }
+
+        /// Paint a previously prepared cut in physical pixels. The caller
+        /// supplies the clipped physical pane and a live frame of this renderer.
+        /// All resource preparation must finish before that frame begins.
+        pub fn draw(self: *const Self, root: DrawingCanvas, pane: render.Rect, cursor: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
+            const cut = if (self.lease) |*lease| &lease.snapshot else return;
+            try self.drawCut(root, pane, cut, cursor, outline_pixels, motion);
+        }
+
+        /// Rebuild invalidated backend pixels from the exact held cut,
+        /// without asking the worker for another publication.
+        pub fn prepare(self: *Self) !void {
+            const cut = if (self.lease) |*lease| lease else return;
+            try self.prepareCut(cut.presentation_generation, &cut.snapshot);
+        }
+
+        /// Force the next accepted cut to reconstruct its retained content.
+        pub fn invalidateContent(self: *Self) void {
+            self.damage.invalidate();
+            if (comptime !cpu) {
+                self.retention.witness.invalidate();
+                self.retention.drawable = false;
+                self.retention.admission = .replay;
+            }
+        }
+
+        /// Return the optional cache; the selected window target is not
+        /// owned by a pane. Called outside all recording leases.
+        pub fn releaseRetention(self: *Self) !void {
+            if (comptime !cpu) {
+                if (self.retention.target) |id| {
+                    try self.renderer.destroyTarget(id);
+                } else if (self.retention.witness.content_revision == null and self.retention.admission == .replay) return;
+                self.retention = .{};
+            }
+        }
+
+        /// Return GPU residency while retaining the exact immutable cut.
+        /// A reveal can prepare that cut again even without new VT output.
+        pub fn releaseResidency(self: *Self) !bool {
+            if (comptime cpu) return false;
+            const had_target = self.retention.target != null;
+            try self.releaseRetention();
+            if (self.atlas[0] == null and self.atlas[1] == null and self.images.len == 0) return had_target;
+            self.clearResources();
+            return true;
+        }
+
+        const AdmissionFailure = error{ MemoryBudget, TextureBudget, TextureLimit, ContentBudget };
+        const Prepared = union(enum) { waiting, ready, refused: AdmissionFailure };
+
+        /// Prepare one visible GPU pane outside a window recording.
+        /// Deterministic resource admission failures retire the refused
+        /// cut, not its canonical worker. A future publication can recover.
+        pub fn prepareVisible(self: *Self, owner: *terminal.Terminal) !Prepared {
+            self.update(owner) catch |failure| return self.refuseAdmission(failure);
+            if (self.lease == null) return .waiting;
+            self.prepare() catch |failure| return self.refuseAdmission(failure);
+            return .ready;
+        }
+
+        // zig-audit: acknowledge anytype
+        // reason: Preserve the exact inferred error set of update/prepare.
+        fn refuseAdmission(self: *Self, failure: anytype) !Prepared {
+            if (comptime cpu) return failure;
+            const refused: AdmissionFailure = switch (failure) {
+                error.MemoryBudget => error.MemoryBudget,
+                error.TextureBudget => error.TextureBudget,
+                error.TextureLimit => error.TextureLimit,
+                error.ContentBudget => error.ContentBudget,
+                else => return failure,
+            };
+            try self.refuseCut();
+            return .{ .refused = refused };
+        }
+
+        /// Retire an admitted cut after a deterministic pre-submission
+        /// refusal. The caller must have aborted its recording first.
+        pub fn refuseCut(self: *Self) !void {
+            if (comptime cpu) return error.BackendUnavailable;
+            if (self.lease) |held| {
+                try self.owner.?.releaseFrame(held);
+                self.lease = null;
+            }
+            // Both exact logical and physical resources must retire before
+            // another pane's admission. Never consume an unknown GPU job.
+            // zig-audit: acknowledge discard
+            // reason: The returned bool is useful for hidden-pane scans only.
+            _ = try self.releaseResidency();
+            try self.renderer.flushUploads();
+            self.invalidateContent();
+        }
+
+        /// The host admits retention only for its chosen visible pane.
+        /// All other panes keep the ordinary checked direct replay.
+        pub fn prepareRetention(self: *Self) !void {
+            if (comptime !cpu) {
+                const lease = if (self.lease) |*value| value else {
+                    try self.releaseRetention();
+                    return;
+                };
+                try self.prepareRetainedCut(&lease.snapshot);
+            }
+        }
+
+        fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
+            if (comptime cpu) return;
+            self.repairRetainedCut(snapshot) catch |failure| switch (failure) {
+                // Capacity refusal precedes target mutation. The exact
+                // repair lease has aborted and selected output again;
+                // discard optional residency and replay once.
+                error.CommandBudget, error.MappingBudget => {
+                    try self.releaseRetention();
+                    self.retention.admission = .denied;
+                },
+                else => return failure,
+            };
+        }
+
+        fn repairRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
+            if (comptime cpu) return;
+            const state = &self.retention;
+            state.drawable = false;
+            const size: render.Extent = .{ .width = snapshot.surface.width, .height = snapshot.surface.height };
+            const output_size = self.renderer.extent();
+            // A pending worker resize may temporarily exceed the window.
+            // Direct replay clips this old cut without creating a new target.
+            if (size.width > output_size.width or size.height > output_size.height) {
+                try self.releaseRetention();
+                return;
+            }
+            if (state.target) |id| {
+                const info = try self.renderer.targetInfo(id);
+                if (!std.meta.eql(size, info.extent) or !info.ready) {
+                    try self.releaseRetention();
+                }
+            }
+            if (!state.witness.needsRepair(snapshot)) {
+                state.drawable = state.target != null;
+                return;
+            }
+            var next = state.witness;
+            var work: RepairWork = .{ .snapshot = snapshot };
+            try next.repair(snapshot, &work);
+            const prior = state.admission;
+            if (prior != .denied) state.admission = work.assess(state.target != null);
+            if (state.admission != .favorable) {
+                if (state.target) |id| try self.renderer.destroyTarget(id);
+                state.target = null;
+                state.witness = next;
+                return;
+            }
+            if (state.target == null) {
+                // One favorable cut is not enough to justify allocation
+                // and a full initial repair. Avoid admission churn.
+                if (prior != .favorable) {
+                    state.witness = next;
+                    return;
+                }
+                state.target = self.renderer.createTarget(size) catch |failure| switch (failure) {
+                    error.MemoryBudget, error.MappingBudget, error.TargetLimit, error.OutOfMemory, error.DeviceMemoryExhausted, error.HostMemoryExhausted, error.FormatUnavailable => {
+                        state.admission = .denied;
+                        state.witness = next;
+                        return;
+                    },
+                    else => return failure,
+                };
+                state.witness.invalidate();
+            }
+            const window_target = self.renderer.currentTarget();
+            try self.renderer.selectTarget(state.target.?);
+            errdefer self.renderer.selectTarget(window_target) catch |failure| switch (failure) {
+                error.GpuBusy, error.BackendFailed => {},
+                else => std.debug.panic("restore window target: {t}", .{failure}),
+            };
+            // Only a completed repair may advance the witness. Uncertain
+            // execution failures are terminal, not an implicit replay.
+            errdefer state.witness.invalidate();
+            var repaired = state.witness;
             {
-                c.SDL_DestroyTexture(existing.texture);
+                const drawing = try self.renderer.begin(null);
+                // zig-audit: acknowledge catch_unreachable
+                // reason: This scope owns the exact repair recording until end.
+                errdefer drawing.abort() catch unreachable;
+                if (repaired.content_revision == null) try drawing.clear(.{ .red = 0, .green = 0, .blue = 0 }) else try drawing.preserve();
+                try repaired.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
+                try drawing.end();
+            }
+            try self.renderer.selectTarget(window_target);
+            state.witness = repaired;
+            state.drawable = true;
+        }
+
+        fn retire(self: *Self, slot: *?Slot) void {
+            if (slot.*) |prior| {
+                // zig-audit: acknowledge catch_unreachable
+                // reason: The renderer outlives all pane resources; this exact slot owns its texture.
+                self.renderer.destroyTexture(prior.texture) catch unreachable;
                 slot.* = null;
             }
         }
-        // A text-only cut has no reason to retain image descriptors.
-        if (snapshot.graphics.images.len == 0) {
-            self.allocator.free(self.image_textures);
-            self.image_textures = &.{};
-        }
-        if (self.find(snapshot.resource) == null) {
-            try self.uploadResource(renderer, .{
-                .resource = snapshot.resource,
-                .format = .alpha8,
-                .size = .{ .width = snapshot.atlas_width, .height = snapshot.atlas_height },
-            }, snapshot.atlas_pixels);
-        }
-        if (snapshot.color_resource) |resource| {
-            if (self.find(resource) == null) {
-                try self.uploadResource(renderer, .{
-                    .resource = resource,
-                    .format = .rgba8,
-                    .size = .{ .width = snapshot.color_atlas_width, .height = snapshot.color_atlas_height },
-                }, snapshot.color_atlas_pixels);
-            }
-        }
-        for (snapshot.graphics.images) |image| {
-            if (self.find(image.resource) != null) continue;
-            try self.uploadResource(renderer, .{
-                .resource = image.resource,
-                .format = .rgba8,
-                .size = image.size,
-            }, image.pixels);
-        }
-    }
 
-    /// Draws canonical commands with exact pane/resource clipping using shared bounded batches.
-    pub fn draw(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, logical_pane: c.SDL_FRect, scale: f32, cursor: CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
-        std.debug.assert(outline_pixels >= 1 and outline_pixels <= 16);
-        const cut = if (self.lease) |*lease| &lease.snapshot else return;
-        return self.drawCut(renderer, geometry, logical_pane, scale, cursor, outline_pixels, motion, cut);
-    }
-
-    fn drawCut(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, logical_pane: c.SDL_FRect, scale: f32, cursor: CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual, snapshot: *const @import("howl_vt_output").Snapshot) !void {
-        var previous_x: f32 = 0;
-        var previous_y: f32 = 0;
-        if (!c.SDL_GetRenderScale(renderer, &previous_x, &previous_y) or !c.SDL_SetRenderScale(renderer, 1, 1)) return error.SDLScale;
-        // zig-audit: acknowledge discard
-        // reason: Preserve the original drawing error while restoring SDL state.
-        errdefer _ = c.SDL_SetRenderScale(renderer, previous_x, previous_y);
-        // zig-audit: acknowledge discard
-        // reason: Preserve the original drawing error while retiring the clip.
-        errdefer _ = c.SDL_SetRenderClipRect(renderer, null);
-        const pane: c.SDL_FRect = .{ .x = @round(logical_pane.x * scale), .y = @round(logical_pane.y * scale), .w = logical_pane.w * scale, .h = logical_pane.h * scale };
-        if (self.content == null or !std.meta.eql(self.content_size, snapshot.surface)) {
+        fn clearResources(self: *Self) void {
+            for (&self.atlas) |*slot| self.retire(slot);
+            for (self.images) |*slot| self.retire(slot);
+            self.allocator.free(self.images);
+            self.images = &.{};
             self.invalidateContent();
-            const target = c.SDL_CreateTexture(renderer, c.SDL_PIXELFORMAT_RGBA32, c.SDL_TEXTUREACCESS_TARGET, snapshot.surface.width, snapshot.surface.height) orelse return error.SDLTexture;
-            errdefer c.SDL_DestroyTexture(target);
-            if (!c.SDL_SetTextureScaleMode(target, c.SDL_SCALEMODE_NEAREST) or !c.SDL_SetTextureBlendMode(target, c.SDL_BLENDMODE_NONE)) return error.SDLTexture;
-            self.content = target;
-            self.content_size = snapshot.surface;
         }
-        const target = self.content.?;
-        if (self.damage.needsRepair(snapshot)) {
-            const previous_target = c.SDL_GetRenderTarget(renderer);
-            if (!c.SDL_SetRenderTarget(renderer, target)) return error.SDLTexture;
-            // zig-audit: acknowledge discard
-            // reason: Restore the original target while preserving the actual paint error.
-            errdefer _ = c.SDL_SetRenderTarget(renderer, previous_target);
-            errdefer self.damage.invalidate();
-            const repair: RepairSink = .{ .owner = self, .renderer = renderer, .geometry = geometry, .snapshot = snapshot };
-            // Keep damage local while repair calls use the concrete canvas.
-            var next = self.damage;
-            try next.repair(snapshot, repair);
-            if (!c.SDL_SetRenderTarget(renderer, previous_target)) return error.SDLTexture;
-            self.damage = next;
-        }
-        const clip = drawing.clipBounds(pane);
-        const dest: c.SDL_FRect = .{ .x = pane.x, .y = pane.y, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-        if (!c.SDL_SetRenderClipRect(renderer, &clip) or !c.SDL_RenderTexture(renderer, target, null, &dest)) return error.SDLTexture;
-        try self.drawSelection(renderer, geometry, pane, snapshot);
-        if (cursor != .hidden and snapshot.cursor != null and (cursor != .outline or snapshot.cursor_cell != null)) {
-            try beginCommands(renderer, geometry);
-            try paint.cursor(Sink(false){ .owner = self, .renderer = renderer, .geometry = geometry, .pane = pane, .clip = clip }, snapshot, cursor, outline_pixels, motion);
-            try geometry.finish(renderer);
-        }
-        if (!c.SDL_SetRenderClipRect(renderer, null)) return error.SDLClip;
-        if (!c.SDL_SetRenderScale(renderer, previous_x, previous_y)) return error.SDLScale;
-    }
 
-    const RepairSink = struct {
-        owner: *Canvas,
-        renderer: *c.SDL_Renderer,
-        geometry: *Geometry,
-        snapshot: *const @import("howl_vt_output").Snapshot,
-
-        /// Paint one admitted shared content repair into the bound SDL target.
-        pub fn repairRange(self: RepairSink, first: u16, end: u16, region: ?output_commands.Rect, narrow: bool, clear: bool) !void {
-            const snapshot = self.snapshot;
-            const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-            const clip: ?c.SDL_Rect = if (region) |r| .{ .x = r.x, .y = r.y, .w = r.width, .h = r.height } else null;
-            if (clear) {
-                if (clip) |r| {
-                    try clearContentClip(self.renderer, r);
-                } else if (!c.SDL_SetRenderClipRect(self.renderer, null) or !c.SDL_SetRenderDrawColor(self.renderer, 0, 0, 0, 0) or !c.SDL_RenderClear(self.renderer)) return error.SDLTexture;
-            }
-            if (narrow) try self.owner.drawSnapshotImpl(true, self.renderer, self.geometry, pane, snapshot, first, end, false, clip) else try self.owner.drawSnapshot(self.renderer, self.geometry, pane, snapshot, first, end, false, clip);
-        }
-    };
-
-    fn Sink(comptime narrow: bool) type {
-        return struct {
-            owner: *Canvas,
-            renderer: *c.SDL_Renderer,
-            geometry: *Geometry,
-            pane: c.SDL_FRect,
-            clip: c.SDL_Rect,
-
-            /// Submit one immutable row-local command using the existing batch.
-            pub fn emit(self: @This(), y: i32, command: output_commands.Command) !void {
-                var origin = self.pane;
-                origin.y += @as(f32, @floatFromInt(y));
-                try self.owner.appendContentCommand(self.renderer, self.geometry, origin, self.clip, command, narrow);
-            }
-
-            /// Paint one selected span using the incumbent direct fill.
-            pub fn fill(self: @This(), rect: output_commands.Rect, color: output_commands.Color) !void {
-                if (!c.SDL_SetRenderClipRect(self.renderer, &self.clip) or
-                    !c.SDL_SetRenderDrawColor(self.renderer, color.r, color.g, color.b, color.a) or
-                    !c.SDL_RenderFillRect(self.renderer, &destination(rect, self.pane))) return error.SDLGeometry;
-            }
-        };
-    }
-
-    fn drawSelection(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, pane: c.SDL_FRect, snapshot: *const @import("howl_vt_output").Snapshot) !void {
-        if (self.selection_paint.rows == 0) return;
-        try beginCommands(renderer, geometry);
-        // zig-audit: acknowledge discard
-        // reason: Retire the exact temporary selection clip even on draw failure.
-        errdefer _ = c.SDL_SetRenderClipRect(renderer, null);
-        try paint.selected(Sink(false){ .owner = self, .renderer = renderer, .geometry = geometry, .pane = pane, .clip = drawing.clipBounds(pane) }, snapshot, &self.selection_paint);
-        try geometry.finish(renderer);
-        if (!c.SDL_SetRenderClipRect(renderer, null)) return error.SDLClip;
-    }
-
-    /// Discards backend content pixels; the next draw reconstructs from the held frame.
-    pub fn invalidateContent(self: *Canvas) void {
-        if (self.content) |target| c.SDL_DestroyTexture(target);
-        self.content = null;
-        self.invalidateContentRevision();
-    }
-
-    // A failed draw may have this texture bound; retire its validity, not storage.
-    fn invalidateContentRevision(self: *Canvas) void {
-        self.damage.invalidate();
-    }
-
-    // A translucent background cannot erase retained ink by source-over.
-    // Rebuild only the damaged cut from transparent pixels, in the same
-    // stacking order as a full repaint. Opaque ordinary repairs skip this.
-    fn clearContentClip(renderer: *c.SDL_Renderer, clip: c.SDL_Rect) !void {
-        if (!c.SDL_SetRenderClipRect(renderer, &clip) or
-            !c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_NONE)) return error.SDLTexture;
-        // zig-audit: acknowledge discard
-        // reason: Restore the content blend policy even after a failed clear.
-        errdefer _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
-        if (!c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0)) return error.SDLTexture;
-        const rect: c.SDL_FRect = .{
-            .x = @floatFromInt(clip.x),
-            .y = @floatFromInt(clip.y),
-            .w = @floatFromInt(clip.w),
-            .h = @floatFromInt(clip.h),
-        };
-        if (!c.SDL_RenderFillRect(renderer, &rect) or
-            !c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND)) return error.SDLTexture;
-    }
-
-    fn beginCommands(renderer: *c.SDL_Renderer, geometry: *Geometry) !void {
-        // Retire preceding UI/target commands, including a failed partial pass.
-        if (!c.SDL_FlushRenderer(renderer)) return error.SDLGeometry;
-        geometry.count = 0;
-        geometry.queued_quads = 0;
-    }
-
-    /// Draws one flat final-command pass. Clear and redraw the target after failure.
-    pub fn drawCommands(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, pane: c.SDL_FRect, commands: []const output_commands.Command) !void {
-        const pane_clip = drawing.clipBounds(pane);
-        try beginCommands(renderer, geometry);
-        for (commands) |command| try self.appendCommand(renderer, geometry, pane, pane_clip, command);
-        try geometry.finish(renderer);
-    }
-
-    /// Draws a bounded range directly from one held VT output snapshot.
-    /// A failed pass invalidates retained content; callers must clear and redraw.
-    pub fn drawSnapshot(
-        self: *Canvas,
-        renderer: *c.SDL_Renderer,
-        geometry: *Geometry,
-        pane: c.SDL_FRect,
-        snapshot: *const @import("howl_vt_output").Snapshot,
-        first: u16,
-        end: u16,
-        show_cursor: bool,
-        device_clip: ?c.SDL_Rect,
-    ) !void {
-        return self.drawSnapshotImpl(false, renderer, geometry, pane, snapshot, first, end, show_cursor, device_clip);
-    }
-
-    fn drawSnapshotImpl(
-        self: *Canvas,
-        comptime narrow_x: bool,
-        renderer: *c.SDL_Renderer,
-        geometry: *Geometry,
-        pane: c.SDL_FRect,
-        snapshot: *const @import("howl_vt_output").Snapshot,
-        first: u16,
-        end: u16,
-        show_cursor: bool,
-        device_clip: ?c.SDL_Rect,
-    ) !void {
-        if (first > end or end > snapshot.rows) return error.InvalidRows;
-        const pane_clip = drawing.clipBounds(pane);
-        var visible = pane_clip;
-        if (device_clip) |clip| {
-            if (!c.SDL_GetRectIntersection(&pane_clip, &clip, &visible)) return;
-        }
-        errdefer self.invalidateContentRevision();
-        try beginCommands(renderer, geometry);
-        try paint.content(Sink(narrow_x){ .owner = self, .renderer = renderer, .geometry = geometry, .pane = pane, .clip = visible }, snapshot, first, end, show_cursor);
-        try geometry.finish(renderer);
-    }
-
-    // SDL clips final pixels, not submitted geometry. A narrow repair can
-    // discard commands wholly outside its horizontal damage band first.
-    fn appendContentCommand(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, pane: c.SDL_FRect, clip: c.SDL_Rect, command: output_commands.Command, comptime narrow_x: bool) !void {
-        if (narrow_x) {
-            const rect = switch (command) {
-                .solid => |value| value.rect,
-                .alpha_mask => |value| value.destination,
-                .rgba => |value| value.destination,
+        fn upload(self: *Self, slot: *?Slot, residency: commands.Residency, bytes: []const u8) !void {
+            try residency.resource.validate();
+            if (slot.*) |old| if (std.meta.eql(old.residency.resource, residency.resource)) {
+                if (!std.meta.eql(old.residency, residency)) return error.InvalidResidency;
+                return;
             };
-            const first = pane.x + @as(f32, @floatFromInt(rect.x));
-            const after = first + @as(f32, @floatFromInt(rect.width));
-            const clip_start: f32 = @floatFromInt(clip.x);
-            const clip_end: f32 = @floatFromInt(clip.x + clip.w);
-            if (after <= clip_start or first >= clip_end) return;
-        }
-        try self.appendCommand(renderer, geometry, pane, clip, command);
-    }
-
-    fn appendCommand(self: *Canvas, renderer: *c.SDL_Renderer, geometry: *Geometry, pane: c.SDL_FRect, pane_clip: c.SDL_Rect, command: output_commands.Command) !void {
-        switch (command) {
-            .solid => |solid| try geometry.append(renderer, null, pane_clip, destination(solid.rect, pane), .{ .x = 0, .y = 0, .w = 0, .h = 0 }, solid.color),
-            .alpha_mask => |mask| {
-                const texture = self.find(mask.resource.resource) orelse return error.MissingTexture;
-                const dest = destination(mask.destination, pane);
-                const clip = commandClip(mask.destination, mask.clip, pane, pane_clip) orelse return;
-                const src: output_commands.SourceRect = mask.resource.source orelse .{ .x = 0, .y = 0, .width = mask.resource.size.width, .height = mask.resource.size.height };
-                const width: f32 = @floatFromInt(mask.resource.size.width);
-                const height: f32 = @floatFromInt(mask.resource.size.height);
-                try geometry.append(renderer, texture, clip, dest, .{
-                    .x = @as(f32, @floatFromInt(src.x)) / width,
-                    .y = @as(f32, @floatFromInt(src.y)) / height,
-                    .w = @as(f32, @floatFromInt(src.width)) / width,
-                    .h = @as(f32, @floatFromInt(src.height)) / height,
-                }, mask.color);
-            },
-            .rgba => |image| {
-                try geometry.flush(renderer);
-                const texture = self.find(image.resource.resource) orelse return error.MissingTexture;
-                const clip = commandClip(image.destination, image.clip, pane, pane_clip) orelse return;
-                const src: output_commands.SourceRect = image.resource.source orelse .{ .x = 0, .y = 0, .width = image.resource.size.width, .height = image.resource.size.height };
-                const source: c.SDL_FRect = .{ .x = @floatFromInt(src.x), .y = @floatFromInt(src.y), .w = @floatFromInt(src.width), .h = @floatFromInt(src.height) };
-                const dest = destination(image.destination, pane);
-                try geometry.reserve(renderer, 1);
-                if (!c.SDL_SetRenderClipRect(renderer, &clip) or
-                    !c.SDL_RenderTexture(renderer, texture, &source, &dest)) return error.SDLTexture;
-                geometry.queued_quads += 1;
-            },
-        }
-    }
-
-    fn ensureImageSlots(self: *Canvas, needed: usize) !void {
-        std.debug.assert(needed <= output_limits.maximum_output_images);
-        if (needed <= self.image_textures.len) return;
-        const prior = self.image_textures.len;
-        self.image_textures = try self.allocator.realloc(self.image_textures, needed);
-        @memset(self.image_textures[prior..], null);
-    }
-
-    fn find(self: *const Canvas, resource: output_commands.ResourceRef) ?*c.SDL_Texture {
-        const id = @backingInt(resource.resource);
-        if (id == 0) return null;
-        const texture = if (id < output_limits.first_image_resource)
-            self.atlas_textures[@intCast(id - 1)]
-        else blk: {
-            const index = id - output_limits.first_image_resource;
-            if (index >= self.image_textures.len) return null;
-            break :blk self.image_textures[@intCast(index)];
-        };
-        const resident = texture orelse return null;
-        return if (resident.residency.resource.generation == resource.generation) resident.texture else null;
-    }
-
-    fn textureCount(self: *const Canvas) usize {
-        var count: usize = 0;
-        for (self.atlas_textures) |slot| count += @intFromBool(slot != null);
-        for (self.image_textures) |slot| count += @intFromBool(slot != null);
-        return count;
-    }
-
-    fn clearTextures(self: *Canvas) void {
-        self.invalidateContent();
-        for (self.atlas_textures) |slot| if (slot) |texture| c.SDL_DestroyTexture(texture.texture);
-        self.atlas_textures = @splat(null);
-        for (self.image_textures) |slot| if (slot) |texture| c.SDL_DestroyTexture(texture.texture);
-        self.allocator.free(self.image_textures);
-        self.image_textures = &.{};
-    }
-};
-
-const cursorRecolor = paint.cursorRecolor;
-
-test "moving cursor ink replays only clipped text and intrinsic colour glyphs" {
-    const alpha: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(1), .generation = @fromBackingInt(1) };
-    const rgba: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(2), .generation = @fromBackingInt(1) };
-    const mask: output_commands.Command = .{ .alpha_mask = .{
-        .destination = .{ .x = 1, .y = 1, .width = 5, .height = 5 },
-        .clip = .{ .x = 2, .y = 2, .width = 4, .height = 4 },
-        .resource = .{ .resource = alpha, .format = .alpha8, .size = .{ .width = 8, .height = 8 } },
-        .color = .{ .r = 1, .g = 2, .b = 3, .a = 255 },
-        .cursor_component = true,
-    } };
-    const cursor: output_commands.Rect = .{ .x = 4, .y = 3, .width = 3, .height = 5 };
-    const ink: output_commands.Color = .{ .r = 240, .g = 241, .b = 242, .a = 255 };
-    const recolored = (try cursorRecolor(mask, cursor, ink, null)).?.alpha_mask;
-    try std.testing.expectEqualDeep(output_commands.Rect{ .x = 4, .y = 3, .width = 2, .height = 3 }, recolored.clip);
-    try std.testing.expectEqualDeep(ink, recolored.color);
-    try std.testing.expect(!recolored.cursor_component);
-    var ordinary = mask;
-    ordinary.alpha_mask.cursor_component = false;
-    try std.testing.expect((try cursorRecolor(ordinary, cursor, ink, null)) == null);
-    try std.testing.expect((try cursorRecolor(mask, .{ .x = 20, .y = 20, .width = 1, .height = 1 }, ink, null)) == null);
-    try std.testing.expectError(error.InvalidRectangle, cursorRecolor(mask, .{ .x = 3, .y = 3, .width = 0, .height = 1 }, ink, null));
-    const image: output_commands.Command = .{ .rgba = .{
-        .destination = .{ .x = 1, .y = 1, .width = 5, .height = 5 },
-        .clip = .{ .x = 2, .y = 2, .width = 4, .height = 4 },
-        .resource = .{ .resource = rgba, .format = .rgba8, .size = .{ .width = 8, .height = 8 } },
-    } };
-    try std.testing.expect((try cursorRecolor(image, cursor, ink, alpha.resource)) == null);
-    const clipped = (try cursorRecolor(image, cursor, ink, rgba.resource)).?.rgba;
-    try std.testing.expectEqualDeep(recolored.clip, clipped.clip);
-    try std.testing.expectEqualDeep(image.rgba.resource, clipped.resource);
-}
-
-fn destination(rect: output_commands.Rect, pane: c.SDL_FRect) c.SDL_FRect {
-    return .{
-        .x = pane.x + @as(f32, @floatFromInt(rect.x)),
-        .y = pane.y + @as(f32, @floatFromInt(rect.y)),
-        .w = @as(f32, @floatFromInt(rect.width)),
-        .h = @as(f32, @floatFromInt(rect.height)),
-    };
-}
-
-fn commandClip(ink: output_commands.Rect, clip: output_commands.Rect, pane: c.SDL_FRect, pane_clip: c.SDL_Rect) ?c.SDL_Rect {
-    if (contained(ink, clip)) {
-        if (pane_clip.w <= 0 or pane_clip.h <= 0) return null;
-        return pane_clip;
-    }
-    const requested = drawing.clipBounds(destination(clip, pane));
-    var visible: c.SDL_Rect = undefined;
-    if (!c.SDL_GetRectIntersection(&requested, &pane_clip, &visible)) return null;
-    return visible;
-}
-
-fn rectEqual(a: c.SDL_Rect, b: c.SDL_Rect) bool {
-    return a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h;
-}
-
-test "fractional pane clips cover edge pixels without crossing the integer pane bounds" {
-    const clip = drawing.clipBounds(.{ .x = 10.2, .y = 5.8, .w = 15.4, .h = 20.1 });
-    try std.testing.expectEqual(c.SDL_Rect{ .x = 10, .y = 5, .w = 16, .h = 21 }, clip);
-}
-
-fn contained(a: output_commands.Rect, b: output_commands.Rect) bool {
-    return a.x >= b.x and a.y >= b.y and
-        @as(i64, a.x) + a.width <= @as(i64, b.x) + b.width and
-        @as(i64, a.y) + a.height <= @as(i64, b.y) + b.height;
-}
-
-test "command clipping equals SDL for contained clipped fractional negative and empty panes" {
-    for (0..10000) |i| {
-        const pane: c.SDL_FRect = .{
-            .x = @as(f32, @floatFromInt(@as(i32, @intCast(i % 31)) - 15)) + @as(f32, @floatFromInt(i % 4)) / 4,
-            .y = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) + @as(f32, @floatFromInt(i % 3)) / 3,
-            .w = @floatFromInt(if (i % 17 == 0) @as(usize, 0) else 1 + i % 257),
-            .h = @floatFromInt(if (i % 19 == 0) @as(usize, 0) else 1 + i % 193),
-        };
-        const pane_clip = drawing.clipBounds(pane);
-        const ink: output_commands.Rect = .{ .x = @as(i32, @intCast(i % 43)) - 21, .y = @as(i32, @intCast(i % 37)) - 18, .width = @intCast(2 + i % 19), .height = @intCast(2 + i % 29) };
-        const clip: output_commands.Rect = switch (i % 3) {
-            0 => ink,
-            1 => .{ .x = ink.x + 1, .y = ink.y + 1, .width = ink.width - 1, .height = ink.height - 1 },
-            else => .{ .x = 0, .y = 0, .width = 320, .height = 200 },
-        };
-        const requested = if (contained(ink, clip)) pane_clip else drawing.clipBounds(destination(clip, pane));
-        var intersection: c.SDL_Rect = undefined;
-        const expected: ?c.SDL_Rect = if (c.SDL_GetRectIntersection(&requested, &pane_clip, &intersection)) intersection else null;
-        try std.testing.expectEqualDeep(expected, commandClip(ink, clip, pane, pane_clip));
-    }
-}
-
-test "overhanging commands keep their exact clip, contained quads share the pane clip" {
-    const clip: output_commands.Rect = .{ .x = -3, .y = 7, .width = 12, .height = 14 };
-    try std.testing.expect(contained(.{ .x = -3, .y = 7, .width = 12, .height = 14 }, clip));
-    try std.testing.expect(!contained(.{ .x = -4, .y = 7, .width = 12, .height = 14 }, clip));
-    try std.testing.expect(!contained(.{ .x = -3, .y = 7, .width = 13, .height = 14 }, clip));
-}
-
-test "failed backend allocation retires its candidate; a fresh presentation generation rebuilds exact resources" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const presentation: app_presentation.Config = .{
-        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
-        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
-        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
-        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
-        .shaped_capacity = 128,
-        .raster_bytes = 256 * 256,
-    };
-    const owner = try terminal.Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "stty -echo; printf 'HELLO\\033]0;READY\\007'; read line; printf '\\033]0;CONTINUED\\007'; sleep 30",
-        .rows = 4,
-        .columns = 20,
-    }, presentation, sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
-    defer owner.destroy();
-    var stage: []const u8 = "canonical READY";
-    var accepted_generation: u64 = 0;
-    errdefer std.debug.print("backend recovery failure at {s}; accepted generation {d}, canonical {any}, presentation {any}\n", .{ stage, accepted_generation, owner.snapshot().failure, owner.snapshot().presentation_failure });
-    var attempts: u16 = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "READY")) break;
-        if (status.failure) |failure| return failure;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    if (attempts == 5000) return error.Timeout;
-    const surface = c.SDL_CreateSurface(250, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    // One RGBA copy of this fixed alpha plane must fit without geometric slack.
-    const conversion = try std.testing.allocator.alloc(u8, 256 * 256 * 4);
-    defer std.testing.allocator.free(conversion);
-    var exact = std.heap.FixedBufferAllocator.init(conversion);
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var backend = Canvas.init(failing.allocator());
-    defer backend.deinit();
-    owner.requestFrame();
-    stage = "injected backend allocation";
-    var failed = false;
-    attempts = 0;
-    while (!failed and attempts < 5000) : (attempts += 1) {
-        backend.update(renderer, owner) catch |failure| {
-            try std.testing.expectEqual(error.OutOfMemory, failure);
-            failed = true;
-        };
-        if (!failed) try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(failed);
-    stage = "canonical CONTINUED after rejected backend";
-    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "CONTINUED")) break;
-        if (status.failure) |failure| return failure;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    if (attempts == 5000) return error.Timeout;
-    backend.deinit();
-    backend = Canvas.init(exact.allocator());
-    stage = "font reconfiguration";
-    const configured = try owner.reconfigure(presentation, null);
-    try std.testing.expect(configured.cell_size.width > 0);
-    attempts = 0;
-    while (backend.frame() == null and attempts < 5000) : (attempts += 1) {
-        try backend.update(renderer, owner);
-        if (backend.frame() == null) try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    stage = "fresh backend generation";
-    const accepted = backend.frame() orelse return error.MissingFrame;
-    try std.testing.expectEqual(conversion.len, backend.converted.items.len);
-    try std.testing.expectEqual(conversion.len, backend.converted.capacity);
-    accepted_generation = accepted.presentation_generation;
-    try std.testing.expect(accepted.presentation_generation > 1);
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    try backend.draw(renderer, geometry, .{ .x = 0, .y = 0, .w = 250, .h = 100 }, 1, .shown, 1, null);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    try std.testing.expectEqual(@as(?terminal.Failure, null), owner.snapshot().failure);
-}
-
-test "repeated alternate-screen blank and text cuts retain exact backend residency" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const presentation: app_presentation.Config = .{
-        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
-        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
-        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
-        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
-        .shaped_capacity = 128,
-        .raster_bytes = 256 * 256,
-    };
-    const owner = try terminal.Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "stty -echo; printf 'HELLO\\033]0;WARM\\007'; read line; printf '\\033[1;1H\\033]0;READY\\007'; i=0; while [ \"$i\" -lt 4 ]; do read line; printf '\\033[?1049h\\033[2J\\033[H\\033]0;BLANK\\007'; read line; printf 'HELLO\\033]0;TEXT\\007'; read line; printf '\\033[2J\\033[H\\033]0;EXIT-BLANK\\007'; read line; printf '\\033[?1049l\\033]0;MAIN\\007'; i=$((i+1)); done; read line",
-        .rows = 4,
-        .columns = 20,
-    }, presentation, null, true);
-    defer owner.destroy();
-    const surface = c.SDL_CreateSurface(250, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    var previous_revision: u64 = 0;
-    for (0..18) |step| {
-        if (step != 0) try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
-        const title = if (step == 0) "WARM" else if (step == 1) "READY" else ([_][]const u8{ "BLANK", "TEXT", "EXIT-BLANK", "MAIN" })[(step - 2) % 4];
-        var attempts: u16 = 0;
-        while (attempts < 5000) : (attempts += 1) {
-            try backend.update(renderer, owner);
-            const status = owner.snapshot();
-            if (status.failure) |failure| return failure;
-            if (status.presentation_failure) |failure| return failure;
-            if (std.mem.eql(u8, status.title[0..status.title_len], title)) {
-                if (backend.frame()) |value| if (value.terminal_revision == status.revision and value.terminal_revision != previous_revision) break;
-            }
-            owner.requestFrame();
-            try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-        }
-        if (attempts == 5000) return error.Timeout;
-        const value = backend.lease.?.snapshot;
-        previous_revision = value.terminal_revision;
-        try std.testing.expectEqual(step >= 2 and (step - 2) % 4 != 3, value.alternate);
-        errdefer std.debug.print("alternate texture failure at step {d}, title {s}, textures {d}\n", .{ step, title, backend.textureCount() });
-        try backend.draw(renderer, geometry, .{ .x = 0, .y = 0, .w = 250, .h = 100 }, 1, .shown, 1, null);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(value.color_resource != null), backend.textureCount());
-        var retained: [250 * 100][3]u8 = undefined;
-        const visible_width = @min(value.surface.width, 250);
-        const visible_height = @min(value.surface.height, 100);
-        for (0..visible_height) |y| for (0..visible_width) |x| {
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &retained[y * visible_width + x][0], &retained[y * visible_width + x][1], &retained[y * visible_width + x][2], null));
-        };
-        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-        try std.testing.expect(c.SDL_RenderClear(renderer));
-        try backend.drawSnapshot(renderer, geometry, .{ .x = 0, .y = 0, .w = 250, .h = 100 }, &value, 0, value.rows, true, null);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        for (0..visible_height) |y| for (0..visible_width) |x| {
-            var pixel: [3]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], null));
-            try std.testing.expectEqual(retained[y * visible_width + x], pixel);
-        };
-        owner.requestFrame();
-    }
-}
-
-test "fractional SDL projection preserves every pixel of joined generated blocks and rules" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const presentation: app_presentation.Config = .{
-        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
-        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
-        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
-        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
-        .shaped_capacity = 128,
-        .raster_bytes = 256 * 256,
-    };
-    const owner = try terminal.Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "printf '\\033[?25l\\033[38;2;255;255;255m████\\r\\n████\\r\\n││││\\r\\n││││\\r\\n────\\r\\n────\\033]0;BLOCKS-READY\\007'; read line",
-        .rows = 6,
-        .columns = 4,
-    }, presentation, null, true);
-    defer owner.destroy();
-    const surface = c.SDL_CreateSurface(160, 160, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    var attempts: u16 = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        try backend.update(renderer, owner);
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "BLOCKS-READY")) {
-            if (backend.frame()) |frame| if (frame.terminal_revision == status.revision) break;
-        }
-        if (status.failure) |failure| return failure;
-        owner.requestFrame();
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    if (attempts == 5000) return error.Timeout;
-    const frame = backend.lease.?.snapshot;
-    try std.testing.expect(frame.surface.width <= 160 and frame.surface.height <= 160);
-    var reference: [160 * 160][3]u8 = undefined;
-    for ([_]f32{ 1, 1.25, 1.5, 1.6, 1.7, 2 }) |scale| {
-        try std.testing.expect(c.SDL_SetRenderScale(renderer, scale, scale));
-        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-        try std.testing.expect(c.SDL_RenderClear(renderer));
-        try backend.draw(renderer, geometry, .{
-            .x = 7 / scale,
-            .y = 11 / scale,
-            .w = @as(f32, @floatFromInt(frame.surface.width)) / scale,
-            .h = @as(f32, @floatFromInt(frame.surface.height)) / scale,
-        }, scale, .shown, 1, null);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        var restored_x: f32 = 0;
-        var restored_y: f32 = 0;
-        try std.testing.expect(c.SDL_GetRenderScale(renderer, &restored_x, &restored_y));
-        try std.testing.expectEqual(scale, restored_x);
-        try std.testing.expectEqual(scale, restored_y);
-        for (0..frame.surface.height) |y| for (0..frame.surface.width) |x| {
-            var red: u8 = 0;
-            var green: u8 = 0;
-            var blue: u8 = 0;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x + 7), @intCast(y + 11), &red, &green, &blue, null));
-            const pixel = [3]u8{ red, green, blue };
-            const at = y * frame.surface.width + x;
-            if (scale == 1) reference[at] = pixel;
-            const solid_rows = y < frame.surface.height / 3;
-            if ((solid_rows and (red != 255 or green != 255 or blue != 255)) or
-                !std.mem.eql(u8, &reference[at], &pixel))
-            {
-                std.debug.print("generated block seam scale={d} pixel=({d},{d}) rgb=({d},{d},{d})\n", .{ scale, x, y, red, green, blue });
-                return error.GeneratedBlockSeam;
-            }
-        };
-    }
-    // Compare the retained content/cursor composition with the original full
-    // command draw, including pane translation and the same physical lattice.
-    try std.testing.expect(c.SDL_SetRenderScale(renderer, 1, 1));
-    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-    try std.testing.expect(c.SDL_RenderClear(renderer));
-    try backend.drawSnapshot(renderer, geometry, .{
-        .x = 7,
-        .y = 11,
-        .w = @floatFromInt(frame.surface.width),
-        .h = @floatFromInt(frame.surface.height),
-    }, &frame, 0, frame.rows, true, null);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    for (0..frame.surface.height) |y| for (0..frame.surface.width) |x| {
-        var red: u8 = 0;
-        var green: u8 = 0;
-        var blue: u8 = 0;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x + 7), @intCast(y + 11), &red, &green, &blue, null));
-        try std.testing.expectEqual(reference[y * frame.surface.width + x], [3]u8{ red, green, blue });
-    };
-    try std.testing.expect(c.SDL_SetRenderScale(renderer, 2, 2));
-    backend.clearTextures();
-    try std.testing.expectError(error.MissingTexture, backend.draw(renderer, geometry, .{ .x = 0, .y = 0, .w = 80, .h = 80 }, 2, .shown, 1, null));
-    var restored_x: f32 = 0;
-    var restored_y: f32 = 0;
-    try std.testing.expect(c.SDL_GetRenderScale(renderer, &restored_x, &restored_y));
-    try std.testing.expectEqual(@as(f32, 2), restored_x);
-    try std.testing.expectEqual(@as(f32, 2), restored_y);
-    try std.testing.expect(!c.SDL_RenderClipEnabled(renderer));
-}
-
-test "SDL queue budget admits its exact limit and retires before the next packet" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(8, 8, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    geometry.queued_quads = batch_quads - 1;
-    try geometry.reserve(renderer, 1);
-    try std.testing.expectEqual(batch_quads - 1, geometry.queued_quads);
-    geometry.queued_quads += 1;
-    try geometry.reserve(renderer, 1);
-    try std.testing.expectEqual(@as(usize, 0), geometry.queued_quads);
-    geometry.queued_quads = 1;
-    try geometry.reserve(renderer, batch_quads);
-    try std.testing.expectEqual(@as(usize, 0), geometry.queued_quads);
-    geometry.queued_quads = batch_quads;
-    try geometry.finish(renderer);
-    try std.testing.expectEqual(@as(usize, 0), geometry.queued_quads);
-}
-
-test "cursor shapes blink and outline above selection at fractional scales without replacing texture or frame" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const presentation: app_presentation.Config = .{
-        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
-        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
-        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
-        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
-        .shaped_capacity = 128,
-        .raster_bytes = 256 * 256,
-    };
-    const owner = try terminal.Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "stty -echo; printf 'W\\033[1;1H\\033]0;CURSOR-READY\\007'; while read line; do printf '\\033[%s q\\033]0;%s\\007' \"$line\" \"$line\"; done",
-        .rows = 2,
-        .columns = 4,
-        .color_defaults = .{
-            .foreground = .{ .r = 245, .g = 245, .b = 245 },
-            .background = .{ .r = 10, .g = 20, .b = 30 },
-            .cursor = .{ .r = 240, .g = 20, .b = 30 },
-            .cursor_text = .{ .r = 20, .g = 240, .b = 30 },
-        },
-    }, presentation, null, true);
-    defer owner.destroy();
-    const surface = c.SDL_CreateSurface(160, 160, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    // The shell must finish stty and publish its initial text before input.
-    // Each subsequent cursor command has its own ordered completion marker.
-    var ready_attempts: u16 = 0;
-    while (ready_attempts < 5000) : (ready_attempts += 1) {
-        const status = owner.snapshot();
-        if (status.failure) |failure| return failure;
-        if (status.presentation_failure) |failure| return failure;
-        if (std.mem.eql(u8, status.title[0..status.title_len], "CURSOR-READY")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    if (ready_attempts == 5000) return error.Timeout;
-
-    var retained_revision: ?u64 = null;
-    var retained_texture: ?*c.SDL_Texture = null;
-    for ([_][]const u8{ "2", "1", "4", "3", "6", "5" }) |style| {
-        const previous = owner.snapshot().revision;
-        var input: [2]u8 = .{ style[0], '\n' };
-        try owner.submit(.{ .input = .{ .bytes = &input } });
-        var attempts: u16 = 0;
-        while (attempts < 5000) : (attempts += 1) {
-            try backend.update(renderer, owner);
-            const status = owner.snapshot();
-            if (status.failure) |failure| return failure;
-            if (status.presentation_failure) |failure| return failure;
-            if (status.revision > previous and std.mem.eql(u8, status.title[0..status.title_len], style)) {
-                if (backend.frame()) |frame| if (frame.terminal_revision == status.revision) break;
-            }
-            owner.requestFrame();
-            try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-        }
-        if (attempts == 5000) return error.Timeout;
-        const frame = backend.lease.?.snapshot;
-        try std.testing.expectEqual((style[0] - '0') % 2 == 1, frame.cursor_blink);
-        const expected_shape: @TypeOf(frame.cursor_shape.?) = switch (style[0]) {
-            '1', '2' => .block,
-            '3', '4' => .underline,
-            else => .bar,
-        };
-        try std.testing.expectEqual(expected_shape, frame.cursor_shape.?);
-        if (retained_revision) |revision|
-            try std.testing.expectEqual(revision, frame.content_revision)
-        else
-            retained_revision = frame.content_revision;
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(frame.surface.width), .h = @floatFromInt(frame.surface.height) };
-        for ([_]CursorDisplay{ .shown, .hidden, .outline }) |mode|
-            for ([_]f32{ 1, 1.25, 1.6, 2 }) |scale| {
-                backend.selection_paint = .{ .rows = 2 };
-                backend.selection_paint.add(0, 0, 1);
-                try std.testing.expect(c.SDL_SetRenderScale(renderer, scale, scale));
-                try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-                try std.testing.expect(c.SDL_RenderClear(renderer));
-                try backend.draw(renderer, geometry, pane, scale, mode, 3, null);
-                try std.testing.expect(c.SDL_RenderPresent(renderer));
-                const texture = backend.content.?;
-                if (retained_texture) |previous_texture|
-                    try std.testing.expectEqual(previous_texture, texture)
-                else
-                    retained_texture = texture;
-                var actual_x: f32 = 0;
-                var actual_y: f32 = 0;
-                try std.testing.expect(c.SDL_GetRenderScale(renderer, &actual_x, &actual_y));
-                try std.testing.expectEqual(scale, actual_x);
-                try std.testing.expectEqual(scale, actual_y);
-                try std.testing.expect(!c.SDL_RenderClipEnabled(renderer));
-            };
-        const cursor_cell = frame.cursor_cell.?;
-        var motion: cursor_effects.Visual = .{
-            .rect = cursor_cell,
-            .ghost_count = 1,
-            .stretch = .{ 2, 0 },
-        };
-        motion.ghosts[0] = .{ .rect = cursor_cell, .alpha = 128 };
-        try backend.draw(renderer, geometry, pane, 1, .shown, 3, motion);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-    }
-}
-
-test "accepted output snapshot carries canonical selection colors and not future overrides" {
-    const output = @import("howl_vt_output");
-    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{
-        .primary = @import("test_fonts").primary_font,
-        .size = .{ .pixels = 12 },
-    });
-    defer font.deinit();
-    const owner = try output.Terminal.init(std.testing.allocator, font);
-    // zig-audit: acknowledge catch_unreachable
-    // reason: Each scoped output pin is released before the sole owner is destroyed.
-    defer owner.deinit() catch unreachable;
-    try owner.resize(2, 4);
-    try owner.feed("\x1b]17;#123456\x1b\\\x1b]19;#654321\x1b\\");
-    try owner.flush();
-    {
-        const lease = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Scoped test owns exactly this output pin and retires it once.
-        defer owner.release(lease) catch unreachable;
-        try std.testing.expectEqual(@as(?@import("howl_vt").Terminal.Rgb, .{ .r = 0x12, .g = 0x34, .b = 0x56 }), lease.snapshot.selection_background);
-        try std.testing.expectEqual(@as(?@import("howl_vt").Terminal.Rgb, .{ .r = 0x65, .g = 0x43, .b = 0x21 }), lease.snapshot.selection_foreground);
-        // Canonical terminal mutation after acceptance cannot alter a
-        // held immutable frame's copied selection presentation.
-        try owner.feed("\x1b]17;#abcdef\x1b\\");
-        try std.testing.expectEqual(@as(?@import("howl_vt").Terminal.Rgb, .{ .r = 0x12, .g = 0x34, .b = 0x56 }), lease.snapshot.selection_background);
-    }
-    try owner.flush();
-    {
-        const lease = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: The second distinct output pin is retired exactly once.
-        defer owner.release(lease) catch unreachable;
-        try std.testing.expectEqual(@as(?@import("howl_vt").Terminal.Rgb, .{ .r = 0xab, .g = 0xcd, .b = 0xef }), lease.snapshot.selection_background);
-        try std.testing.expectEqual(@as(?@import("howl_vt").Terminal.Rgb, .{ .r = 0x65, .g = 0x43, .b = 0x21 }), lease.snapshot.selection_foreground);
-    }
-}
-
-test "selected intrinsic RGBA glyphs keep their original pixels" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(20, 10, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-
-    const resource: output_commands.ResourceRef = .{
-        .resource = try output_commands.ResourceId.init(2),
-        .generation = @fromBackingInt(1),
-    };
-    backend.generation = 1;
-    try backend.uploadResource(renderer, .{
-        .resource = resource,
-        .format = .rgba8,
-        .size = .{ .width = 2, .height = 2 },
-    }, &.{ 220, 30, 100, 255, 220, 30, 100, 255, 220, 30, 100, 255, 220, 30, 100, 255 });
-    const image: output_commands.Command = .{ .rgba = .{
-        .destination = .{ .x = 1, .y = 1, .width = 4, .height = 4 },
-        .clip = .{ .x = 1, .y = 1, .width = 4, .height = 4 },
-        .resource = .{
-            .resource = resource,
-            .format = .rgba8,
-            .size = .{ .width = 2, .height = 2 },
-            .source = .{ .x = 0, .y = 0, .width = 2, .height = 2 },
-        },
-    } };
-    const background: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 0, .y = 0, .width = 20, .height = 10 },
-        .color = .{ .r = 20, .g = 30, .b = 40, .a = 255 },
-    } };
-    var snapshot = testSnapshot(background, &.{.{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{image} }}, null, &.{}, 10);
-    snapshot.surface = .{ .width = 20, .height = 10 };
-    snapshot.cell_width = 10;
-    snapshot.cols = 2;
-    snapshot.selection_background = .{ .r = 80, .g = 100, .b = 140 };
-    snapshot.selection_foreground = .{ .r = 255, .g = 255, .b = 255 };
-    backend.selection_paint = .{ .rows = 1 };
-    backend.selection_paint.add(0, 0, 0);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 20, .h = 10 };
-
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, 1, false, null);
-    try backend.drawSelection(renderer, geometry, pane, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    var pixel: [4]u8 = undefined;
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 2, 2, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-    try std.testing.expectEqualDeep([4]u8{ 220, 30, 100, 255 }, pixel);
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 8, 8, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-    try std.testing.expectEqualDeep([4]u8{ 80, 100, 140, 255 }, pixel);
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 15, 8, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-    try std.testing.expectEqualDeep([4]u8{ 20, 30, 40, 255 }, pixel);
-}
-
-test "selection-only RGB updates repaint overlay without invalidating retained content texture" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(20, 10, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const background: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 0, .y = 0, .width = 20, .height = 10 },
-        .color = .{ .r = 15, .g = 25, .b = 35, .a = 255 },
-    } };
-    var snapshot = testSnapshot(background, &.{.{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{} }}, null, &.{}, 10);
-    snapshot.surface = .{ .width = 20, .height = 10 };
-    snapshot.cols = 2;
-    snapshot.cell_width = 10;
-    snapshot.content_revision = 1;
-    snapshot.visual_context = 1;
-    snapshot.selection_background = .{ .r = 45, .g = 60, .b = 75 };
-    backend.selection_paint = .{ .rows = 1 };
-    backend.selection_paint.add(0, 0, 0);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 20, .h = 10 };
-
-    var first_texture: ?*c.SDL_Texture = null;
-    for (0..3) |pass| {
-        if (pass == 1) snapshot.selection_background = .{ .r = 80, .g = 100, .b = 120 };
-        if (pass == 2) backend.selection_paint = .{};
-        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-        try std.testing.expect(c.SDL_RenderClear(renderer));
-        try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &snapshot);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        if (first_texture) |previous| {
-            try std.testing.expectEqual(previous, backend.content.?);
-        } else first_texture = backend.content.?;
-        try std.testing.expectEqual(@as(?u64, 1), backend.damage.content_revision);
-        var pixel: [3]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 5, 5, &pixel[0], &pixel[1], &pixel[2], null));
-        const expected: [3]u8 = switch (pass) {
-            0 => .{ 45, 60, 75 },
-            1 => .{ 80, 100, 120 },
-            else => .{ 15, 25, 35 },
-        };
-        try std.testing.expectEqualDeep(expected, pixel);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 15, 5, &pixel[0], &pixel[1], &pixel[2], null));
-        try std.testing.expectEqualDeep([3]u8{ 15, 25, 35 }, pixel);
-        try std.testing.expect(!c.SDL_RenderClipEnabled(renderer));
-    }
-}
-
-test "configured selection colors paint real background and readable clipped glyph ink" {
-    // Full pixel oracle, independent of an active desktop. Selection
-    // stays a frame-owned overlay and must not mutate the content plane.
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(40, 20, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-
-    const resource: output_commands.ResourceRef = .{
-        .resource = try output_commands.ResourceId.init(1),
-        .generation = @fromBackingInt(1),
-    };
-    backend.generation = 1;
-    try backend.uploadResource(renderer, .{
-        .resource = resource,
-        .format = .alpha8,
-        .size = .{ .width = 2, .height = 2 },
-    }, &.{ 255, 255, 255, 255 });
-
-    // The first glyph overlaps a selected cell and its unselected
-    // neighbor. Exact clipping must recolor only selected pixels.
-    const ink: output_commands.Command = .{ .alpha_mask = .{
-        .destination = .{ .x = 8, .y = 2, .width = 4, .height = 4 },
-        .clip = .{ .x = 8, .y = 2, .width = 4, .height = 4 },
-        .resource = .{ .resource = resource, .format = .alpha8, .size = .{ .width = 2, .height = 2 }, .source = null },
-        .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
-    } };
-    const background: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
-        .color = .{ .r = 20, .g = 30, .b = 40, .a = 255 },
-    } };
-    var snapshot = testSnapshot(background, &.{.{
-        .y = 0,
-        .backgrounds = &.{},
-        .decorations = &.{},
-        .glyphs = &.{ink},
-    }}, null, &.{}, 20);
-    snapshot.surface = .{ .width = 40, .height = 20 };
-    snapshot.cell_width = 10;
-    snapshot.cols = 4;
-    snapshot.selection_background = .{ .r = 60, .g = 80, .b = 100 };
-    snapshot.selection_foreground = .{ .r = 250, .g = 160, .b = 20 };
-    // A protocol-controlled transparent-color match is only metadata in
-    // the normal opaque SDL host. Until the window explicitly supports
-    // composited transparency, it must not dim these cell backgrounds or
-    // accidentally change the selected glyph/selection RGB pixels.
-    snapshot.transparent_background[0] = .{
-        .rgb = .{ .r = 20, .g = 30, .b = 40 },
-        .opacity = 0.2,
-    };
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 40, .h = 20 };
-    backend.selection_paint = .{ .rows = 1 };
-    backend.selection_paint.add(0, 0, 0);
-
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, 1, false, null);
-    try backend.drawSelection(renderer, geometry, pane, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    var rgb: [3]u8 = undefined;
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 5, 10, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expectEqualDeep([3]u8{ 60, 80, 100 }, rgb);
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 9, 3, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expectEqualDeep([3]u8{ 250, 160, 20 }, rgb);
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 11, 3, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expectEqualDeep([3]u8{ 255, 255, 255 }, rgb);
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 20, 10, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expectEqualDeep([3]u8{ 20, 30, 40 }, rgb);
-
-    // A configured background without a foreground must still draw
-    // legible high-contrast glyphs; a reset of both keeps the legacy
-    // translucent selection tint without changing the retained texture.
-    snapshot.selection_background = .{ .r = 255, .g = 255, .b = 255 };
-    snapshot.selection_foreground = null;
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, 1, false, null);
-    try backend.drawSelection(renderer, geometry, pane, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 9, 3, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expectEqualDeep([3]u8{ 0, 0, 0 }, rgb);
-    snapshot.selection_background = null;
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, 1, false, null);
-    try backend.drawSelection(renderer, geometry, pane, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 5, 10, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expect(rgb[0] > 20 and rgb[0] < 180);
-
-    // Setting only selected foreground retains the translucent background
-    // while recoloring text. Neither value is duplicated in the texture.
-    snapshot.selection_foreground = .{ .r = 30, .g = 220, .b = 120 };
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, 1, false, null);
-    try backend.drawSelection(renderer, geometry, pane, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 9, 3, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expectEqualDeep([3]u8{ 30, 220, 120 }, rgb);
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 5, 10, &rgb[0], &rgb[1], &rgb[2], null));
-    try std.testing.expect(rgb[0] > 20 and rgb[0] < 180);
-}
-
-test "pending drag requests retain accepted selection paint; accepted clear removes it" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(40, 20, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    backend.selection_paint = .{ .serial = 11, .rows = 1 };
-    backend.selection_paint.add(0, 0, 1);
-    const background: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
-        .color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
-    } };
-    var snapshot = testSnapshot(background, &.{.{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{} }}, null, &.{}, 20);
-    snapshot.surface = .{ .width = 40, .height = 20 };
-    snapshot.cell_width = 10;
-    snapshot.cols = 4;
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    for ([_]bool{ false, true }) |cleared| {
-        if (cleared) backend.selection_paint = .{ .serial = 999 };
-        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-        try std.testing.expect(c.SDL_RenderClear(renderer));
-        const geometry = try std.testing.allocator.create(Geometry);
-        defer std.testing.allocator.destroy(geometry);
-        geometry.* = .{};
-        try backend.drawSelection(renderer, geometry, .{ .x = 0, .y = 0, .w = 40, .h = 20 }, &snapshot);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        var red: u8 = 0;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 5, 5, &red, null, null, null));
-        try std.testing.expect(if (cleared) red == 0 else red > 0);
-        try std.testing.expect(!c.SDL_RenderClipEnabled(renderer));
-    }
-}
-
-// Synthetic row input used only by the Canvas tests below.
-const CommandRow = struct {
-    y: i32,
-    backgrounds: []const output_commands.Command,
-    decorations: []const output_commands.Command,
-    glyphs: []const output_commands.Command,
-};
-
-fn testSnapshot(background: output_commands.Command, rows: []const CommandRow, cursor: ?output_commands.Command, ink: []const output_commands.Command, cell_height: u16) @import("howl_vt_output").Snapshot {
-    var snapshot: @import("howl_vt_output").Snapshot = .{
-        .rows = @intCast(rows.len),
-        .cols = 1,
-        .glyphs = @splat(&.{}),
-        .backgrounds = @splat(&.{}),
-        .decorations = @splat(&.{}),
-        .background = background,
-        .cursor = cursor,
-        .cursor_shape = null,
-        .cursor_text_color = null,
-        .cursor_ink = ink,
-        .cell_width = 1,
-        .cell_height = cell_height,
-        .atlas_pixels = &.{},
-        .atlas_width = 1,
-        .atlas_height = 1,
-        .resource = .{ .resource = @fromBackingInt(@intCast(1)), .generation = @fromBackingInt(@intCast(1)) },
-    };
-    for (rows, 0..) |row, index| {
-        std.debug.assert(row.y == @as(i32, @intCast(index * cell_height)));
-        snapshot.backgrounds[index] = row.backgrounds;
-        snapshot.decorations[index] = row.decorations;
-        snapshot.glyphs[index] = row.glyphs;
-    }
-    return snapshot;
-}
-
-test "SGR text blink phase repaints only its row and preserves selected ink and positive graphics" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(20, 20, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const background: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 0, .y = 0, .width = 20, .height = 20 },
-        .color = .{ .r = 10, .g = 20, .b = 30, .a = 255 },
-    } };
-    const blinking: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 1, .y = 1, .width = 4, .height = 4 },
-        .color = .{ .r = 220, .g = 30, .b = 40, .a = 255 },
-        .blink = true,
-    } };
-    const static: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 12, .y = 1, .width = 4, .height = 4 },
-        .color = .{ .r = 30, .g = 220, .b = 40, .a = 255 },
-    } };
-    const lower: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 2, .y = 1, .width = 4, .height = 4 },
-        .color = .{ .r = 40, .g = 50, .b = 230, .a = 255 },
-    } };
-    const positive: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 3, .y = 2, .width = 1, .height = 1 },
-        .color = .{ .r = 230, .g = 210, .b = 20, .a = 255 },
-    } };
-    var snapshot = testSnapshot(background, &.{
-        .{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{ blinking, static } },
-        .{ .y = 10, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{lower} },
-    }, null, &.{}, 10);
-    snapshot.surface = .{ .width = 20, .height = 20 };
-    snapshot.cell_width = 10;
-    snapshot.cols = 2;
-    snapshot.content_revision = 1;
-    snapshot.visual_context = 1;
-    snapshot.text_blink_rows[0] = true;
-    snapshot.graphics.positive = &.{positive};
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 20, .h = 20 };
-    var original: ?*c.SDL_Texture = null;
-    for ([_]bool{ true, false, true }) |visible| {
-        snapshot.text_blink_visible = visible;
-        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-        try std.testing.expect(c.SDL_RenderClear(renderer));
-        try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &snapshot);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        if (original) |texture| try std.testing.expectEqual(texture, backend.content.?) else original = backend.content.?;
-        try std.testing.expectEqual(@as(?u64, 1), backend.damage.content_revision);
-        try std.testing.expectEqual(@as(?bool, visible), backend.damage.text_blink_visible);
-        var rgb: [3]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 1, 1, &rgb[0], &rgb[1], &rgb[2], null));
-        try std.testing.expectEqualDeep(if (visible) [3]u8{ 220, 30, 40 } else [3]u8{ 10, 20, 30 }, rgb);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 3, 2, &rgb[0], &rgb[1], &rgb[2], null));
-        try std.testing.expectEqualDeep([3]u8{ 230, 210, 20 }, rgb);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 13, 2, &rgb[0], &rgb[1], &rgb[2], null));
-        try std.testing.expectEqualDeep([3]u8{ 30, 220, 40 }, rgb);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 3, 12, &rgb[0], &rgb[1], &rgb[2], null));
-        try std.testing.expectEqualDeep([3]u8{ 40, 50, 230 }, rgb);
-    }
-    // Selection lives above the retained texture; hidden blink ink must
-    // remain hidden even when the selected foreground is explicitly tinted.
-    backend.selection_paint = .{ .rows = 2 };
-    backend.selection_paint.add(0, 0, 0);
-    snapshot.selection_background = .{ .r = 70, .g = 80, .b = 90 };
-    snapshot.selection_foreground = .{ .r = 255, .g = 255, .b = 0 };
-    for ([_]bool{ false, true }) |visible| {
-        snapshot.text_blink_visible = visible;
-        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-        try std.testing.expect(c.SDL_RenderClear(renderer));
-        try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &snapshot);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        try std.testing.expectEqual(original.?, backend.content.?);
-        var pixel: [3]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 1, 1, &pixel[0], &pixel[1], &pixel[2], null));
-        try std.testing.expectEqualDeep(if (visible) [3]u8{ 255, 255, 0 } else [3]u8{ 70, 80, 90 }, pixel);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 13, 2, &pixel[0], &pixel[1], &pixel[2], null));
-        try std.testing.expectEqualDeep([3]u8{ 30, 220, 40 }, pixel);
-    }
-}
-
-test "single-resource upload leaves accepted pixels intact on allocation failure and replaces on retry" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(8, 8, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var backend = Canvas.init(failing.allocator());
-    defer backend.deinit();
-    const resource: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(1), .generation = @fromBackingInt(1) };
-    const size: output_commands.Size = .{ .width = 2, .height = 2 };
-    const initial: output_commands.Residency = .{ .resource = resource, .format = .rgba8, .size = size };
-    const replacement: output_commands.Residency = .{ .resource = resource, .format = .alpha8, .size = size };
-    try backend.uploadResource(renderer, initial, &.{ 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 });
-    const accepted = backend.find(resource) orelse return error.MissingTexture;
-    try std.testing.expectError(error.OutOfMemory, backend.uploadResource(renderer, replacement, &.{ 255, 255, 255, 255 }));
-    try std.testing.expectEqual(accepted, backend.find(resource).?);
-    try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-    try std.testing.expectEqual(output_commands.ResourceFormat.rgba8, backend.atlas_textures[0].?.residency.format);
-    failing.fail_index = std.math.maxInt(usize);
-    try backend.uploadResource(renderer, replacement, &.{ 255, 255, 255, 255 });
-    try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-    try std.testing.expectEqual(replacement, backend.atlas_textures[0].?.residency);
-    try std.testing.expect(backend.find(resource) != null);
-}
-
-test "row command phases share flat SDL traversal and preserve full pane clipping" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(16, 16, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const resource: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(1), .generation = @fromBackingInt(1) };
-    backend.generation = 1;
-    try backend.uploadResource(renderer, .{ .resource = resource, .format = .alpha8, .size = .{ .width = 2, .height = 2 } }, &.{ 255, 255, 255, 255 });
-    const background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .color = .{ .r = 0, .g = 0, .b = 0, .a = 255 } } };
-    const row_background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 4 }, .color = .{ .r = 0, .g = 0, .b = 255, .a = 255 } } };
-    const glyph: output_commands.Command = .{ .alpha_mask = .{
-        .destination = .{ .x = -1, .y = -1, .width = 4, .height = 4 },
-        .clip = .{ .x = 0, .y = 0, .width = 8, .height = 4 },
-        .resource = .{ .resource = resource, .format = .alpha8, .size = .{ .width = 2, .height = 2 }, .source = null },
-        .color = .{ .r = 255, .g = 0, .b = 0, .a = 255 },
-    } };
-    const rows = [_]CommandRow{
-        .{ .y = 0, .backgrounds = &.{row_background}, .decorations = &.{}, .glyphs = &.{glyph} },
-        .{ .y = 4, .backgrounds = &.{row_background}, .decorations = &.{}, .glyphs = &.{glyph} },
-    };
-    var flat_background = row_background;
-    flat_background.solid.rect.y += 4;
-    var flat_glyph = glyph;
-    flat_glyph.alpha_mask.destination.y += 4;
-    flat_glyph.alpha_mask.clip.y += 4;
-    const cursor: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 2, .height = 4 }, .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 } } };
-    var cursor_ink = glyph;
-    cursor_ink.alpha_mask.clip = .{ .x = 0, .y = 0, .width = 2, .height = 4 };
-    cursor_ink.alpha_mask.color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
-    const pane: c.SDL_FRect = .{ .x = 3, .y = 2, .w = 8, .h = 8 };
-    const snapshot = testSnapshot(background, &rows, cursor, &.{cursor_ink}, 4);
-    var expected: [16 * 16][4]u8 = undefined;
-    for (0..2) |pass| {
-        if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-        if (pass == 0)
-            try backend.drawCommands(renderer, geometry, pane, &.{ background, row_background, flat_background, glyph, flat_glyph, cursor, cursor_ink })
-        else
-            try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, true, null);
-        if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-        for (0..16) |y| for (0..16) |x| {
-            var pixel: [4]u8 = undefined;
-            if (!c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.SDL;
-            if (pass == 0) expected[y * 16 + x] = pixel else try std.testing.expectEqualDeep(expected[y * 16 + x], pixel);
-        };
-    }
-    backend.clearTextures();
-    backend.damage.content_revision = 123;
-    try std.testing.expectError(error.MissingTexture, backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, null));
-    try std.testing.expectEqual(@as(?u64, null), backend.damage.content_revision);
-}
-
-test "synthetic row consumer crosses 2048 quads without producer command limits" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(8, 8, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const solid: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .color = .{ .r = 17, .g = 23, .b = 31, .a = 255 } } };
-    const commands = try std.testing.allocator.alloc(output_commands.Command, batch_quads + 1);
-    defer std.testing.allocator.free(commands);
-    @memset(commands, solid);
-    const rows = [_]CommandRow{.{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = commands }};
-    const snapshot = testSnapshot(solid, &rows, null, &.{}, 8);
-    try backend.drawSnapshot(renderer, geometry, .{ .x = 0, .y = 0, .w = 8, .h = 8 }, &snapshot, 0, snapshot.rows, false, null);
-    try std.testing.expectEqual(@as(usize, 0), geometry.count);
-    try std.testing.expectEqual(@as(usize, 0), geometry.queued_quads);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    var pixel: [4]u8 = undefined;
-    if (!c.SDL_ReadSurfacePixel(surface, 3, 3, &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.SDL;
-    try std.testing.expectEqualDeep([4]u8{ 17, 23, 31, 255 }, pixel);
-}
-
-test "failed row pass invalidates metadata without destroying an active target and redraw recovers" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(8, 8, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const target = c.SDL_CreateTexture(renderer, c.SDL_PIXELFORMAT_RGBA32, c.SDL_TEXTUREACCESS_TARGET, 8, 8) orelse return error.SDL;
-    backend.content = target;
-    backend.damage.content_revision = 123;
-    if (!c.SDL_SetRenderTarget(renderer, target)) return error.SDL;
-    const background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .color = .{ .r = 17, .g = 23, .b = 31, .a = 255 } } };
-    const missing: output_commands.Command = .{ .alpha_mask = .{
-        .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
-        .clip = .{ .x = 0, .y = 0, .width = 8, .height = 8 },
-        .resource = .{ .resource = .{ .resource = try output_commands.ResourceId.init(1), .generation = @fromBackingInt(1) }, .format = .alpha8, .size = .{ .width = 1, .height = 1 }, .source = null },
-        .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
-    } };
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
-    const bad = testSnapshot(background, &.{.{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{missing} }}, null, &.{}, 8);
-    try std.testing.expectError(error.MissingTexture, backend.drawSnapshot(renderer, geometry, pane, &bad, 0, bad.rows, false, null));
-    try std.testing.expect(c.SDL_GetRenderTarget(renderer) == target);
-    try std.testing.expect(backend.content == target);
-    try std.testing.expectEqual(@as(?u64, null), backend.damage.content_revision);
-    backend.damage.content_revision = 456;
-    try std.testing.expectError(error.MissingTexture, backend.drawSnapshot(renderer, geometry, pane, &bad, 0, bad.rows, false, .{ .x = 0, .y = 0, .w = 4, .h = 4 }));
-    try std.testing.expect(c.SDL_GetRenderTarget(renderer) == target);
-    try std.testing.expect(backend.content == target);
-    try std.testing.expectEqual(@as(?u64, null), backend.damage.content_revision);
-    // A failed pass is not pixel-atomic: explicitly clear the complete target.
-    if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0) or !c.SDL_RenderClear(renderer)) return error.SDL;
-    const empty = testSnapshot(background, &.{}, null, &.{}, 8);
-    try backend.drawSnapshot(renderer, geometry, pane, &empty, 0, 0, false, null);
-    if (!c.SDL_SetRenderTarget(renderer, null) or !c.SDL_RenderTexture(renderer, target, null, null) or !c.SDL_RenderPresent(renderer)) return error.SDL;
-    var pixel: [4]u8 = undefined;
-    if (!c.SDL_ReadSurfacePixel(surface, 3, 3, &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.SDL;
-    try std.testing.expectEqualDeep([4]u8{ 17, 23, 31, 255 }, pixel);
-}
-
-test "clipped row subset repairs retained pixels exactly and intersects the pane" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(16, 16, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const pane: c.SDL_FRect = .{ .x = 3, .y = 2, .w = 8, .h = 8 };
-    const background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .color = .{ .r = 0, .g = 0, .b = 0, .a = 255 } } };
-    const old: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 4 }, .color = .{ .r = 17, .g = 23, .b = 31, .a = 255 } } };
-    var changed = old;
-    changed.solid.color.r = 255;
-    // Ink spans outside the pane: the device clip must still be pane-bounded.
-    changed.solid.rect.x = -3;
-    changed.solid.rect.width = 16;
-    var rows = [_]CommandRow{
-        .{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{old} },
-        .{ .y = 4, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{old} },
-    };
-    var snapshot = testSnapshot(background, &rows, null, &.{}, 4);
-    if (!c.SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, null);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    var before: [16 * 16][4]u8 = undefined;
-    for (0..16) |y| for (0..16) |x| {
-        const pixel = &before[y * 16 + x];
-        if (!c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.SDL;
-    };
-    rows[1].glyphs = &.{changed};
-    snapshot.glyphs[1] = rows[1].glyphs;
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 1, 2, false, .{ .x = 0, .y = 6, .w = 16, .h = 4 });
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    var repaired: [16 * 16][4]u8 = undefined;
-    for (0..16) |y| for (0..16) |x| {
-        const pixel = &repaired[y * 16 + x];
-        if (!c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.SDL;
-        if (x < 3 or x >= 11 or y < 6 or y >= 10) try std.testing.expectEqualDeep(before[y * 16 + x], pixel.*);
-    };
-    // Full redraw is the oracle, including all pixels outside the damage band.
-    if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, null);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    for (0..16) |y| for (0..16) |x| {
-        var pixel: [4]u8 = undefined;
-        if (!c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.SDL;
-        try std.testing.expectEqualDeep(repaired[y * 16 + x], pixel);
-    };
-    // No intersection means no pass, not even a geometry reset.
-    geometry.count = 1;
-    backend.damage.content_revision = 123;
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, .{ .x = 30, .y = 30, .w = 1, .h = 1 });
-    try backend.drawSnapshot(renderer, geometry, pane, &snapshot, 0, snapshot.rows, false, .{ .x = 3, .y = 2, .w = 0, .h = 8 });
-    try std.testing.expectEqual(@as(usize, 1), geometry.count);
-    try std.testing.expectEqual(@as(?u64, 123), backend.damage.content_revision);
-    geometry.count = 0;
-}
-
-test "VT block cursor final commands paint fill and ink through Canvas" {
-    const output = @import("howl_vt_output");
-    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 18 } });
-    defer font.deinit();
-    const owner = try output.Terminal.init(std.testing.allocator, font);
-    // zig-audit: acknowledge catch_unreachable
-    // reason: The defer below releases the only held lease first.
-    defer owner.deinit() catch unreachable;
-    try owner.resize(2, 4);
-    try owner.feed("A\x1b[H");
-    try owner.flush();
-    const lease = try owner.hold();
-    // zig-audit: acknowledge catch_unreachable
-    // reason: This is the only lease from this live owner and is released once.
-    defer owner.release(lease) catch unreachable;
-    const snap = lease.snapshot;
-    const solid = snap.cursor.?.solid;
-    try std.testing.expect(snap.cursor_ink.len != 0);
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(snap.surface.width, snap.surface.height, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    backend.generation = 1;
-    try backend.uploadResource(renderer, .{ .resource = snap.resource, .format = .alpha8, .size = .{ .width = snap.atlas_width, .height = snap.atlas_height } }, snap.atlas_pixels);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-    try std.testing.expectError(error.InvalidRows, backend.drawSnapshot(renderer, geometry, pane, &snap, 0, 3, true, null));
-    try backend.drawSnapshot(renderer, geometry, pane, &snap, 0, snap.rows, true, null);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    var fill: usize = 0;
-    var ink: usize = 0;
-    for (0..solid.rect.height) |y| for (0..solid.rect.width) |x| {
-        var pixel: [3]u8 = undefined;
-        if (!c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], null)) return error.SDL;
-        if (pixel[0] == solid.color.r and pixel[1] == solid.color.g and pixel[2] == solid.color.b) fill += 1 else ink += 1;
-    };
-    try std.testing.expect(fill != 0 and ink != 0);
-}
-
-fn expectDirectCanvasPixelParity(input: []const u8) !void {
-    const output = @import("howl_vt_output");
-    const a = std.testing.allocator;
-    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .fallbacks = &.{@import("test_fonts").colour_font}, .size = .{ .pixels = 20 } });
-    defer font.deinit();
-    const atlas: output.AtlasConfig = .{ .width = 256, .height = 256, .color_height = 256, .entry_capacity = 128 };
-    const direct = try output.Terminal.initConfig(a, font, .{ .atlas = atlas });
-    // zig-audit: acknowledge catch_unreachable
-    // reason: The single direct lease below is released before teardown.
-    defer direct.deinit() catch unreachable;
-    try direct.resize(8, 12);
-    try direct.feed(input);
-    try direct.flush();
-    const lease = try direct.hold();
-    // zig-audit: acknowledge catch_unreachable
-    // reason: This is the sole live lease from this owner.
-    defer direct.release(lease) catch unreachable;
-    const snap = lease.snapshot;
-    try std.testing.expect(snap.color_resource != null);
-
-    const context = try selection.Context.fromFrame(@import("frame_info.zig").Info.fromSnapshot(&snap, 1, 1));
-    try std.testing.expectEqual(@as(u16, 8), context.rows);
-    try std.testing.expectEqual(@as(u16, 12), context.columns);
-    const cursor_view = @import("frame_info.zig").Info.fromSnapshot(&snap, 1, 1);
-    try std.testing.expectEqualDeep(snap.cursor_cell.?, cursor_view.cursor.?.rect);
-    try std.testing.expectEqual(@as(@TypeOf(cursor_view.cursor.?.shape), .block), cursor_view.cursor.?.shape);
-    try std.testing.expect(cursor_view.has_cursor_command);
-
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const first_surface = c.SDL_CreateSurface(snap.surface.width, snap.surface.height, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(first_surface);
-    const second_surface = c.SDL_CreateSurface(snap.surface.width, snap.surface.height, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(second_surface);
-    const first_renderer = c.SDL_CreateSoftwareRenderer(first_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(first_renderer);
-    const second_renderer = c.SDL_CreateSoftwareRenderer(second_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(second_renderer);
-    var first = Canvas.init(a);
-    defer first.deinit();
-    var second = Canvas.init(a);
-    defer second.deinit();
-    const geometry = try a.create(Geometry);
-    defer a.destroy(geometry);
-    geometry.* = .{};
-    try first.applySnapshotResources(first_renderer, 1, &snap);
-    const alpha_texture = first.find(snap.resource) orelse return error.MissingTexture;
-    try first.applySnapshotResources(first_renderer, 1, &snap);
-    try std.testing.expect(alpha_texture == first.find(snap.resource).?);
-    try second.applySnapshotResources(second_renderer, 1, &snap);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-    // Paint the same immutable direct-VT cut through independent Canvas paths:
-    // full immediate traversal versus retained content plus cursor overlay.
-    try first.drawSnapshot(first_renderer, geometry, pane, &snap, 0, snap.rows, true, null);
-    try second.drawCut(second_renderer, geometry, pane, 1, .shown, 1, null, &snap);
-    if (!c.SDL_RenderPresent(first_renderer) or !c.SDL_RenderPresent(second_renderer)) return error.SDL;
-    for (0..snap.surface.height) |y| for (0..snap.surface.width) |x| {
-        var one: [4]u8 = undefined;
-        var two: [4]u8 = undefined;
-        if (!c.SDL_ReadSurfacePixel(first_surface, @intCast(x), @intCast(y), &one[0], &one[1], &one[2], &one[3]) or
-            !c.SDL_ReadSurfacePixel(second_surface, @intCast(x), @intCast(y), &two[0], &two[1], &two[2], &two[3])) return error.SDL;
-        if (!std.mem.eql(u8, &two, &one)) {
-            std.debug.print("Canvas mismatch x={d} y={d} cell={d}x{d}: retained={any} immediate={any}\n", .{ x, y, snap.cell_width, snap.cell_height, two, one });
-            return error.TestUnexpectedResult;
-        }
-    };
-    try first.drawCut(first_renderer, geometry, pane, 1, .shown, 1, .{ .rect = snap.cursor_cell.? }, &snap);
-    try std.testing.expect(c.SDL_RenderPresent(first_renderer));
-    for (0..snap.surface.height) |y| for (0..snap.surface.width) |x| {
-        var one: [4]u8 = undefined;
-        var two: [4]u8 = undefined;
-        if (!c.SDL_ReadSurfacePixel(first_surface, @intCast(x), @intCast(y), &one[0], &one[1], &one[2], &one[3]) or
-            !c.SDL_ReadSurfacePixel(second_surface, @intCast(x), @intCast(y), &two[0], &two[1], &two[2], &two[3])) return error.SDL;
-        try std.testing.expectEqualDeep(two, one);
-    };
-    const cell = snap.cursor_cell.?;
-    var visual: cursor_effects.Visual = .{ .rect = .{ .x = cell.x - @as(i32, snap.cell_width), .y = cell.y, .width = cell.width, .height = cell.height }, .stretch = .{ -2, 0 }, .ghost_count = 1 };
-    visual.ghosts[0] = .{ .rect = cell, .alpha = 128 };
-    try first.drawCut(first_renderer, geometry, pane, 1, .shown, 1, visual, &snap);
-    try std.testing.expect(c.SDL_RenderPresent(first_renderer));
-    var without_color = snap;
-    without_color.color_resource = null;
-    try first.applySnapshotResources(first_renderer, 1, &without_color);
-    try std.testing.expectEqual(@as(usize, 1), first.textureCount());
-    try first.applySnapshotResources(first_renderer, 1, &snap);
-    try std.testing.expectEqual(@as(usize, 2), first.textureCount());
-    try first.applySnapshotResources(first_renderer, 2, &snap);
-    try std.testing.expectEqual(@as(usize, 2), first.textureCount());
-    try std.testing.expectEqual(@as(u64, 2), first.generation);
-}
-
-test "direct sized text and block cursor agree across independent Canvas paths" {
-    try expectDirectCanvasPixelParity("M😀\x1b[2;1H\x1b]66;s=1:w=2;WWW\x07\x1b[3;1H\x1b[1;4;9;38;2;200;80;50;48;5;17m\x1b]66;s=1:w=7;X\x07\x1b[0m\x1b[1;2H");
-    try expectDirectCanvasPixelParity("M😀\x1b[2;1H\x1b[4;9m\x1b]66;s=2;X\x07\x1b[0m\x1b[2;4H\x1b[4:4m\x1b]66;s=2:n=2:d=3:h=2:v=2;I\x07\x1b[0m\x1b[2;10H\x1b[4:5m\x1b]66;s=2:n=1:d=2:h=1:v=1;I\x07\x1b[0m\x1b[2;8H\x1b]66;s=1:n=1:d=2:h=1:v=1;W\x07\x1b[5;1H\x1b[4:2;9m\x1b]66;s=3;e\u{0301}\x07\x1b[0m\x1b[5;4H\x1b[4:3m\x1b]66;s=2:n=2:d=3:h=2:v=2;I\x07\x1b[0m\x1b[5;7H\x1b]66;s=2:n=1:d=2:h=2:v=2;X\x07\x1b[5;10H\x1b]66;s=2:n=2:d=3:h=1:v=1;W\x07\x1b[7;10H\x1b]66;s=2;─\x07\x1b[1;2H");
-    try expectDirectCanvasPixelParity("M😀\x1b[2;1H\x1b]66;s=2;😀\x07\x1b[2;6H\x1b]66;s=2:n=1:d=2:h=2:v=2;😀\x07\x1b[1;2H");
-    try expectDirectCanvasPixelParity("M😀\x1b[2;1H\x1b]66;s=2;→\x07\x1b[2;5H\x1b]66;s=2:n=1:d=2:h=2:v=2;◆\x07\x1b[1;2H");
-    try expectDirectCanvasPixelParity("M😀\x1b[2;1H\x1b]66;s=2:n=2:d=3:h=2:v=2;┼\x07\x1b[2;4H\x1b]66;s=3;█\x07\x1b[2;8H\x1b]66;s=2;⣿\x07\x1b[6;1H\x1b]66;s=2;\u{e0b0}\x07\x1b[1;2H");
-}
-
-test "direct worker retained Canvas matches its complete direct cut" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const presentation: app_presentation.Config = .{
-        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
-        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
-        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
-        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
-        .shaped_capacity = 128,
-        .raster_bytes = 256 * 256,
-    };
-    const owner = try terminal.Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "stty -echo; printf 'HELLO\\033]0;READY\\007'; read line; printf '\\r\\nWORLD\\033]0;DONE\\007'; sleep 30",
-        .rows = 4,
-        .columns = 20,
-        .history_rows = 8,
-    }, presentation, sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
-    defer owner.destroy();
-    const first_surface = c.SDL_CreateSurface(250, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(first_surface);
-    const second_surface = c.SDL_CreateSurface(250, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(second_surface);
-    const first_renderer = c.SDL_CreateSoftwareRenderer(first_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(first_renderer);
-    const second_renderer = c.SDL_CreateSoftwareRenderer(second_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(second_renderer);
-    var direct = Canvas.init(std.testing.allocator);
-    defer direct.deinit();
-    var reference = Canvas.init(std.testing.allocator);
-    defer reference.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    for (0..2) |step| {
-        if (step != 0) try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
-        const title = if (step == 0) "READY" else "DONE";
-        var ready = false;
-        for (0..5000) |_| {
-            try direct.update(first_renderer, owner);
-            const status = owner.snapshot();
-            if (status.failure) |failure| return failure;
-            if (status.presentation_failure) |failure| return failure;
-            if (std.mem.eql(u8, status.title[0..status.title_len], title)) if (direct.frame()) |frame| {
-                if (frame.terminal_revision == status.revision) {
-                    ready = true;
-                    break;
+            const format: render.PixelFormat = if (residency.format == .alpha8) .alpha8 else .rgba8;
+            const view = try pixelView(bytes, residency.size, format);
+            const texture = self.renderer.createTexture(view) catch |failure| blk: {
+                if (comptime !cpu) {
+                    // The optional cache never takes priority over an
+                    // admitted canonical resource. MemoryBudget is the
+                    // pre-submission allocation refusal; retry once
+                    // after returning our exact optional target.
+                    if (failure == error.MemoryBudget and self.retention.target != null) {
+                        try self.releaseRetention();
+                        self.retention.admission = .denied;
+                        break :blk try self.renderer.createTexture(view);
+                    }
                 }
+                return failure;
             };
-            owner.requestFrame();
-            try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+            self.retire(slot);
+            slot.* = .{ .residency = residency, .texture = texture };
         }
-        if (!ready) return error.Timeout;
-        const frame = direct.frame().?;
-        try std.testing.expectEqual(frame.terminal_revision, direct.lease.?.snapshot.terminal_revision);
-        const snapshot = &direct.lease.?.snapshot;
-        try reference.applySnapshotResources(second_renderer, frame.presentation_generation, snapshot);
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 250, .h = 100 };
-        try direct.draw(first_renderer, geometry, pane, 1, .shown, 1, null);
-        try reference.drawSnapshot(second_renderer, geometry, pane, snapshot, 0, snapshot.rows, true, null);
-        try std.testing.expect(c.SDL_RenderPresent(first_renderer));
-        try std.testing.expect(c.SDL_RenderPresent(second_renderer));
-        for (0..@min(frame.surface.height, 100)) |y| for (0..@min(frame.surface.width, 250)) |x| {
-            var first: [3]u8 = undefined;
-            var second: [3]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(first_surface, @intCast(x), @intCast(y), &first[0], &first[1], &first[2], null));
-            try std.testing.expect(c.SDL_ReadSurfacePixel(second_surface, @intCast(x), @intCast(y), &second[0], &second[1], &second[2], null));
-            try std.testing.expectEqualDeep(second, first);
+
+        fn syncResources(self: *Self, generation: u64, snapshot: *const Snapshot) !void {
+            try policy.validateResources(snapshot);
+            if (self.generation != generation) {
+                self.clearResources();
+                self.generation = generation;
+            }
+            const needed = snapshot.graphics.images.len;
+            if (needed > self.images.len) {
+                const previous = self.images.len;
+                self.images = try self.allocator.realloc(self.images, needed);
+                @memset(self.images[previous..], null);
+            }
+            if (self.atlas[1]) |old| {
+                if (snapshot.color_resource == null or !std.meta.eql(old.residency.resource, snapshot.color_resource.?)) self.retire(&self.atlas[1]);
+            }
+            for (self.images, 0..) |*slot, index| {
+                const existing = slot.* orelse continue;
+                if (index >= needed or !std.meta.eql(existing.residency.resource, snapshot.graphics.images[index].resource)) self.retire(slot);
+            }
+            if (needed == 0) {
+                self.allocator.free(self.images);
+                self.images = &.{};
+            }
+            try self.upload(&self.atlas[0], .{ .resource = snapshot.resource, .format = .alpha8, .size = .{ .width = snapshot.atlas_width, .height = snapshot.atlas_height } }, snapshot.atlas_pixels);
+            if (snapshot.color_resource) |ref| try self.upload(&self.atlas[1], .{ .resource = ref, .format = .rgba8, .size = .{ .width = snapshot.color_atlas_width, .height = snapshot.color_atlas_height } }, snapshot.color_atlas_pixels);
+            for (snapshot.graphics.images, 0..) |image, i| try self.upload(&self.images[i], .{ .resource = image.resource, .format = .rgba8, .size = image.size }, image.pixels);
+        }
+
+        fn lookup(self: *const Self, view: commands.ResourceView) !render.Texture {
+            try commands.validateResourceView(view);
+            const id = try view.resource.resource.identity();
+            const slot = if (id < limits.first_image_resource) self.atlas[@intCast(id - 1)] else blk: {
+                const index = id - limits.first_image_resource;
+                if (index >= self.images.len) return error.MissingTexture;
+                break :blk self.images[@intCast(index)];
+            };
+            const live = slot orelse return error.MissingTexture;
+            if (!std.meta.eql(live.residency, commands.Residency{ .resource = view.resource, .format = view.format, .size = view.size })) return error.StaleTexture;
+            return live.texture;
+        }
+
+        fn prepareCut(self: *Self, generation: u64, snapshot: *const Snapshot) !void {
+            errdefer self.invalidateContent();
+            if (snapshot.rows == 0 or snapshot.rows > limits.maximum_rows or snapshot.cols == 0 or snapshot.cols > limits.maximum_columns or
+                snapshot.cell_width == 0 or snapshot.cell_height == 0 or snapshot.surface.width != @as(u32, snapshot.cols) * snapshot.cell_width or
+                snapshot.surface.height != @as(u32, snapshot.rows) * snapshot.cell_height) return error.InvalidLattice;
+            const bytes = try std.math.mul(usize, @as(usize, snapshot.surface.width) * 4, snapshot.surface.height);
+            if (bytes > self.max_content_bytes) return error.ContentBudget;
+            if (comptime !cpu) {
+                if (self.generation != generation or !std.meta.eql(self.size, snapshot.surface)) try self.releaseRetention();
+            }
+            try self.syncResources(generation, snapshot);
+            if (comptime !cpu) {
+                // Only successful resource admission makes this cut
+                // drawable. Optional target repair is admitted by the host
+                // after output geometry and the active pane are selected.
+                self.size = snapshot.surface;
+                self.damage.content_revision = snapshot.content_revision;
+                self.damage.text_blink_visible = snapshot.text_blink_visible;
+                return;
+            }
+            if (!std.meta.eql(self.size, snapshot.surface)) {
+                self.pixels = try self.allocator.realloc(self.pixels, bytes);
+                self.size = snapshot.surface;
+                self.damage.invalidate();
+            }
+            if (!self.damage.needsRepair(snapshot)) return;
+            const target = try render.Target.init(self.pixels, .{
+                .width_px = self.size.width,
+                .height_px = self.size.height,
+                .stride_bytes = @as(usize, self.size.width) * 4,
+                .max_bytes = self.max_content_bytes,
+            });
+            const drawing = try self.renderer.begin(target, null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: This scope owns the exclusive frame until successful end.
+            errdefer drawing.abort() catch unreachable;
+            try self.damage.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
+            try drawing.end();
+        }
+
+        fn drawCut(self: *const Self, root: DrawingCanvas, pane: render.Rect, snapshot: *const Snapshot, mode: policy.CursorDisplay, outline_pixels: u8, motion: ?cursor_effects.Visual) !void {
+            if (outline_pixels == 0 or outline_pixels > 16) return error.InvalidOutline;
+            if (self.damage.needsRepair(snapshot) or !std.meta.eql(self.size, snapshot.surface)) return error.UnpreparedContent;
+            try root.validateOwner(self.renderer);
+            const canvas = try root.child(pane);
+            const sink: Sink = .{ .owner = self, .canvas = canvas };
+            if (comptime cpu) {
+                try canvas.drawImage(try pixelView(self.pixels, self.size, .xrgb8888), .{ .destination = .{
+                    .x = 0,
+                    .y = 0,
+                    .width = @floatFromInt(self.size.width),
+                    .height = @floatFromInt(self.size.height),
+                }, .filter = .nearest });
+            } else if (self.retention.drawable) {
+                if (self.retention.witness.needsRepair(snapshot)) return error.UnpreparedContent;
+                try canvas.drawTarget(self.retention.target orelse return error.UnpreparedContent, .{
+                    .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.size.width), .height = @floatFromInt(self.size.height) },
+                    .filter = .nearest,
+                });
+            } else {
+                // Same opaque black matte and painter order as CPU repair.
+                const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
+                try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
+                try policy.content(Sink{ .owner = self, .canvas = content }, snapshot, 0, snapshot.rows, false);
+            }
+            try policy.selected(sink, snapshot, &self.selection_paint);
+            try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
+        }
+
+        const Sink = struct {
+            owner: *const Self,
+            canvas: DrawingCanvas,
+            // Requested pane origin relative to a possibly narrower repair clip.
+            x: i32 = 0,
+            y: i32 = 0,
+            narrow_width: ?u16 = null,
+
+            fn rect(self: Sink, value: commands.Rect, row: i32) !render.Rect {
+                return .{
+                    .x = try std.math.add(i32, value.x, self.x),
+                    .y = std.math.cast(i32, @as(i64, value.y) + self.y + row) orelse return error.ArithmeticOverflow,
+                    .width = value.width,
+                    .height = value.height,
+                };
+            }
+
+            /// Solid coverage, including translucent selection/ghosts, uses
+            /// Wattle's single encoded-domain source-over implementation.
+            pub fn fill(self: Sink, value: commands.Rect, color: commands.Color) !void {
+                const bounds = try self.rect(value, 0);
+                if (color.a == 255) try self.canvas.fillRect(bounds, rgb(color)) else try self.canvas.roundedRect(render.FractionalRect.fromRect(bounds), .{
+                    .radius = 0,
+                    .color = rgb(color),
+                    .opacity = color.a,
+                });
+            }
+
+            /// Translate the original destination and clip without resampling a
+            /// clipped subrectangle. Atlas alpha stays alpha8, intrinsic RGB stays RGBA.
+            pub fn emit(self: Sink, row: i32, command: commands.Command) !void {
+                if (self.narrow_width) |width| {
+                    if (outsideBand(command, self.x, width)) return;
+                }
+                switch (command) {
+                    .solid => |solid| {
+                        var shifted = solid.rect;
+                        shifted.y = try std.math.add(i32, shifted.y, row);
+                        try self.fill(shifted, solid.color);
+                    },
+                    .alpha_mask => |mask| try self.sample(row, mask.destination, mask.clip, mask.resource, mask.color),
+                    .rgba => |image| try self.sample(row, image.destination, image.clip, image.resource, null),
+                }
+            }
+
+            fn sample(self: Sink, row: i32, destination: commands.Rect, clip: commands.Rect, view: commands.ResourceView, tint: ?commands.Color) !void {
+                const texture = try self.owner.lookup(view);
+                const visible = try self.canvas.child(try self.rect(clip, row));
+                const local: render.Rect = .{
+                    .x = try std.math.sub(i32, destination.x, clip.x),
+                    .y = try std.math.sub(i32, destination.y, clip.y),
+                    .width = destination.width,
+                    .height = destination.height,
+                };
+                const options: render.Sample = .{
+                    .destination = render.FractionalRect.fromRect(local),
+                    .source = if (view.source) |src| .{ .x = src.x, .y = src.y, .width = src.width, .height = src.height } else null,
+                    .filter = .nearest,
+                    .opacity = if (tint) |color| color.a else 255,
+                };
+                if (tint) |color| try visible.drawTextureMask(texture, options, rgb(color)) else try visible.drawTexture(texture, options);
+            }
         };
-        if (snapshot.cursor_cell) |cell| {
-            try direct.draw(first_renderer, geometry, pane, 1, .shown, 1, .{ .rect = cell });
-            try std.testing.expect(c.SDL_RenderPresent(first_renderer));
-            for (0..@min(frame.surface.height, 100)) |y| for (0..@min(frame.surface.width, 250)) |x| {
-                var first: [3]u8 = undefined;
-                var second: [3]u8 = undefined;
-                try std.testing.expect(c.SDL_ReadSurfacePixel(first_surface, @intCast(x), @intCast(y), &first[0], &first[1], &first[2], null));
-                try std.testing.expect(c.SDL_ReadSurfacePixel(second_surface, @intCast(x), @intCast(y), &second[0], &second[1], &second[2], null));
-                try std.testing.expectEqualDeep(second, first);
-            };
-        }
-        owner.requestFrame();
-    }
+
+        const Repair = struct {
+            owner: *const Self,
+            canvas: DrawingCanvas,
+            snapshot: *const Snapshot,
+
+            /// Rebuild an admitted complete or damaged region. XRGB uses an
+            /// explicit black matte for translucent source backgrounds.
+            pub fn repairRange(self: Repair, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) !void {
+                var sink: Sink = .{ .owner = self.owner, .canvas = self.canvas };
+                if (region) |clip| {
+                    sink.canvas = try self.canvas.child(.{ .x = clip.x, .y = clip.y, .width = clip.width, .height = clip.height });
+                    sink.x = -clip.x;
+                    sink.y = -clip.y;
+                    if (narrow) sink.narrow_width = clip.width;
+                }
+                if (clear) try sink.canvas.fill(.{ .red = 0, .green = 0, .blue = 0 });
+                try policy.content(sink, self.snapshot, first, end, false);
+            }
+        };
+    };
 }
 
-test "direct retained row repair matches full repaint across viewport changes and recovery" {
-    const output = @import("howl_vt_output");
-    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
-    defer font.deinit();
-    const owner = try output.Terminal.initConfig(std.testing.allocator, font, .{ .history_capacity = 8 });
+fn testRenderer(allocator: std.mem.Allocator, budget: usize) !*render.Renderer {
+    return render.Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
+        .max_textures = 2 * (limits.maximum_output_resources + 1),
+        .max_texture_bytes = budget,
+        .max_total_texture_bytes = budget,
+    } });
+}
+
+fn testTarget(bytes: []u8, size: commands.Size) !render.Target {
+    return render.Target.init(bytes, .{ .width_px = size.width, .height_px = size.height, .stride_bytes = @as(usize, size.width) * 4, .max_bytes = bytes.len });
+}
+
+fn testDraw(canvas: *Canvas, bytes: []u8, snapshot: *const Snapshot, mode: policy.CursorDisplay, motion: ?cursor_effects.Visual) !void {
+    const frame = try canvas.renderer.begin(try testTarget(bytes, snapshot.surface), null);
     // zig-audit: acknowledge catch_unreachable
-    // reason: Each loop iteration releases its only direct lease.
+    // reason: This test owns exactly this frame until end.
+    errdefer frame.abort() catch unreachable;
+    try canvas.drawCut(try frame.canvas(), .{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height }, snapshot, mode, 1, motion);
+    try frame.end();
+}
+
+const proof_cuts = [_][]const u8{
+    "alpha\r\nbeta\r\ngamma",
+    "\x1b[2;2H\x1b[31;44mZ",
+    "\x1b[4;1H\x1b[0mrow4",
+    "\x1b[2;1H\x1b[2Knew",
+    "\x1b[4;1H\nscroll",
+    "",
+    "\x1b[?1049h\x1b[H\x1b[32mALT",
+    "\x1b[?1049l",
+    "\x1b[2J\x1b[Hfinal",
+    "\x1b[1;3Ha",
+    "\x1b[1;4Hn",
+    "\x1b[2;1H界🙂e\u{0301}X",
+    "\x1b[2;9H界",
+    "\x1b[2;9He\u{0301}",
+    "\x1b[2;3H\x1b_Ga=T,i=3,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\",
+    "\x1b_Ga=d,d=I,i=3,q=2;\x1b\\",
+};
+
+test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
+    const a = std.testing.allocator;
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
+    defer font.deinit();
+    const owner = try output.Terminal.initConfig(a, font, .{ .history_capacity = 8 });
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Every loop scope releases its exact immutable cut.
     defer owner.deinit() catch unreachable;
     try owner.resize(4, 10);
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const first_surface = c.SDL_CreateSurface(200, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(first_surface);
-    const second_surface = c.SDL_CreateSurface(200, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(second_surface);
-    const first_renderer = c.SDL_CreateSoftwareRenderer(first_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(first_renderer);
-    const second_renderer = c.SDL_CreateSoftwareRenderer(second_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(second_renderer);
-    var direct = Canvas.init(std.testing.allocator);
-    defer direct.deinit();
-    var reference = Canvas.init(std.testing.allocator);
+    const renderer = try testRenderer(a, 32 * 1024 * 1024);
+    defer renderer.deinit();
+    var retained = Canvas.init(a, renderer, 4 * 1024 * 1024);
+    defer retained.deinit();
+    var reference = Canvas.init(a, renderer, 4 * 1024 * 1024);
     defer reference.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    const cuts = [_][]const u8{
-        "\x1b[?25lalpha\r\nbeta\r\ngamma",
-        "\x1b[2;2H\x1b[31;44mZ",
-        "\x1b[4;1H\x1b[0mrow4",
-        "\x1b[2;1H\x1b[2Knew",
-        "\x1b[4;1H\nscroll",
-        "",
-        "\x1b[?1049h\x1b[H\x1b[32mALT",
-        "\x1b[?1049l",
-        "\x1b[2J\x1b[Hfinal",
-        "\x1b[1;3Ha",
-        "\x1b[1;4Hn",
-        "\x1b[2;1H界🙂e\u{0301}X",
-        "\x1b[2;9H界",
-        "\x1b[2;9He\u{0301}",
-    };
-    for (cuts, 0..) |bytes, index| {
+
+    for (proof_cuts, 0..) |bytes, index| {
         if (index == 5) owner.selectHistoryOffset(1);
         if (index == 6) {
             owner.selectHistoryOffset(0);
             try owner.resize(5, 12);
         }
-        // Deliberately skip one accepted output cut before the last redraw.
-        // The latest narrow band alone cannot repair the retained older pixels.
         if (index == 10) {
             try owner.feed("\x1b[1;5Ha");
             try owner.flush();
         }
         try owner.feed(bytes);
         try owner.flush();
-        const lease = try owner.hold();
-        const snapshot = &lease.snapshot;
-        if (index == 9) try std.testing.expect(snapshot.row_damage[0] != null);
-        if (index == 10) try std.testing.expect(snapshot.content_revision > direct.damage.content_revision.? + 1);
-        if (index == 12 or index == 13) try std.testing.expect(snapshot.row_damage[1] != null);
-        if (index == 5) try std.testing.expectEqual(@as(u32, 1), snapshot.history_offset);
-        if (index == 6) try std.testing.expectEqual(@as(u16, 5), snapshot.rows);
-        try direct.applySnapshotResources(first_renderer, 1, snapshot);
-        try reference.applySnapshotResources(second_renderer, 1, snapshot);
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-        if (index == 3) {
-            direct.clearTextures();
-            try std.testing.expectError(error.MissingTexture, direct.drawCut(first_renderer, geometry, pane, 1, .hidden, 1, null, snapshot));
-            try direct.applySnapshotResources(first_renderer, 1, snapshot);
+        const cut = try owner.hold();
+        // zig-audit: acknowledge catch_unreachable
+        // reason: This iteration exclusively owns this exact lease.
+        defer owner.release(cut) catch unreachable;
+        const snap = &cut.snapshot;
+        if (index == 10) try std.testing.expect(snap.content_revision > retained.damage.content_revision.? + 1);
+        if (index == 14) try std.testing.expectEqual(@as(usize, 1), snap.graphics.images.len);
+        if (index == 15) try std.testing.expectEqual(@as(usize, 0), snap.graphics.images.len);
+        if (index == 3) retained.clearResources();
+        try retained.prepareCut(1, snap);
+        reference.invalidateContent();
+        try reference.prepareCut(1, snap);
+        try std.testing.expectEqualSlices(u8, reference.pixels, retained.pixels);
+        const pixels = try a.alloc(u8, retained.pixels.len);
+        defer a.free(pixels);
+        const other = try a.alloc(u8, retained.pixels.len);
+        defer a.free(other);
+        retained.selection_paint = .{ .rows = snap.rows };
+        retained.selection_paint.add(0, 0, 1);
+        reference.selection_paint = retained.selection_paint;
+        const usage = renderer.usage();
+        const revision = retained.damage.content_revision;
+        for ([_]policy.CursorDisplay{ .hidden, .shown, .outline }) |mode| {
+            try testDraw(&retained, pixels, snap, mode, null);
+            try testDraw(&reference, other, snap, mode, null);
+            try std.testing.expectEqualSlices(u8, other, pixels);
+            try std.testing.expectEqual(usage, renderer.usage());
+            try std.testing.expectEqual(revision, retained.damage.content_revision);
         }
-        try direct.drawCut(first_renderer, geometry, pane, 1, .hidden, 1, null, snapshot);
-        try reference.drawSnapshot(second_renderer, geometry, pane, snapshot, 0, snapshot.rows, false, null);
-        try std.testing.expect(c.SDL_RenderPresent(first_renderer));
-        try std.testing.expect(c.SDL_RenderPresent(second_renderer));
-        for (0..snapshot.surface.height) |y| for (0..snapshot.surface.width) |x| {
-            var first: [4]u8 = undefined;
-            var second: [4]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(first_surface, @intCast(x), @intCast(y), &first[0], &first[1], &first[2], &first[3]));
-            try std.testing.expect(c.SDL_ReadSurfacePixel(second_surface, @intCast(x), @intCast(y), &second[0], &second[1], &second[2], &second[3]));
-            try std.testing.expectEqualDeep(second, first);
-        };
-        try owner.release(lease);
     }
 }
 
-test "colour atlas survives alternating clipped scales" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
+fn fixtureSolid(x: i32, y: i32, w: u16, h: u16, color: commands.Color) commands.Command {
+    return .{ .solid = .{ .rect = .{ .x = x, .y = y, .width = w, .height = h }, .color = color } };
+}
+
+fn fixtureImage(x: i32, y: i32, w: u16, h: u16, resource: commands.ResourceRef) commands.Command {
+    const bounds: commands.Rect = .{ .x = x, .y = y, .width = w, .height = h };
+    return .{ .rgba = .{ .destination = bounds, .clip = bounds, .resource = .{ .resource = resource, .format = .rgba8, .size = .{ .width = 1, .height = 1 } } } };
+}
+
+fn fixtureSnapshot() Snapshot {
+    return .{
+        .rows = 2,
+        .cols = 4,
+        .cell_width = 10,
+        .cell_height = 10,
+        .surface = .{ .width = 40, .height = 20 },
+        .glyphs = @splat(&.{}),
+        .backgrounds = @splat(&.{}),
+        .decorations = @splat(&.{}),
+        .background = fixtureSolid(0, 0, 40, 20, .{ .r = 10, .g = 20, .b = 30, .a = 255 }),
+        .cursor = null,
+        .cursor_shape = null,
+        .cursor_text_color = null,
+        .cursor_ink = &.{},
+        .atlas_pixels = &.{255},
+        .atlas_width = 1,
+        .atlas_height = 1,
+        .resource = .{ .resource = @fromBackingInt(1), .generation = @fromBackingInt(1) },
+        .content_revision = 1,
+        .visual_context = 1,
+    };
+}
+
+fn expectPixel(bytes: []const u8, size: commands.Size, x: usize, y: usize, value: u32) !void {
+    const at = (y * size.width + x) * 4;
+    try std.testing.expectEqual(value, std.mem.readInt(u32, bytes[at..][0..4], @import("builtin").target.cpu.arch.endian()));
+}
+
+test "Wattle independent pixels prove depth order selection ink cursor and clipped pane" {
     const a = std.testing.allocator;
-    const surface = c.SDL_CreateSurface(228, 224, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var canvas = Canvas.init(a);
-    defer canvas.deinit();
-    const geometry = try a.create(Geometry);
-    defer a.destroy(geometry);
-    geometry.* = .{};
-    const id: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(1), .generation = @fromBackingInt(1) };
-    const pixels = try a.alloc(u8, 256 * 256 * 4);
-    defer a.free(pixels);
-    @memset(pixels, 0);
-    for (0..16) |y| for (0..20) |x| {
-        const at = (y * 256 + x) * 4;
-        pixels[at..][0..4].* = .{ 255, 0, 0, 255 };
-    };
-    canvas.generation = 1;
-    try canvas.uploadResource(renderer, .{ .resource = id, .format = .rgba8, .size = .{ .width = 256, .height = 256 } }, pixels);
-    const view: output_commands.ResourceView = .{ .resource = id, .format = .rgba8, .size = .{ .width = 256, .height = 256 }, .source = .{ .x = 0, .y = 0, .width = 20, .height = 16 } };
-    const small: output_commands.Command = .{ .rgba = .{ .destination = .{ .x = 104, .y = 48, .width = 20, .height = 16 }, .clip = .{ .x = 104, .y = 48, .width = 20, .height = 8 }, .resource = view } };
-    const large: output_commands.Command = .{ .rgba = .{ .destination = .{ .x = 0, .y = 41, .width = 38, .height = 30 }, .clip = .{ .x = 0, .y = 56, .width = 38, .height = 15 }, .resource = view } };
-    const normal: output_commands.Command = .{ .rgba = .{ .destination = .{ .x = 28, .y = 6, .width = 20, .height = 16 }, .clip = .{ .x = 28, .y = 6, .width = 20, .height = 16 }, .resource = view } };
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 228, .h = 224 };
-    try canvas.drawCommands(renderer, geometry, pane, &.{ small, large });
-    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 220, 220, 220, 255));
-    try std.testing.expect(c.SDL_RenderClear(renderer));
-    try canvas.drawCommands(renderer, geometry, pane, &.{normal});
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    var pixel: [4]u8 = undefined;
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 28, 6, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-    try std.testing.expectEqualDeep([4]u8{ 255, 0, 0, 255 }, pixel);
-}
-
-test "direct Canvas cursor and selection pixels match an independent SDL composition" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(96, 64, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-
-    const background_color: output_commands.Color = .{ .r = 10, .g = 20, .b = 30, .a = 255 };
-    const cursor_color: output_commands.Color = .{ .r = 230, .g = 40, .b = 70, .a = 255 };
-    const background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 40, .height = 20 }, .color = background_color } };
-    const cursor_rect: output_commands.Rect = .{ .x = 10, .y = 0, .width = 10, .height = 10 };
-    const cursor_command: output_commands.Command = .{ .solid = .{ .rect = cursor_rect, .color = cursor_color } };
-    var snapshot = testSnapshot(background, &.{
-        .{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{} },
-        .{ .y = 10, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{} },
-    }, cursor_command, &.{}, 10);
-    snapshot.surface = .{ .width = 40, .height = 20 };
-    snapshot.cols = 4;
-    snapshot.cell_width = 10;
-    snapshot.cursor_cell = cursor_rect;
-    snapshot.cursor_shape = .block;
-    snapshot.cursor_text_color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
-    snapshot.content_revision = 1;
-    snapshot.visual_context = 1;
-
-    var drawn: [96 * 64][4]u8 = undefined;
-    for ([_]CursorDisplay{ .shown, .hidden, .outline }) |mode|
-        for ([_]bool{ false, true }) |selected|
-            for ([_]bool{ false, true }) |moving|
-                for ([_]f32{ 1, 1.25, 1.6, 2 }) |scale| {
-                    backend.selection_paint = .{ .rows = 2 };
-                    if (selected) backend.selection_paint.add(0, 0, 1);
-                    var visual: cursor_effects.Visual = .{
-                        .rect = .{ .x = 20, .y = 0, .width = 10, .height = 10 },
-                        .ghost_count = 1,
-                        .stretch = .{ 5, 0 },
-                    };
-                    visual.ghosts[0] = .{ .rect = .{ .x = 15, .y = 0, .width = 10, .height = 10 }, .alpha = 128 };
-                    const motion: ?cursor_effects.Visual = if (moving) visual else null;
-                    try std.testing.expect(c.SDL_SetRenderScale(renderer, scale, scale));
-                    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-                    try std.testing.expect(c.SDL_RenderClear(renderer));
-                    try backend.drawCut(renderer, geometry, .{ .x = 7 / scale, .y = 11 / scale, .w = 40 / scale, .h = 20 / scale }, scale, mode, 3, motion, &snapshot);
-                    try std.testing.expect(c.SDL_RenderPresent(renderer));
-                    var xscale: f32 = 0;
-                    var yscale: f32 = 0;
-                    try std.testing.expect(c.SDL_GetRenderScale(renderer, &xscale, &yscale));
-                    try std.testing.expectEqual(scale, xscale);
-                    try std.testing.expectEqual(scale, yscale);
-                    try std.testing.expect(!c.SDL_RenderClipEnabled(renderer));
-                    for (0..64) |y| for (0..96) |x| {
-                        const pixel = &drawn[y * 96 + x];
-                        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-                    };
-
-                    // Reference uses SDL rectangles only, no Canvas command traversal or row code.
-                    try std.testing.expect(c.SDL_SetRenderScale(renderer, 1, 1));
-                    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-                    try std.testing.expect(c.SDL_RenderClear(renderer));
-                    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, background_color.r, background_color.g, background_color.b, 255));
-                    const pane: c.SDL_FRect = .{ .x = 7, .y = 11, .w = 40, .h = 20 };
-                    try std.testing.expect(c.SDL_RenderFillRect(renderer, &pane));
-                    if (selected) {
-                        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 180, 180, 180, 100));
-                        const selected_rect: c.SDL_FRect = .{ .x = 7, .y = 11, .w = 20, .h = 10 };
-                        try std.testing.expect(c.SDL_RenderFillRect(renderer, &selected_rect));
-                    }
-                    if (mode != .hidden) {
-                        try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, cursor_color.r, cursor_color.g, cursor_color.b, 255));
-                        if (mode == .outline) {
-                            const edges = [_]c.SDL_FRect{
-                                .{ .x = 17, .y = 11, .w = 10, .h = 3 },
-                                .{ .x = 17, .y = 18, .w = 10, .h = 3 },
-                                .{ .x = 17, .y = 11, .w = 3, .h = 10 },
-                                .{ .x = 24, .y = 11, .w = 3, .h = 10 },
-                            };
-                            for (edges) |edge| try std.testing.expect(c.SDL_RenderFillRect(renderer, &edge));
-                        } else if (moving) {
-                            try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, cursor_color.r, cursor_color.g, cursor_color.b, 128));
-                            const ghost: c.SDL_FRect = .{ .x = 22, .y = 11, .w = 10, .h = 10 };
-                            try std.testing.expect(c.SDL_RenderFillRect(renderer, &ghost));
-                            try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, cursor_color.r, cursor_color.g, cursor_color.b, 255));
-                            const stretched: c.SDL_FRect = .{ .x = 27, .y = 11, .w = 15, .h = 10 };
-                            try std.testing.expect(c.SDL_RenderFillRect(renderer, &stretched));
-                        } else {
-                            const stationary: c.SDL_FRect = .{ .x = 17, .y = 11, .w = 10, .h = 10 };
-                            try std.testing.expect(c.SDL_RenderFillRect(renderer, &stationary));
-                        }
-                    }
-                    try std.testing.expect(c.SDL_RenderPresent(renderer));
-                    for (0..64) |y| for (0..96) |x| {
-                        var expected: [4]u8 = undefined;
-                        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &expected[0], &expected[1], &expected[2], &expected[3]));
-                        if (!std.mem.eql(u8, &drawn[y * 96 + x], &expected)) {
-                            std.debug.print("cursor pixel mismatch: mode={s}, selected={}, moving={}, scale={d}, x={d}, y={d}: actual={any} expected={any}\n", .{ @tagName(mode), selected, moving, scale, x, y, drawn[y * 96 + x], expected });
-                            return error.CanvasPixelMismatch;
-                        }
-                    };
-                };
-}
-
-test "direct graphics depth bands and removal repaint exact pixels" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(40, 20, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-
-    const black: output_commands.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
-    const blue: output_commands.Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
-    const cyan: output_commands.Color = .{ .r = 0, .g = 255, .b = 255, .a = 255 };
-    const yellow: output_commands.Color = .{ .r = 255, .g = 255, .b = 0, .a = 255 };
-    const solid = struct {
-        fn make(x: i32, width: u16, color: output_commands.Color) output_commands.Command {
-            return .{ .solid = .{ .rect = .{ .x = x, .y = 0, .width = width, .height = 10 }, .color = color } };
-        }
-    }.make;
-    const default_background: output_commands.Command = .{ .solid = .{ .rect = .{ .x = 0, .y = 0, .width = 40, .height = 20 }, .color = black } };
-    var snapshot = testSnapshot(default_background, &.{
-        .{ .y = 0, .backgrounds = &.{ solid(0, 8, blue), solid(10, 10, blue) }, .decorations = &.{solid(12, 2, cyan)}, .glyphs = &.{ solid(10, 2, yellow), solid(20, 10, yellow) } },
-        .{ .y = 10, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{} },
-    }, null, &.{}, 10);
-    snapshot.surface = .{ .width = 40, .height = 20 };
-    snapshot.cols = 4;
-    snapshot.cell_width = 10;
-    snapshot.atlas_pixels = &.{255};
-    snapshot.content_revision = 1;
-    snapshot.visual_context = 1;
-
-    const red_id: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(3), .generation = @fromBackingInt(1) };
-    const green_id: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(4), .generation = @fromBackingInt(1) };
-    const white_id: output_commands.ResourceRef = .{ .resource = try output_commands.ResourceId.init(5), .generation = @fromBackingInt(1) };
-    const image_type = @TypeOf(snapshot.graphics.images[0]);
-    const images = [_]image_type{
-        .{ .resource = red_id, .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 255, 0, 0, 255 } },
-        .{ .resource = green_id, .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 0, 255, 0, 255 } },
-        .{ .resource = white_id, .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 255, 255, 255, 255 } },
-    };
-    const rgba = struct {
-        fn make(x: i32, resource: output_commands.ResourceRef) output_commands.Command {
-            return .{ .rgba = .{
-                .destination = .{ .x = x, .y = 0, .width = 10, .height = 10 },
-                .clip = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
-                .resource = .{ .resource = resource, .format = .rgba8, .size = .{ .width = 1, .height = 1 } },
-            } };
-        }
-    }.make;
-    const deep = [_]output_commands.Command{rgba(0, red_id)};
-    const negative = [_]output_commands.Command{rgba(10, green_id)};
-    const positive = [_]output_commands.Command{rgba(20, white_id)};
-    snapshot.graphics = .{ .deep = &deep, .negative = &negative, .positive = &positive, .images = &images };
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = 40, .h = 20 };
-
-    try backend.applySnapshotResources(renderer, 1, &snapshot);
-    try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    const points = [_]struct { x: i32, expected: [4]u8 }{
-        .{ .x = 5, .expected = .{ 0, 0, 255, 255 } }, // deep red below blue background
-        .{ .x = 9, .expected = .{ 255, 0, 0, 255 } }, // deep red remains visible outside nondefault background
-        .{ .x = 11, .expected = .{ 255, 255, 0, 255 } }, // glyph above negative image
-        .{ .x = 13, .expected = .{ 0, 255, 255, 255 } }, // decoration above negative image
-        .{ .x = 18, .expected = .{ 0, 255, 0, 255 } }, // negative image above blue background
-        .{ .x = 25, .expected = .{ 255, 255, 255, 255 } }, // nonnegative image above text
-        .{ .x = 35, .expected = .{ 0, 0, 0, 255 } },
-    };
-    for (points) |point| {
-        var pixel: [4]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, point.x, 5, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-        try std.testing.expectEqualDeep(point.expected, pixel);
-    }
-
-    // Image-only removal changes no terminal row generation. It must still
-    // retire backend pixels and completely reconstruct the retained target.
-    snapshot.graphics = .{};
-    snapshot.content_revision = 2;
-    snapshot.visual_context = 2;
-    try backend.applySnapshotResources(renderer, 1, &snapshot);
-    try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-    try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    var removed: [4]u8 = undefined;
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 25, 5, &removed[0], &removed[1], &removed[2], &removed[3]));
-    // Removing the positive image reveals the yellow text beneath it.
-    try std.testing.expectEqualDeep([4]u8{ 255, 255, 0, 255 }, removed);
-}
-
-test "native VT image-only removal invalidates Canvas without synthetic revisions" {
-    const output = @import("howl_vt_output");
-    const font = try @import("wattle_text").FontSet.init(std.testing.allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
-    defer font.deinit();
-    const owner = try output.Terminal.init(std.testing.allocator, font);
-    // zig-audit: acknowledge catch_unreachable
-    // reason: Both scoped snapshots release before this owner is destroyed.
-    defer owner.deinit() catch unreachable;
-    try owner.resize(2, 4);
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(100, 60, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-
-    try owner.feed("\x1b_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\x1b\\");
-    try owner.flush();
-    var first_content: u64 = 0;
-    var first_context: u64 = 0;
-    {
-        const held = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Scoped test borrows exactly the current immutable output.
-        defer owner.release(held) catch unreachable;
-        const snapshot = &held.snapshot;
-        try std.testing.expectEqual(@as(usize, 1), snapshot.graphics.images.len);
-        first_content = snapshot.content_revision;
-        first_context = snapshot.visual_context;
-        try backend.applySnapshotResources(renderer, 1, snapshot);
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-        try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snapshot);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        var pixel: [4]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 0, 0, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-        try std.testing.expectEqualDeep([4]u8{ 255, 0, 0, 255 }, pixel);
-    }
-
-    try owner.feed("\x1b_Ga=d,d=A,q=2\x1b\\");
-    try owner.flush();
-    {
-        const held = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Scoped test borrows exactly the current immutable output.
-        defer owner.release(held) catch unreachable;
-        const snapshot = &held.snapshot;
-        try std.testing.expectEqual(@as(usize, 0), snapshot.graphics.images.len);
-        try std.testing.expect(snapshot.content_revision > first_content);
-        try std.testing.expect(snapshot.visual_context > first_context);
-        try backend.applySnapshotResources(renderer, 1, snapshot);
-        try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snapshot.surface.width), .h = @floatFromInt(snapshot.surface.height) };
-        try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snapshot);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        var pixel: [4]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 0, 0, &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-        const color = snapshot.background.solid.color;
-        try std.testing.expectEqualDeep([4]u8{ color.r, color.g, color.b, color.a }, pixel);
-    }
-}
-
-test "split selection draws both runs without painting their gap" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(50, 10, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var backend = Canvas.init(std.testing.allocator);
-    defer backend.deinit();
-    backend.selection_paint = .{ .rows = 1 };
-    backend.selection_paint.add(0, 0, 1);
-    backend.selection_paint.add(0, 3, 4);
-    const background: output_commands.Command = .{ .solid = .{
-        .rect = .{ .x = 0, .y = 0, .width = 50, .height = 10 },
-        .color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+    const renderer = try testRenderer(a, 4 * 1024 * 1024);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 4096);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    const blue: commands.Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const cyan: commands.Color = .{ .r = 0, .g = 255, .b = 255, .a = 255 };
+    const yellow: commands.Color = .{ .r = 255, .g = 255, .b = 0, .a = 255 };
+    snap.backgrounds[0] = &.{ fixtureSolid(0, 0, 8, 10, blue), fixtureSolid(10, 0, 10, 10, blue) };
+    snap.decorations[0] = &.{fixtureSolid(12, 0, 2, 10, cyan)};
+    const color_ref: commands.ResourceRef = .{ .resource = @fromBackingInt(2), .generation = @fromBackingInt(1) };
+    snap.color_resource = color_ref;
+    snap.color_atlas_width = 1;
+    snap.color_atlas_height = 1;
+    snap.color_atlas_pixels = &.{ 220, 30, 100, 255 };
+    const alpha: commands.Command = .{ .alpha_mask = .{
+        .destination = .{ .x = 11, .y = 1, .width = 2, .height = 4 },
+        .clip = .{ .x = 10, .y = 0, .width = 10, .height = 10 },
+        .resource = .{ .resource = snap.resource, .format = .alpha8, .size = .{ .width = 1, .height = 1 } },
+        .color = yellow,
+        .cursor_component = true,
     } };
-    var snapshot = testSnapshot(background, &.{.{ .y = 0, .backgrounds = &.{}, .decorations = &.{}, .glyphs = &.{} }}, null, &.{}, 10);
-    snapshot.surface = .{ .width = 50, .height = 10 };
-    snapshot.cell_width = 10;
-    snapshot.cols = 5;
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255));
-    try std.testing.expect(c.SDL_RenderClear(renderer));
-    const geometry = try std.testing.allocator.create(Geometry);
-    defer std.testing.allocator.destroy(geometry);
-    geometry.* = .{};
-    try backend.drawSelection(renderer, geometry, .{ .x = 0, .y = 0, .w = 50, .h = 10 }, &snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    for ([_]i32{ 5, 15, 25, 35, 45 }, 0..) |x, index| {
-        var red: u8 = 0;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, x, 5, &red, null, null, null));
-        try std.testing.expect(if (index == 2) red == 0 else red > 0);
+    snap.glyphs[0] = &.{ alpha, fixtureSolid(20, 0, 10, 10, yellow), fixtureImage(15, 1, 3, 4, color_ref) };
+    const refs = [_]commands.ResourceRef{
+        .{ .resource = @fromBackingInt(3), .generation = @fromBackingInt(1) },
+        .{ .resource = @fromBackingInt(4), .generation = @fromBackingInt(1) },
+        .{ .resource = @fromBackingInt(5), .generation = @fromBackingInt(1) },
+    };
+    const image_type = @TypeOf(snap.graphics.images[0]);
+    const images = [_]image_type{
+        .{ .resource = refs[0], .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 255, 0, 0, 255 } },
+        .{ .resource = refs[1], .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 0, 255, 0, 255 } },
+        .{ .resource = refs[2], .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 255, 255, 255, 255 } },
+    };
+    snap.graphics = .{
+        .images = &images,
+        .deep = &.{fixtureImage(0, 0, 10, 10, refs[0])},
+        .negative = &.{fixtureImage(10, 0, 10, 10, refs[1])},
+        .positive = &.{fixtureImage(20, 0, 10, 10, refs[2])},
+    };
+    snap.cursor_cell = .{ .x = 10, .y = 0, .width = 10, .height = 10 };
+    snap.cursor_shape = .block;
+    snap.cursor_text_color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    snap.cursor = fixtureSolid(10, 0, 10, 10, .{ .r = 230, .g = 40, .b = 70, .a = 255 });
+    try pane.prepareCut(1, &snap);
+    var pixels: [40 * 20 * 4]u8 = undefined;
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 5, 5, 0x000000ff);
+    try expectPixel(&pixels, snap.surface, 9, 5, 0x00ff0000);
+    try expectPixel(&pixels, snap.surface, 11, 2, 0x00ffff00);
+    try expectPixel(&pixels, snap.surface, 13, 2, 0x0000ffff);
+    try expectPixel(&pixels, snap.surface, 15, 2, 0x00dc1e64);
+    try expectPixel(&pixels, snap.surface, 18, 5, 0x0000ff00);
+    try expectPixel(&pixels, snap.surface, 25, 5, 0x00ffffff);
+    try expectPixel(&pixels, snap.surface, 35, 5, 0x000a141e);
+    pane.selection_paint = .{ .rows = 2 };
+    pane.selection_paint.add(0, 1, 1);
+    snap.selection_background = .{ .r = 80, .g = 100, .b = 140 };
+    snap.selection_foreground = .{ .r = 240, .g = 241, .b = 242 };
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 11, 2, 0x00f0f1f2);
+    try expectPixel(&pixels, snap.surface, 15, 2, 0x00dc1e64);
+    try expectPixel(&pixels, snap.surface, 19, 8, 0x0050648c);
+    try testDraw(&pane, &pixels, &snap, .outline, null);
+    try expectPixel(&pixels, snap.surface, 10, 5, 0x00e62846);
+    try expectPixel(&pixels, snap.surface, 19, 8, 0x00e62846);
+    try expectPixel(&pixels, snap.surface, 18, 8, 0x0050648c);
+    var visual: cursor_effects.Visual = .{ .rect = .{ .x = 10, .y = 0, .width = 10, .height = 10 }, .ghost_count = 1, .stretch = .{ 0, 0 } };
+    visual.ghosts[0] = .{ .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 }, .alpha = 128 };
+    try testDraw(&pane, &pixels, &snap, .shown, visual);
+    try expectPixel(&pixels, snap.surface, 11, 2, 0x00ffffff);
+    try expectPixel(&pixels, snap.surface, 15, 2, 0x00dc1e64);
+    try expectPixel(&pixels, snap.surface, 18, 8, 0x00e62846);
+    // Independent alpha arithmetic: ghost over opaque blue.
+    try expectPixel(&pixels, snap.surface, 5, 5, 0x007314a2);
+    try std.testing.expectEqual(@as(u32, 5), renderer.usage().textures);
+    snap.graphics = .{};
+    snap.content_revision = 2;
+    snap.visual_context = 2;
+    try pane.prepareCut(1, &snap);
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 25, 5, 0x00ffff00);
+    try std.testing.expectEqual(@as(u32, 2), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, 0), pane.images.len);
+    // Explicit clip and foreign renderer admission; no writes outside.
+    @memset(&pixels, 0x55);
+    const foreign = try testRenderer(a, 4096);
+    defer foreign.deinit();
+    const wrong = try foreign.begin(try testTarget(&pixels, snap.surface), null);
+    try std.testing.expectError(error.WrongOwner, pane.drawCut(try wrong.canvas(), .{ .x = 5, .y = 5, .width = 20, .height = 10 }, &snap, .hidden, 1, null));
+    try wrong.end();
+    for (pixels) |value| try std.testing.expectEqual(@as(u8, 0x55), value);
+    const drawing = try renderer.begin(try testTarget(&pixels, snap.surface), null);
+    try pane.drawCut(try drawing.canvas(), .{ .x = 5, .y = 5, .width = 20, .height = 10 }, &snap, .hidden, 1, null);
+    try drawing.end();
+    try expectPixel(&pixels, snap.surface, 4, 5, 0x55555555);
+    try expectPixel(&pixels, snap.surface, 25, 5, 0x55555555);
+    try expectPixel(&pixels, snap.surface, 10, 10, 0x000000ff);
+}
+
+test "Wattle translucent repair and text blink phase reconstruct without accumulated ink" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4096);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 4096);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    snap.background = fixtureSolid(0, 0, 40, 20, .{ .r = 100, .g = 80, .b = 60, .a = 128 });
+    const bright: commands.Color = .{ .r = 240, .g = 120, .b = 20, .a = 255 };
+    snap.glyphs[0] = &.{fixtureSolid(0, 0, 5, 10, bright)};
+    try pane.prepareCut(1, &snap);
+    try expectPixel(pane.pixels, snap.surface, 2, 2, 0x00f07814);
+    try expectPixel(pane.pixels, snap.surface, 8, 2, 0x0032281e);
+    snap.glyphs[0] = &.{};
+    snap.content_revision += 1;
+    snap.row_generations[0] += 1;
+    snap.row_damage[0] = .{ .first = 0, .after = 5 };
+    try pane.prepareCut(1, &snap);
+    try expectPixel(pane.pixels, snap.surface, 2, 2, 0x0032281e);
+    try expectPixel(pane.pixels, snap.surface, 8, 2, 0x0032281e);
+    var blink = fixtureSolid(0, 0, 5, 10, bright);
+    blink.solid.blink = true;
+    snap.glyphs[0] = &.{blink};
+    snap.content_revision += 1;
+    snap.row_generations[0] += 1;
+    snap.text_blink_rows[0] = true;
+    try pane.prepareCut(1, &snap);
+    try expectPixel(pane.pixels, snap.surface, 2, 2, 0x00f07814);
+    const revision = pane.damage.content_revision;
+    const textures = renderer.usage();
+    for ([_]bool{ false, true, false, true }) |phase| {
+        snap.text_blink_visible = phase;
+        try pane.prepareCut(1, &snap);
+        try expectPixel(pane.pixels, snap.surface, 2, 2, if (phase) 0x00f07814 else 0x0032281e);
+        try std.testing.expectEqual(revision, pane.damage.content_revision);
+        try std.testing.expectEqual(textures, renderer.usage());
     }
 }
 
+test "Wattle rejected resources and content budgets invalidate repairs and recover without stale draws" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4096);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 1);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    try std.testing.expectError(error.ContentBudget, pane.prepareCut(1, &snap));
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, 0), pane.pixels.len);
+    pane.max_content_bytes = 4096;
+    try pane.prepareCut(1, &snap);
+    const old = pane.atlas[0].?.texture;
+    snap.resource.generation = @fromBackingInt(2);
+    snap.atlas_width = 2048;
+    snap.atlas_height = 2048;
+    try std.testing.expectError(error.SourceTooLarge, pane.prepareCut(1, &snap));
+    try std.testing.expectEqual(old, pane.atlas[0].?.texture);
+    try std.testing.expect(pane.damage.content_revision == null);
+    const too_large: [65 * 65]u8 = @splat(255);
+    snap.atlas_width = 65;
+    snap.atlas_height = 65;
+    snap.atlas_pixels = &too_large;
+    try std.testing.expectError(error.TextureBudget, pane.prepareCut(1, &snap));
+    try std.testing.expectEqual(old, pane.atlas[0].?.texture);
+    snap.atlas_width = 1;
+    snap.atlas_height = 1;
+    snap.atlas_pixels = &.{255};
+    var pixels: [40 * 20 * 4]u8 = @splat(0x55);
+    try std.testing.expectError(error.UnpreparedContent, testDraw(&pane, &pixels, &snap, .hidden, null));
+    for (pixels) |byte| try std.testing.expectEqual(@as(u8, 0x55), byte);
+    try pane.prepareCut(2, &snap);
+    try std.testing.expectEqual(@as(u64, 2), pane.generation);
+    try testDraw(&pane, &pixels, &snap, .hidden, null);
+    try expectPixel(&pixels, snap.surface, 2, 2, 0x000a141e);
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+}
+
+test "Wattle actual worker survives backend budget refusal and retries a new accepted cut" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command = "stty -echo; printf 'HELLO\\033]0;READY\\007'; read line; printf 'WORLD\\033]0;CONTINUED\\007'; sleep 30",
+        .rows = 4,
+        .columns = 20,
+    }, .{
+        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
+        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
+        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
+        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
+        .shaped_capacity = 128,
+        .raster_bytes = 256 * 256,
+    }, null, true);
+    defer owner.destroy();
+    const renderer = try testRenderer(a, 4 * 1024 * 1024);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 1);
+    defer pane.deinit();
+    const Wait = struct {
+        fn title(t: *terminal.Terminal, io: std.Io, expected: []const u8) !u64 {
+            for (0..5000) |_| {
+                const status = t.snapshot();
+                if (status.failure) |failure| return failure;
+                if (status.presentation_failure) |failure| return failure;
+                if (std.mem.eql(u8, status.title[0..status.title_len], expected)) return status.revision;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+    const ready = try Wait.title(owner, threaded.io(), "READY");
+    try std.testing.expect(ready != 0);
+    owner.requestFrame();
+    var refused = false;
+    for (0..5000) |_| {
+        pane.update(owner) catch |failure| {
+            try std.testing.expectEqual(error.ContentBudget, failure);
+            refused = true;
+            break;
+        };
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(refused and pane.frame() == null and pane.lease == null);
+    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+    const continued = try Wait.title(owner, threaded.io(), "CONTINUED");
+    try std.testing.expect(continued > ready);
+    pane.max_content_bytes = 4 * 1024 * 1024;
+    owner.requestFrame();
+    for (0..5000) |_| {
+        try pane.update(owner);
+        if (pane.frame()) |info| {
+            if (info.terminal_revision >= continued) break;
+            owner.requestFrame();
+        }
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    const info = pane.frame() orelse return error.MissingFrame;
+    try std.testing.expect(info.terminal_revision >= continued);
+    const bytes = try a.alloc(u8, pane.pixels.len);
+    defer a.free(bytes);
+    const original = try a.dupe(u8, pane.pixels);
+    defer a.free(original);
+    const usage = renderer.usage();
+    const target = try renderer.begin(try testTarget(bytes, info.surface), null);
+    try pane.draw(try target.canvas(), .{ .x = 0, .y = 0, .width = info.surface.width, .height = info.surface.height }, .hidden, 1, null);
+    try target.end();
+    try std.testing.expectEqualSlices(u8, original, bytes);
+    pane.invalidateContent();
+    try pane.prepare();
+    try std.testing.expectEqual(info, pane.frame().?);
+    try std.testing.expectEqualSlices(u8, original, pane.pixels);
+    try std.testing.expectEqual(usage, renderer.usage());
+    try std.testing.expect(owner.snapshot().failure == null);
+}
+
+test "Wattle full canonical image inventory retires stale high identities without disturbing atlas" {
+    const a = std.testing.allocator;
+    const renderer = try testRenderer(a, 4096);
+    defer renderer.deinit();
+    var pane = Canvas.init(a, renderer, 4096);
+    defer pane.deinit();
+    var snap = fixtureSnapshot();
+    try pane.prepareCut(1, &snap);
+    const atlas = pane.atlas[0].?.texture;
+    const count = limits.maximum_output_images;
+    const image_type = @TypeOf(snap.graphics.images[0]);
+    var images: [count]image_type = undefined;
+    var pixels: [count][4]u8 = undefined;
+    for (&images, &pixels, 0..) |*image, *bytes, i| {
+        bytes.* = .{ @intCast(i), 30, 80, 255 };
+        image.* = .{
+            .resource = .{ .resource = try commands.ResourceId.init(limits.first_image_resource + i), .generation = @fromBackingInt(1) },
+            .size = .{ .width = 1, .height = 1 },
+            .pixels = bytes,
+        };
+    }
+    const last: commands.ResourceView = .{ .resource = images[count - 1].resource, .size = .{ .width = 1, .height = 1 }, .format = .rgba8 };
+    snap.graphics.images = &images;
+    snap.graphics.positive = &.{fixtureImage(20, 0, 10, 10, last.resource)};
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectEqual(@as(u32, count + 1), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, count), pane.images.len);
+    try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+    const old_high = try pane.lookup(last);
+    try expectPixel(pane.pixels, snap.surface, 25, 5, 0x00ff1e50);
+    snap.graphics.images = images[0..2];
+    snap.graphics.positive = &.{};
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectError(error.MissingTexture, pane.lookup(last));
+    try std.testing.expectEqual(@as(u32, 3), renderer.usage().textures);
+    try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+    try expectPixel(pane.pixels, snap.surface, 25, 5, 0x000a141e);
+    images[count - 1].resource.generation = @fromBackingInt(2);
+    snap.graphics.images = &images;
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectError(error.StaleTexture, pane.lookup(last));
+    var current = last;
+    current.resource = images[count - 1].resource;
+    try std.testing.expect(!std.meta.eql(old_high, try pane.lookup(current)));
+    snap.graphics = .{};
+    snap.content_revision += 1;
+    snap.visual_context += 1;
+    try pane.prepareCut(1, &snap);
+    try std.testing.expectEqual(@as(usize, 0), pane.images.len);
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+    try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
+}
+
+test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
+    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } });
+    defer font.deinit();
+    const owner = try output.Terminal.initConfig(a, font, .{ .history_capacity = 8 });
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Each held cut retires inside its exact loop scope.
+    defer owner.deinit() catch unreachable;
+    try owner.resize(4, 10);
+    const cpu_renderer = try testRenderer(a, 32 * 1024 * 1024);
+    defer cpu_renderer.deinit();
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = .{ .width = 320, .height = 200 },
+        .max_commands = 65536,
+        .max_textures = 512,
+        .max_texture_bytes = 8 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .composite = true,
+        .rounded_geometry = true,
+        .compute_tiles = true,
+        .max_allocation_bytes = 256 * 1024 * 1024,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("GPU proof retirement: {t}", .{failure});
+    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    var cpu = Canvas.init(a, cpu_renderer, 4 * 1024 * 1024);
+    defer cpu.deinit();
+    var direct = Direct.init(a, renderer, 4 * 1024 * 1024);
+    defer direct.deinit();
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    var checks: usize = 0;
+    for (proof_cuts, 0..) |bytes, index| {
+        if (index == 5) owner.selectHistoryOffset(1);
+        if (index == 6) {
+            owner.selectHistoryOffset(0);
+            try owner.resize(5, 12);
+        }
+        if (index == 10) {
+            try owner.feed("\x1b[1;5Ha");
+            try owner.flush();
+        }
+        try owner.feed(bytes);
+        try owner.flush();
+        const cut = try owner.hold();
+        // zig-audit: acknowledge catch_unreachable
+        // reason: This iteration holds exactly one immutable output lease.
+        defer owner.release(cut) catch unreachable;
+        const snap = &cut.snapshot;
+        const generation: u64 = if (index < 6) 1 else 2;
+        try cpu.prepareCut(generation, snap);
+        try direct.prepareCut(generation, snap);
+        try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
+        cpu.selection_paint = .{ .rows = snap.rows };
+        cpu.selection_paint.add(0, 0, 1);
+        direct.selection_paint = cpu.selection_paint;
+        const extent: render.Extent = .{ .width = snap.surface.width + 16, .height = snap.surface.height + 12 };
+        try renderer.resize(extent);
+        const byte_count = @as(usize, extent.width) * extent.height * 4;
+        const expected = try a.alloc(u8, byte_count);
+        defer a.free(expected);
+        const actual = try a.alloc(u8, byte_count);
+        defer a.free(actual);
+        const options: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = @as(usize, extent.width) * 4, .max_bytes = byte_count };
+        // Complete, clipped, oversized and offscreen placements preserve
+        // original sampling geometry. A non-black surround detects
+        // overpaint beyond the exact retained content extent.
+        const surround: render.Rgb = .{ .red = 17, .green = 29, .blue = 41 };
+        for ([_]render.Rect{
+            .{ .x = 7, .y = 5, .width = snap.surface.width, .height = snap.surface.height },
+            .{ .x = 7, .y = 5, .width = snap.surface.width - 3, .height = snap.surface.height - 2 },
+            .{ .x = 7, .y = 5, .width = snap.surface.width + 3, .height = snap.surface.height + 2 },
+            .{ .x = -3, .y = -2, .width = snap.surface.width, .height = snap.surface.height },
+        }) |rect| {
+            for ([_]policy.CursorDisplay{ .hidden, .shown, .outline }) |mode| {
+                const c = try cpu_renderer.begin(try render.Target.init(expected, options), null);
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Exact CPU frame lease until successful end.
+                errdefer c.abort() catch unreachable;
+                try c.clear(surround);
+                try cpu.drawCut(try c.canvas(), rect, snap, mode, 1, null);
+                try c.end();
+                const g = try renderer.begin(null);
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Exact GPU recording lease until successful end.
+                errdefer g.abort() catch unreachable;
+                try g.clear(surround);
+                try direct.drawCut(try g.canvas(), rect, snap, mode, 1, null);
+                try g.end();
+                try renderer.capture(try render.Target.init(actual, options));
+                try std.testing.expectEqualSlices(u8, expected, actual);
+                checks += 1;
+            }
+        }
+        if (index == 14) try std.testing.expectEqual(@as(usize, 1), direct.images.len);
+        if (index == 15) try std.testing.expectEqual(@as(usize, 0), direct.images.len);
+    }
+    // The first compute path is deliberately full replay. Compare it
+    // against the existing damage-retained CPU path on the same real
+    // immutable cuts at realistic extents.
+    const geometry = try owner.hold();
+    const cell_width = geometry.snapshot.cell_width;
+    const cell_height = geometry.snapshot.cell_height;
+    try owner.release(geometry);
+    cpu.max_content_bytes = 64 * 1024 * 1024;
+    direct.max_content_bytes = cpu.max_content_bytes;
+    for ([_]render.Extent{ .{ .width = 800, .height = 540 }, .{ .width = 3840, .height = 2160 } }, 0..) |extent, lane| {
+        const cols: u16 = @intCast(@min(limits.maximum_columns, extent.width / cell_width));
+        const rows: u16 = @intCast(@min(limits.maximum_rows, extent.height / cell_height));
+        try owner.resize(rows, cols);
+        try owner.feed("\x1b[2J\x1b[H\x1b[0m");
+        const text_width = @min(cols - 1, 120);
+        var row_bytes: [512]u8 = undefined;
+        for (row_bytes[0..text_width], 0..) |*value, n| value.* = @as(u8, 'a') + @as(u8, @intCast(n % 26));
+        for (0..rows) |row| {
+            var escape: [32]u8 = undefined;
+            try owner.feed(try std.fmt.bufPrint(&escape, "\x1b[{d};1H", .{row + 1}));
+            try owner.feed(row_bytes[0..text_width]);
+        }
+        try owner.flush();
+        try renderer.resize(extent);
+        const byte_count = @as(usize, extent.width) * extent.height * 4;
+        const expected = try a.alloc(u8, byte_count);
+        defer a.free(expected);
+        const actual = try a.alloc(u8, byte_count);
+        defer a.free(actual);
+        const options: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = @as(usize, extent.width) * 4, .max_bytes = byte_count };
+        for (0..11) |step| {
+            var escape: [48]u8 = undefined;
+            try owner.feed(try std.fmt.bufPrint(&escape, "\x1b[{d};1H{s}", .{ step % rows + 1, if (step % 2 == 0) "changed" else "UPDATED" }));
+            try owner.flush();
+            const cut = try owner.hold();
+            // zig-audit: acknowledge catch_unreachable
+            // reason: The same immutable cut remains held across both completed renderings.
+            defer owner.release(cut) catch unreachable;
+            const snap = &cut.snapshot;
+            const rect: render.Rect = .{ .x = 0, .y = 0, .width = snap.surface.width, .height = snap.surface.height };
+            cpu.selection_paint = .{};
+            direct.selection_paint = .{};
+            try cpu.prepareCut(4 + lane, snap);
+            const c = try cpu_renderer.begin(try render.Target.init(expected, options), null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact CPU frame lease.
+            errdefer c.abort() catch unreachable;
+            try c.clear(black);
+            try cpu.drawCut(try c.canvas(), rect, snap, .shown, 1, null);
+            try c.end();
+            try direct.prepareCut(4 + lane, snap);
+            const g = try renderer.begin(null);
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact GPU recording lease.
+            errdefer g.abort() catch unreachable;
+            try g.clear(black);
+            try direct.drawCut(try g.canvas(), rect, snap, .shown, 1, null);
+            try g.end();
+            try renderer.capture(try render.Target.init(actual, options));
+            try std.testing.expectEqualSlices(u8, expected, actual);
+            checks += 1;
+        }
+        const usage = renderer.info();
+        std.debug.print("GPU_PANE_EXTENT {d}x{d} rows={d} cols={d} text_cols={d} cpu_pane_bytes={d} gpu_target_bytes={d} gpu_transfer_bytes={d} gpu_texture_bytes={d}\n", .{
+            extent.width, extent.height, rows, cols, text_width, cpu.pixels.len, usage.image_bytes, usage.transfer_bytes, usage.texture_bytes,
+        });
+    }
+    // A resource or logical admission refusal must leave no drawable
+    // stale cut; the same owner can subsequently repair it.
+    const bad = fixtureSnapshot();
+    direct.max_content_bytes = 1;
+    try std.testing.expectError(error.ContentBudget, direct.prepareCut(3, &bad));
+    try std.testing.expect(direct.damage.content_revision == null);
+    direct.max_content_bytes = 4096;
+    try direct.prepareCut(3, &bad);
+    try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
+    const info = renderer.info();
+    std.debug.print("GPU_PANE checks={d} device={s} textures={d} target_bytes={d} transfer_bytes={d} texture_bytes={d} cpu_pane_bytes={d}\n", .{
+        checks, std.mem.sliceTo(&info.name, 0), info.texture_count, info.image_bytes, info.transfer_bytes, info.texture_bytes, direct.pixels.len,
+    });
+}
+
+test "active pane retention follows damage admits one target and returns to replay" {
+    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 10 } });
+    defer font.deinit();
+    const state = @import("output_state");
+    const owner = try state.State(false).initConfig(a, font, .{ .history_capacity = 8 });
+    defer owner.deinit();
+    defer if (owner.leased) owner.release();
+    try owner.resize(24, 80);
+    const extent: render.Extent = .{ .width = 1000, .height = 650 };
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = extent,
+        .max_targets = 2,
+        .sample_targets = true,
+        .max_commands = 65536,
+        .max_textures = 510,
+        .max_texture_bytes = 16 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .max_allocation_bytes = 128 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("adaptive proof retirement: {t}", .{failure});
+    const window_target = renderer.currentTarget();
+    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    var candidate = Direct.init(a, renderer, 64 * 1024 * 1024);
+    defer candidate.deinit();
+    const reference_renderer = try testRenderer(a, 64 * 1024 * 1024);
+    defer reference_renderer.deinit();
+    var reference = Canvas.init(a, reference_renderer, 64 * 1024 * 1024);
+    defer reference.deinit();
+    const bytes = @as(usize, extent.width) * extent.height * 4;
+    const expected = try a.alloc(u8, bytes);
+    defer a.free(expected);
+    const actual = try a.alloc(u8, bytes);
+    defer a.free(actual);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
+    const surround: render.Rgb = .{ .red = 11, .green = 23, .blue = 37 };
+    var row_a: [42]u8 = @splat('a');
+    row_a[0] = 'D';
+    const row_b: [79]u8 = @splat('b');
+    var escaped: [64]u8 = undefined;
+    var blocker: ?gpu.TargetId = null;
+    var checks: usize = 0;
+    for (0..14) |step| {
+        if (step == 0 or step == 5 or step == 11) {
+            try owner.feed("\x1b[2J\x1b[H");
+            for (0..24) |row| {
+                try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H", .{row + 1}));
+                try owner.feed(if (step == 5) &row_b else &row_a);
+            }
+        } else if (step <= 3) {
+            // Touch most rows before and after admission, changing only
+            // one resident glyph per row. Whole rows cannot qualify.
+            for (1..22) |row| try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};9H{s}", .{ row, if (step == 2) "a" else "D" }));
+        } else if (step == 4) {
+            // Cursor-only changes may retain the same content target.
+            try owner.feed("\x1b[12;12H");
+        } else {
+            try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H{s}", .{ step + 1, if (step % 2 == 0) "UPDATED" else "changed" }));
+        }
+        if (step == 6) blocker = try renderer.createTarget(.{ .width = 1, .height = 1 });
+        if (step == 9) {
+            try renderer.destroyTarget(blocker.?);
+            blocker = null;
+        }
+        if (step == 11) candidate.invalidateContent();
+        try owner.flush();
+        // Keep the previous cut pinned for the same comparison as the worker.
+        var hint: state.HeldDamage = .{};
+        if (step >= 1 and step <= 3) {
+            try std.testing.expect(candidate.retention.admission.wantsDamage());
+            try std.testing.expectEqual(.budget, owner.damageFromHeld(0).status);
+            hint = owner.damageFromHeld(24 * 80);
+            try std.testing.expectEqual(.ready, hint.status);
+            try std.testing.expectEqual(@as(usize, 21), hint.compared_rows);
+        }
+        if (owner.leased) owner.release();
+        const cut = try owner.hold();
+        const snap = &cut;
+        try std.testing.expect(snap.surface.width <= extent.width and snap.surface.height <= extent.height);
+        // The CPU oracle repairs whole rows from the unmodified cut.
+        var supplied = cut;
+        if (hint.status == .ready) supplied.row_damage = hint.bands;
+        try candidate.prepareCut(1, &supplied);
+        try candidate.prepareRetainedCut(&supplied);
+        if (step == 0) {
+            // One visit short of cold admission still repays a resident target.
+            const full = RepairWork.range(snap, 0, snap.rows) + 1;
+            const pixels = @as(u64, snap.surface.width) * snap.surface.height;
+            const work: RepairWork = .{ .snapshot = snap, .visits = full - (pixels - 1) / 256 };
+            try std.testing.expectEqual(.compare, work.assess(false));
+            try std.testing.expectEqual(.favorable, work.assess(true));
+        }
+        try reference.prepareCut(1, snap);
+        try std.testing.expectEqual(window_target, renderer.currentTarget());
+        // At least two favorable cuts are required for cold admission.
+        if (step == 0 or step == 1 or step == 5 or step == 6 or step == 7 or step == 8 or step == 9 or step == 10 or step == 11 or step == 12) {
+            try std.testing.expect(candidate.retention.target == null);
+        } else {
+            try std.testing.expect(candidate.retention.drawable);
+            try std.testing.expect(candidate.retention.target != null);
+        }
+        if (step >= 7 and step <= 10) try std.testing.expect(candidate.retention.admission == .denied);
+        candidate.selection_paint = .{ .rows = snap.rows };
+        candidate.selection_paint.add(0, 0, 2);
+        reference.selection_paint = candidate.selection_paint;
+        const pane: render.Rect = .{ .x = -3, .y = 5, .width = snap.surface.width, .height = snap.surface.height };
+        const mode: policy.CursorDisplay = if (step % 3 == 0) .shown else if (step % 3 == 1) .outline else .hidden;
+        const cpu_frame = try reference_renderer.begin(try render.Target.init(expected, opts), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: The exact comparison frame is live until end.
+        errdefer cpu_frame.abort() catch unreachable;
+        try cpu_frame.clear(surround);
+        try reference.drawCut(try cpu_frame.canvas(), pane, snap, mode, 1, null);
+        try cpu_frame.end();
+        const gpu_frame = try renderer.begin(null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact recording is owned until successful end.
+        errdefer gpu_frame.abort() catch unreachable;
+        try gpu_frame.clear(surround);
+        try candidate.drawCut(try gpu_frame.canvas(), pane, snap, mode, 1, null);
+        try gpu_frame.end();
+        try renderer.capture(try render.Target.init(actual, opts));
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        try std.testing.expectEqual(@as(usize, 0), candidate.pixels.len);
+        checks += 1;
+    }
+    owner.release();
+    try candidate.releaseRetention();
+    try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
+    try renderer.resizeWithExecution(.{ .width = 1920, .height = 1080 });
+    try std.testing.expectEqual(window_target, renderer.currentTarget());
+    try renderer.resizeWithExecution(extent);
+    std.debug.print("ADAPTIVE_PANE checks={d} targets={d} cpu_pane_bytes={d}\n", .{ checks, renderer.info().target_count, candidate.pixels.len });
+
+    // A favorable cut can still be too expensive to seed the optional
+    // full target. Qualify real command admission with a small limit,
+    // then replay a clipped portion of the exact same accepted cut.
+    const small_renderer = try gpu.Renderer.init(a, .{
+        .extent = extent,
+        .max_targets = 2,
+        .sample_targets = true,
+        .max_commands = 64,
+        .max_textures = 510,
+        .max_texture_bytes = 16 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .max_allocation_bytes = 128 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer small_renderer.deinit() catch |failure| std.debug.panic("capacity proof retirement: {t}", .{failure});
+    const small_output = small_renderer.currentTarget();
+    var small = Direct.init(a, small_renderer, 64 * 1024 * 1024);
+    defer small.deinit();
+    for (0..4) |step| {
+        if (step == 0) {
+            try owner.feed("\x1b[2J\x1b[H");
+            for (0..24) |row| {
+                try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H", .{row + 1}));
+                try owner.feed(&row_a);
+            }
+        } else {
+            try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1Hb", .{step + 1}));
+        }
+        try owner.flush();
+        const cut = try owner.hold();
+        defer owner.release();
+        const snap = &cut;
+        try small.prepareCut(2, snap);
+        try small.prepareRetainedCut(snap);
+        try std.testing.expectEqual(small_output, small_renderer.currentTarget());
+        try std.testing.expectEqual(@as(u32, 1), small_renderer.info().target_count);
+        try std.testing.expect(!small.retention.drawable and small.retention.target == null);
+        try std.testing.expectEqual(step >= 2, small.retention.admission == .denied);
+        if (step == 1) try std.testing.expectEqual(.favorable, small.retention.admission);
+        try reference.prepareCut(2, snap);
+        reference.selection_paint = .{};
+        const pane: render.Rect = .{ .x = 7, .y = 5, .width = 2 * @as(u32, snap.cell_width), .height = 2 * @as(u32, snap.cell_height) };
+        const c = try reference_renderer.begin(try render.Target.init(expected, opts), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact comparison frame.
+        errdefer c.abort() catch unreachable;
+        try c.clear(surround);
+        try reference.drawCut(try c.canvas(), pane, snap, .hidden, 1, null);
+        try c.end();
+        const g = try small_renderer.begin(null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact comparison recording.
+        errdefer g.abort() catch unreachable;
+        try g.clear(surround);
+        try small.drawCut(try g.canvas(), pane, snap, .hidden, 1, null);
+        try g.end();
+        try small_renderer.capture(try render.Target.init(actual, opts));
+        try std.testing.expectEqualSlices(u8, expected, actual);
+    }
+    std.debug.print("ADAPTIVE_CAPACITY checks=4 denied=true output_restored=true targets={d}\n", .{small_renderer.info().target_count});
+}
+
+test "GPU visible pane retires refused residency and recovers the same worker" {
+    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command =
+        \\stty -echo; printf '\033[?2026hHELLO\033]0;READY\007\033[?2026l'; read line; printf '\033[?2026h\033[2;1H\033_Ga=T,i=1,C=1,q=2,s=1,v=1;/wAA/w==\033\\\033[2;3H\033_Ga=T,i=2,C=1,q=2,s=1,v=1;AP8A/w==\033\\\033]0;PRESSURE\007\033[?2026l'; read line; printf '\033[?2026h\033_Ga=d,d=A,q=2;\033\\\033[2J\033[HWORLD\033]0;CONTINUED\007\033[?2026l'; sleep 30
+        ,
+        .rows = 4,
+        .columns = 20,
+    }, .{
+        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
+        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
+        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
+        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
+        .shaped_capacity = 128,
+        .raster_bytes = 256 * 256,
+    }, null, true);
+    defer owner.destroy();
+
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = .{ .width = 800, .height = 540 },
+        .max_targets = 2,
+        .sample_targets = true,
+        .max_commands = 65536,
+        .max_textures = 2,
+        .max_texture_bytes = 16 * 1024 * 1024,
+        .mapping_coordinates = 2 * 1024 * 1024,
+        .max_allocation_bytes = 128 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("GPU pressure retirement: {t}", .{failure});
+    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    var pane = Direct.init(a, renderer, 64 * 1024 * 1024);
+    defer pane.deinit();
+    const Wait = struct {
+        fn title(t: *terminal.Terminal, io: std.Io, expected: []const u8) !u64 {
+            for (0..5000) |_| {
+                const status = t.snapshot();
+                if (status.failure) |failure| return failure;
+                if (status.presentation_failure) |failure| return failure;
+                if (std.mem.eql(u8, status.title[0..status.title_len], expected)) return status.revision;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+
+    const ready = try Wait.title(owner, threaded.io(), "READY");
+    owner.requestFrame();
+    for (0..5000) |_| {
+        const result = try pane.prepareVisible(owner);
+        try std.testing.expect(result != .refused);
+        if (result == .ready and pane.frame().?.terminal_revision >= ready) break;
+        owner.requestFrame();
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    const initial = pane.frame() orelse return error.MissingFrame;
+    const identity = owner.occurrenceIdentity();
+    try std.testing.expect(initial.terminal_revision >= ready);
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+    // Returning hidden residency preserves the exact accepted lease.
+    try std.testing.expect(try pane.releaseResidency());
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(initial, pane.frame().?);
+    try std.testing.expect(!(try pane.releaseResidency()));
+    try std.testing.expect((try pane.prepareVisible(owner)) == .ready);
+    try std.testing.expectEqual(initial, pane.frame().?);
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+
+    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+    const pressure = try Wait.title(owner, threaded.io(), "PRESSURE");
+    try std.testing.expect(pressure > ready);
+    owner.requestFrame();
+    var refused = false;
+    for (0..5000) |_| {
+        const outcome = try pane.prepareVisible(owner);
+        if (outcome == .refused) {
+            try std.testing.expectEqual(error.TextureLimit, outcome.refused);
+            refused = true;
+            break;
+        }
+        if (outcome == .ready and pane.frame().?.terminal_revision >= pressure) return error.ExpectedTextureLimit;
+        owner.requestFrame();
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(refused);
+    try std.testing.expect(pane.frame() == null and pane.lease == null);
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
+    // Projection credit is not a request to republish a refused cut.
+    owner.requestFrame();
+    for (0..32) |_| {
+        try std.testing.expect((try pane.prepareVisible(owner)) == .waiting);
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(owner.snapshot().failure == null);
+    try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+    const continued = try Wait.title(owner, threaded.io(), "CONTINUED");
+    try std.testing.expect(continued > pressure);
+    owner.requestFrame();
+    for (0..5000) |_| {
+        const result = try pane.prepareVisible(owner);
+        try std.testing.expect(result != .refused);
+        if (result == .ready and pane.frame().?.terminal_revision >= continued) break;
+        owner.requestFrame();
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    const info = pane.frame() orelse return error.MissingFrame;
+    try std.testing.expect(info.terminal_revision >= continued);
+    try std.testing.expectEqual(identity, owner.occurrenceIdentity());
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 1), renderer.usage().textures);
+    try std.testing.expectEqual(@as(usize, 0), pane.pixels.len);
+
+    const cr = try testRenderer(a, 8 * 1024 * 1024);
+    defer cr.deinit();
+    var reference = Canvas.init(a, cr, 64 * 1024 * 1024);
+    defer reference.deinit();
+    const held = &pane.lease.?;
+    try reference.prepareCut(held.presentation_generation, &held.snapshot);
+    const extent = renderer.extent();
+    const bytes = @as(usize, extent.width) * extent.height * 4;
+    const expected = try a.alloc(u8, bytes);
+    defer a.free(expected);
+    const actual = try a.alloc(u8, bytes);
+    defer a.free(actual);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
+    const c = try cr.begin(try render.Target.init(expected, opts), null);
+    try c.clear(.{ .red = 11, .green = 23, .blue = 37 });
+    const rect: render.Rect = .{ .x = 0, .y = 0, .width = info.surface.width, .height = info.surface.height };
+    try reference.drawCut(try c.canvas(), rect, &held.snapshot, .hidden, 1, null);
+    try c.end();
+    const g = try renderer.begin(null);
+    try g.clear(.{ .red = 11, .green = 23, .blue = 37 });
+    try pane.draw(try g.canvas(), rect, .hidden, 1, null);
+    try g.end();
+    try renderer.capture(try render.Target.init(actual, opts));
+    try std.testing.expectEqualSlices(u8, expected, actual);
+    try std.testing.expect(owner.snapshot().failure == null);
+    std.debug.print("GPU_PRESSURE_PASS same_worker=true hidden_lease=true refused=TextureLimit waiting=32 recovered_pixels=true textures={d}\n", .{renderer.usage().textures});
+}
+
+fn sampleInk(bytes: []const u8, size: commands.Size, x: usize, y: usize) [4]u8 {
+    std.debug.assert(x < size.width and y < size.height);
+    const i = (y * size.width + x) * 4;
+    const word = std.mem.readInt(u32, bytes[i..][0..4], @import("builtin").target.cpu.arch.endian());
+    return .{ @truncate(word >> 16), @truncate(word >> 8), @truncate(word), 255 };
+}
 test "WezTerm RGBA pixels compose once through retained narrow and missed-cut repairs" {
-    const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = @import("test_fonts").primary_font,
@@ -2352,25 +1605,12 @@ test "WezTerm RGBA pixels compose once through retained narrow and missed-cut re
     // reason: Every scoped immutable snapshot releases before the owner.
     defer owner.deinit() catch unreachable;
     try owner.resize(3, 8);
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(256, 128, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const reference_surface = c.SDL_CreateSurface(256, 128, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(reference_surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    const reference_renderer = c.SDL_CreateSoftwareRenderer(reference_surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(reference_renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(reference_renderer, c.SDL_BLENDMODE_BLEND));
-    var retained = Canvas.init(allocator);
-    defer retained.deinit();
-    var fresh = Canvas.init(allocator);
+    const renderer = try testRenderer(allocator, 16 * 1024 * 1024);
+    defer renderer.deinit();
+    var backend = Canvas.init(allocator, renderer, 16 * 1024 * 1024);
+    defer backend.deinit();
+    var fresh = Canvas.init(allocator, renderer, 16 * 1024 * 1024);
     defer fresh.deinit();
-    const geometry = try allocator.create(Geometry);
-    defer allocator.destroy(geometry);
-    geometry.* = .{};
     const cuts = [_][]const u8{
         "\x1b[?25l\x1b]11;#0000ff\x07\x1b[38:6:255:0:0:128;48:6:0:255:0:64m█\x1b[38:6:255:0:0:0m█\x1b[0m",
         "\x1b]11;rgba:00/00/ff/80\x07",
@@ -2395,30 +1635,18 @@ test "WezTerm RGBA pixels compose once through retained narrow and missed-cut re
         const snap = &held.snapshot;
         try std.testing.expect(snap.surface.width <= 256 and snap.surface.height <= 128);
         if (index == 2) try std.testing.expect(snap.row_damage[0] != null);
-        if (index == 4) try std.testing.expect(snap.content_revision > retained.damage.content_revision.? + 1);
-        try retained.applySnapshotResources(renderer, 1, snap);
-        try fresh.applySnapshotResources(reference_renderer, 1, snap);
+        if (index == 4) try std.testing.expect(snap.content_revision > backend.damage.content_revision.? + 1);
+        try backend.prepareCut(1, snap);
         fresh.invalidateContent();
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-        try retained.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snap);
-        try fresh.drawCut(reference_renderer, geometry, pane, 1, .hidden, 1, null, snap);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        try std.testing.expect(c.SDL_RenderPresent(reference_renderer));
-        for (0..snap.surface.height) |y| for (0..snap.surface.width) |x| {
-            var actual: [4]u8 = undefined;
-            var expected: [4]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &actual[0], &actual[1], &actual[2], &actual[3]));
-            try std.testing.expect(c.SDL_ReadSurfacePixel(reference_surface, @intCast(x), @intCast(y), &expected[0], &expected[1], &expected[2], &expected[3]));
-            try std.testing.expectEqualDeep(expected, actual);
-        };
+        try fresh.prepareCut(1, snap);
+        try std.testing.expectEqualSlices(u8, fresh.pixels, backend.pixels);
         if (index == 0) {
             // Independent source-over oracle for fully covered block ink:
             // green@64 over blue, followed by red@128 (or red@0).
             const expected = [_][4]u8{ .{ 128, 32, 95, 255 }, .{ 0, 64, 191, 255 }, .{ 0, 0, 255, 255 } };
             for (expected, 0..) |pixel, col| {
-                var actual: [4]u8 = undefined;
-                const x: i32 = @intCast(col * snap.cell_width + snap.cell_width / 2);
-                try std.testing.expect(c.SDL_ReadSurfacePixel(surface, x, snap.cell_height / 2, &actual[0], &actual[1], &actual[2], &actual[3]));
+                const x: usize = @intCast(col * snap.cell_width + snap.cell_width / 2);
+                const actual = sampleInk(backend.pixels, snap.surface, x, snap.cell_height / 2);
                 for (pixel, actual) |want, got| try std.testing.expect(@abs(@as(i16, want) - got) <= 2);
             }
         }
@@ -2426,7 +1654,6 @@ test "WezTerm RGBA pixels compose once through retained narrow and missed-cut re
 }
 
 test "intrinsic colour glyph pixels ignore RGBA foreground alpha without suppressing text opacity" {
-    const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
     const fonts = @import("test_fonts");
     const font = try @import("wattle_text").FontSet.init(allocator, .{
@@ -2447,46 +1674,32 @@ test "intrinsic colour glyph pixels ignore RGBA foreground alpha without suppres
     // reason: This test holds only this lease.
     defer owner.release(lease) catch unreachable;
     const snap = &lease.snapshot;
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(snap.surface.width, snap.surface.height, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(allocator);
+    const renderer = try testRenderer(allocator, 16 * 1024 * 1024);
+    defer renderer.deinit();
+    var backend = Canvas.init(allocator, renderer, 16 * 1024 * 1024);
     defer backend.deinit();
-    const geometry = try allocator.create(Geometry);
-    defer allocator.destroy(geometry);
-    geometry.* = .{};
-    try backend.applySnapshotResources(renderer, 1, snap);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-    try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snap);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
+    try backend.prepareCut(1, snap);
+
     var intrinsic_pixels: usize = 0;
     for (0..snap.cell_height) |y| for (0..@as(usize, snap.cell_width) * 2) |x| {
-        var original: [4]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(y), &original[0], &original[1], &original[2], &original[3]));
+        const original = sampleInk(backend.pixels, snap.surface, @intCast(x), @intCast(y));
         if (!std.meta.eql(original, [4]u8{ 0, 0, 255, 255 })) intrinsic_pixels += 1;
         for (1..4) |row| {
-            var actual: [4]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(x), @intCast(row * snap.cell_height + y), &actual[0], &actual[1], &actual[2], &actual[3]));
+            const actual = sampleInk(backend.pixels, snap.surface, @intCast(x), @intCast(row * snap.cell_height + y));
             try std.testing.expectEqualDeep(original, actual);
         }
     };
     try std.testing.expect(intrinsic_pixels != 0);
     for ([_]u8{ 255, 128, 0, 70 }, 0..) |red, row| {
-        var actual: [4]u8 = undefined;
-        const x = @as(i32, snap.cell_width) * 2 + snap.cell_width / 2;
-        const y: i32 = @intCast(row * snap.cell_height + snap.cell_height / 2);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, x, y, &actual[0], &actual[1], &actual[2], &actual[3]));
+        const x = @as(usize, snap.cell_width) * 2 + snap.cell_width / 2;
+        const y: usize = @intCast(row * snap.cell_height + snap.cell_height / 2);
+        const actual = sampleInk(backend.pixels, snap.surface, x, y);
         const expected = [4]u8{ red, 0, 255 - red, 255 };
         for (expected, actual) |want, got| try std.testing.expect(@abs(@as(i16, want) - got) <= 2);
     }
 }
 
 test "Mintty shadow pixels compose muted underlay before original ink" {
-    const output = @import("howl_vt_output");
     const allocator = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = @import("test_fonts").primary_font,
@@ -2505,39 +1718,26 @@ test "Mintty shadow pixels compose muted underlay before original ink" {
     // reason: This proof owns exactly this immutable lease.
     defer owner.release(lease) catch unreachable;
     const snap = &lease.snapshot;
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(snap.surface.width, snap.surface.height, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(allocator);
+    const renderer = try testRenderer(allocator, 16 * 1024 * 1024);
+    defer renderer.deinit();
+    var backend = Canvas.init(allocator, renderer, 16 * 1024 * 1024);
     defer backend.deinit();
-    const geometry = try allocator.create(Geometry);
-    defer allocator.destroy(geometry);
-    geometry.* = .{};
-    try backend.applySnapshotResources(renderer, 1, snap);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-    try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snap);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
+    try backend.prepareCut(1, snap);
+
     // Original ink is red/brown at alpha128 over the default background.
     // The shadowed cell adds the muted copy at alpha128 first.
     const expected = [_][4]u8{ .{ 110, 50, 60, 255 }, .{ 133, 48, 50, 255 }, .{ 110, 50, 60, 255 } };
     for (expected, 0..) |pixel, col| {
-        var actual: [4]u8 = undefined;
-        const x: i32 = @intCast(col * snap.cell_width + snap.cell_width / 2);
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, x, snap.cell_height / 2, &actual[0], &actual[1], &actual[2], &actual[3]));
+        const x: usize = @intCast(col * snap.cell_width + snap.cell_width / 2);
+        const actual = sampleInk(backend.pixels, snap.surface, x, snap.cell_height / 2);
         for (pixel, actual) |want, got| try std.testing.expect(@abs(@as(i16, want) - got) <= 2);
     }
     // The displaced shadow cannot escape left/right cell boundaries.
-    var edge: [4]u8 = undefined;
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, snap.cell_width, snap.cell_height / 2, &edge[0], &edge[1], &edge[2], &edge[3]));
+    const edge = sampleInk(backend.pixels, snap.surface, snap.cell_width, snap.cell_height / 2);
     for (expected[0], edge) |want, got| try std.testing.expect(@abs(@as(i16, want) - got) <= 2);
 }
 
-test "ECMA enclosures and Mintty script ink have distinct bounded SDL pixels" {
-    const output = @import("howl_vt_output");
+test "ECMA enclosures and Mintty script ink have distinct bounded pixels" {
     const allocator = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(allocator, .{
         .primary = @import("test_fonts").primary_font,
@@ -2556,22 +1756,11 @@ test "ECMA enclosures and Mintty script ink have distinct bounded SDL pixels" {
     // reason: This proof owns exactly the one immutable lease.
     defer owner.release(lease) catch unreachable;
     const snap = &lease.snapshot;
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const surface = c.SDL_CreateSurface(snap.surface.width, snap.surface.height, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var backend = Canvas.init(allocator);
+    const renderer = try testRenderer(allocator, 16 * 1024 * 1024);
+    defer renderer.deinit();
+    var backend = Canvas.init(allocator, renderer, 16 * 1024 * 1024);
     defer backend.deinit();
-    const geometry = try allocator.create(Geometry);
-    defer allocator.destroy(geometry);
-    geometry.* = .{};
-    try backend.applySnapshotResources(renderer, 1, snap);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-    try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snap);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
+    try backend.prepareCut(1, snap);
 
     const w: usize = snap.cell_width;
     const h: usize = snap.cell_height;
@@ -2585,8 +1774,7 @@ test "ECMA enclosures and Mintty script ink have distinct bounded SDL pixels" {
         const coverage = snap.atlas_pixels[(@as(usize, ring.y) + y) * snap.atlas_width + ring.x + x];
         const red = [_]u8{ if (border) 128 else 0, @intCast((@as(u16, coverage) * 128 + 127) / 255), 0 };
         for (red, 0..) |want, col| {
-            var actual: [4]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(col * w + x), @intCast(y), &actual[0], &actual[1], &actual[2], &actual[3]));
+            const actual = sampleInk(backend.pixels, snap.surface, @intCast(col * w + x), @intCast(y));
             try std.testing.expect(@abs(@as(i16, want) - actual[0]) <= 2);
             try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255 }, actual[1..]);
         }
@@ -2600,128 +1788,7 @@ test "ECMA enclosures and Mintty script ink have distinct bounded SDL pixels" {
     for (offsets, 0..) |dy, col| for (0..h) |y| for (0..w) |x| {
         const ink = col == 0 or (x >= dx and x < dx + sw and y >= dy and y < dy + sh);
         const value: u8 = if (ink) 255 else 0;
-        var actual: [4]u8 = undefined;
-        try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(col * w + x), @intCast(h + y), &actual[0], &actual[1], &actual[2], &actual[3]));
+        const actual = sampleInk(backend.pixels, snap.surface, @intCast(col * w + x), @intCast(h + y));
         try std.testing.expectEqualDeep([4]u8{ value, value, value, 255 }, actual);
     };
-}
-
-test "Canvas draws all canonical image slots and retires high identities across cuts" {
-    const allocator = std.testing.allocator;
-    const output = @import("howl_vt_output");
-    const font = try @import("wattle_text").FontSet.init(allocator, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 12 } });
-    defer font.deinit();
-    const owner = try output.Terminal.init(allocator, font);
-    // zig-audit: acknowledge catch_unreachable
-    // reason: All scoped test leases release before owner teardown.
-    defer owner.deinit() catch unreachable;
-    try owner.resize(16, 16);
-    try owner.feed("\x1b[?25l");
-    try owner.flush();
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
-    const metrics = owner.acceptedMetrics().?;
-    const surface = c.SDL_CreateSurface(16 * @as(c_int, metrics.cell_width), 16 * @as(c_int, metrics.cell_height), c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var failing = std.testing.FailingAllocator.init(allocator, .{});
-    var backend = Canvas.init(failing.allocator());
-    defer backend.deinit();
-    const geometry = try allocator.create(Geometry);
-    defer allocator.destroy(geometry);
-    geometry.* = .{};
-    try std.testing.expectEqual(@as(usize, 0), backend.image_textures.len);
-    var atlas: output_commands.ResourceRef = undefined;
-    {
-        const held = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Scope owns the initial cut.
-        defer owner.release(held) catch unreachable;
-        try backend.applySnapshotResources(renderer, 1, &held.snapshot);
-        atlas = held.snapshot.resource;
-        try std.testing.expectEqual(@as(usize, 0), backend.image_textures.len);
-        try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-    }
-    const alpha_texture = backend.find(atlas).?;
-    const count = @import("howl_vt").Terminal.maximum_images;
-    for (0..count) |index| {
-        const pixels = [4]u8{ @intCast(index), 255 - @as(u8, @intCast(index)), 71, 255 };
-        var encoded: [8]u8 = undefined;
-        const payload = std.base64.standard.Encoder.encode(&encoded, &pixels);
-        var packet: [128]u8 = undefined;
-        try owner.feed(try std.fmt.bufPrint(&packet, "\x1b[{d};{d}H\x1b_Ga=T,i={d},C=1,q=2,s=1,v=1;{s}\x1b\\", .{ index / 16 + 1, index % 16 + 1, index + 1, payload }));
-    }
-    try owner.flush();
-    var last: output_commands.ResourceRef = undefined;
-    {
-        const held = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: This scope holds exactly the accepted direct cut.
-        defer owner.release(held) catch unreachable;
-        const snap = &held.snapshot;
-        try std.testing.expectEqual(count, snap.graphics.images.len);
-        last = snap.graphics.images[count - 1].resource;
-        failing.fail_index = failing.alloc_index;
-        failing.resize_fail_index = failing.resize_index;
-        try std.testing.expectError(error.OutOfMemory, backend.applySnapshotResources(renderer, 1, snap));
-        try std.testing.expectEqual(alpha_texture, backend.find(atlas).?);
-        try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-        failing.fail_index = std.math.maxInt(usize);
-        failing.resize_fail_index = std.math.maxInt(usize);
-        try backend.applySnapshotResources(renderer, 1, snap);
-        try std.testing.expectEqual(count + 1, backend.textureCount());
-        try std.testing.expectEqual(count, backend.image_textures.len);
-        const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(snap.surface.width), .h = @floatFromInt(snap.surface.height) };
-        try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, snap);
-        try std.testing.expect(c.SDL_RenderPresent(renderer));
-        for (0..count) |index| {
-            var pixel: [4]u8 = undefined;
-            try std.testing.expect(c.SDL_ReadSurfacePixel(surface, @intCast(index % 16 * snap.cell_width), @intCast(index / 16 * snap.cell_height), &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-            try std.testing.expectEqualDeep([4]u8{ @intCast(index), 255 - @as(u8, @intCast(index)), 71, 255 }, pixel);
-        }
-        const last_texture = backend.find(last).?;
-        try backend.applySnapshotResources(renderer, 1, snap);
-        try std.testing.expectEqual(last_texture, backend.find(last).?);
-        // Malformed/sparse identity layouts are not an alternate slot policy.
-        var invalid = held.snapshot;
-        invalid.graphics.images = snap.graphics.images[1..];
-        try std.testing.expectError(error.InvalidResidency, backend.applySnapshotResources(renderer, 1, &invalid));
-        try std.testing.expectEqual(last_texture, backend.find(last).?);
-    }
-    // New cut shrinks to nine images (including IDs above the old 3..9
-    // retirement range), then to no images. Old generations must not bind.
-    for (10..count + 1) |index| {
-        var packet: [64]u8 = undefined;
-        try owner.feed(try std.fmt.bufPrint(&packet, "\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{index}));
-    }
-    try owner.flush();
-    {
-        const held = try owner.hold();
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Scope owns the current cut.
-        defer owner.release(held) catch unreachable;
-        try std.testing.expectEqual(@as(usize, 9), held.snapshot.graphics.images.len);
-        try backend.applySnapshotResources(renderer, 1, &held.snapshot);
-        try std.testing.expectEqual(@as(usize, 10), backend.textureCount());
-        try std.testing.expect(backend.find(last) == null);
-        try std.testing.expect(backend.find(held.snapshot.graphics.images[8].resource) != null);
-    }
-    try owner.feed("\x1b_Ga=d,d=A,q=2\x1b\\");
-    try owner.flush();
-    const cleared = try owner.hold();
-    // zig-audit: acknowledge catch_unreachable
-    // reason: Scope owns the final empty cut.
-    defer owner.release(cleared) catch unreachable;
-    try backend.applySnapshotResources(renderer, 1, &cleared.snapshot);
-    try std.testing.expectEqual(@as(usize, 0), backend.image_textures.len);
-    try std.testing.expectEqual(@as(usize, 1), backend.textureCount());
-    try std.testing.expect(backend.find(last) == null);
-    const pane: c.SDL_FRect = .{ .x = 0, .y = 0, .w = @floatFromInt(cleared.snapshot.surface.width), .h = @floatFromInt(cleared.snapshot.surface.height) };
-    try backend.drawCut(renderer, geometry, pane, 1, .hidden, 1, null, &cleared.snapshot);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    var pixel: [4]u8 = undefined;
-    try std.testing.expect(c.SDL_ReadSurfacePixel(surface, 15 * @as(c_int, metrics.cell_width), 15 * @as(c_int, metrics.cell_height), &pixel[0], &pixel[1], &pixel[2], &pixel[3]));
-    const background = cleared.snapshot.background.solid.color;
-    try std.testing.expectEqualDeep([4]u8{ background.r, background.g, background.b, background.a }, pixel);
 }

@@ -1,5 +1,5 @@
 //! Wattle's actual delivered XKB facts to Howl's singular keyboard owner.
-//! No SDL vocabulary, raw Wayland serial, terminal encoding or timer.
+//! No raw Wayland serial, terminal encoding or timer.
 const std = @import("std");
 const window = @import("wattle_window");
 const xkb = window.keysyms;
@@ -10,7 +10,7 @@ const VT = @import("howl_vt").Terminal;
 
 /// App-selected bounded Linux physical key domain.
 pub const capacity = 768;
-/// The same common held-key owner used by the incumbent host.
+/// The application owns held keys across window events.
 pub const Keyboard = common.Keyboard(capacity);
 
 /// Convert only the factual conventional modifiers exposed by Window.
@@ -122,7 +122,7 @@ fn pc101(code: u32) ?u21 {
 fn normalizedAscii(code: u32, layout: window.input.LayoutIdentity) ?u7 {
     const primary = layout.primary orelse return null;
     const base = pc101(code);
-    // Preserve the documented incumbent number-row inversion when
+    // Preserve the documented number-row inversion when
     // the actual shifted level supplies that position's digit.
     if (base) |b| {
         if (b >= '0' and b <= '9' and layout.shifted == b and primary != b) return @intCast(b);
@@ -476,7 +476,7 @@ test "local compose results have no invented physical identity and stale modifie
 }
 
 test {
-    std.testing.refAllDecls(@import("wattle_ime.zig"));
+    std.testing.refAllDecls(@import("ime.zig"));
 }
 
 test "exact latch and lock components cease preserving a retired side once independently cleared" {
@@ -544,5 +544,14 @@ test "ordered lifecycle boundary removes every old common route without manufact
 }
 
 test {
-    std.testing.refAllDecls(@import("wattle_pointer.zig"));
+    std.testing.refAllDecls(@import("axis.zig"));
+}
+
+test "PC101 base identity is confined to standard printable positions" {
+    const rows = .{ .{ 2, "1234567890-=" }, .{ 16, "qwertyuiop[]" }, .{ 30, "asdfghjkl;'" }, .{ 41, "\x60" }, .{ 43, "\\zxcvbnm,./" }, .{ 57, " " } };
+    var expected: [capacity]?u21 = @splat(null);
+    inline for (rows) |row| {
+        for (row[1], row[0]..) |cp, code| expected[code] = cp;
+    }
+    for (expected, 0..) |cp, code| try std.testing.expectEqual(cp, pc101(@intCast(code)));
 }

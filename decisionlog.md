@@ -1727,3 +1727,21 @@ worker without SDL. Use the private Wattle challenger to establish
 composition against the complete worker, not a reduced copy. Qualify
 window/input authority, retained rendering and application behavior
 before retiring the incumbent. No installed cutover without admission.
+
+## Wattle is the application host (12 December 2026)
+
+> make howl app look like it was built to have wattle and wattle only.
+
+The accepted Home launcher has used Wattle since R63. R84 was accepted
+again for everyday typing, selection and resize. R87 retires the parallel
+SDL application, bindings, dependency pins and build selection. CPU and
+Vulkan compute select renderers for a single application. VT, PTY and
+Wattle retain their existing independent ownership. A worker borrows an
+optional nonblocking eventfd until shutdown.
+
+The package manifest supplies the application version. Check the actual
+binary and staged installer. Test consent without inventing a real
+Wayland serial. Preserve dated qualification records as historical
+evidence and link live protocol witnesses to maintained tests. Keep
+rollback executables outside the build graph. Installation remains a
+separate attended decision.

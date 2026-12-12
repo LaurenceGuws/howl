@@ -1,4 +1,4 @@
-//! The SDL app's direct Text and VT-output presentation recipe.
+//! The app's direct Text and VT-output presentation recipe.
 //! No Instance or legacy Render owner participates in this configuration.
 const output = @import("howl_vt_output");
 const commands = @import("howl_vt_output_commands");

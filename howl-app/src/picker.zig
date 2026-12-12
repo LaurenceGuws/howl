@@ -1,6 +1,7 @@
 //! App-owned menu model, geometry, interaction and paint policy. Hosts own
 //! effects and recipe admission; no catalogue I/O or terminal state lives here.
 const std = @import("std");
+const workspace = @import("workspace.zig");
 const widgets = @import("widgets.zig");
 const config = @import("config.zig");
 const keybindings = @import("keybindings.zig");
@@ -93,267 +94,258 @@ pub const Picker = struct {
     }
 };
 
-/// The same actual menu geometry, launch and interaction policy for both hosts.
-pub fn ForHost(comptime Host: type) type {
-    return struct {
-        /// Count saved and discovered profile occurrences.
-        pub fn menuProfileCount(self: *const Host) usize {
-            return @as(usize, self.configuration.profileCount()) + self.configuration.value.scanned_profiles.len;
+const Host = @import("main.zig").App;
+const Chrome = @import("main.zig").Chrome;
+/// Count saved and discovered profile occurrences.
+pub fn menuProfileCount(self: *const Host) usize {
+    return @as(usize, self.configuration.profileCount()) + self.configuration.value.scanned_profiles.len;
+}
+/// Resolve an exact profile recipe index.
+pub fn menuProfile(self: *const Host, index: usize) !config.Profile {
+    if (index < self.configuration.profileCount()) return self.configuration.profile(@intCast(index));
+    const offset = index - self.configuration.profileCount();
+    if (offset >= self.configuration.value.scanned_profiles.len) return error.InvalidDefaultProfile;
+    return self.configuration.value.scanned_profiles[offset].recipe;
+}
+/// Admit the chosen action or exact profile recipe.
+pub fn choosePalette(self: *Host, index: usize) !void {
+    if (!self.palette.?.profile) {
+        if (index >= keybindings.definitions.len) return error.InvalidPickerIndex;
+        return self.dispatch(keybindings.definitions[index].target);
+    }
+    if (index >= menuProfileCount(self)) {
+        if (index == menuProfileCount(self)) return self.dispatch(.{ .action = .open_command_palette });
+        if (index == menuProfileCount(self) + 1) return self.dispatch(.{ .action = .open_settings });
+        return error.InvalidPickerIndex;
+    }
+    if (index >= self.configuration.profileCount()) {
+        const entry = self.configuration.value.scanned_profiles[index - self.configuration.profileCount()];
+        if (!entry.enabled or entry.stale) return error.InactiveScannedProfile;
+    }
+    const recipe = try menuProfile(self, index);
+    // Keep the overlay and original input owner intact if construction cannot commit.
+    try workspace.createTab(self, recipe, null);
+    try closePalette(self);
+}
+/// Resolve bounded visible row capacity.
+pub fn paletteRows(self: *const Host) usize {
+    if (self.palette.?.profile) return @min(menuProfileCount(self) + 2, @max(1, @as(usize, @intFromFloat(@floor(@max(0, self.height - self.headerHeight() - 148) / 44)))));
+    return @max(1, @min(keybindings.definitions.len, @as(usize, @intFromFloat(@floor(@max(0, self.height - 134) / 36)))));
+}
+/// Resolve the shared menu bounds.
+pub fn paletteRect(self: *const Host) layout.Rect {
+    if (self.palette.?.profile) {
+        const width = @min(480, @max(1, self.width - 24));
+        return .{ .x = @min(workspace.headerTabs(self, self.width).profiles().x, @max(0, self.width - width - 12)), .y = self.headerHeight(), .width = width, .height = @min(@max(1, self.height - self.headerHeight() - 12), 136 + @as(f32, @floatFromInt(paletteRows(self))) * 44) };
+    }
+    const tall = @min(@max(1, self.height - 32), 102 + @as(f32, @floatFromInt(paletteRows(self))) * 36);
+    const width = @min(580, @max(1, self.width - 32));
+    return .{ .x = (self.width - width) / 2, .y = @min(92, @max(0, (self.height - tall) / 2)), .width = width, .height = tall };
+}
+/// Resolve the shared query field.
+pub fn paletteField(self: *const Host) layout.Rect {
+    const box = paletteRect(self);
+    return .{ .x = box.x + 12, .y = box.y + 12, .width = @max(1, box.width - 24), .height = 34 };
+}
+/// Resolve an exact category chip.
+pub fn paletteFilterRect(self: *const Host, index: usize) layout.Rect {
+    const box = paletteRect(self);
+    const width = @max(1, (box.width - 24) / @as(f32, @floatFromInt(labels.len)));
+    return .{ .x = box.x + 12 + @as(f32, @floatFromInt(index)) * width, .y = box.y + 54, .width = @max(1, width - 4), .height = 28 };
+}
+/// Reconcile the list viewport.
+pub fn paletteStart(self: *Host, count: usize) usize {
+    self.palette.?.list.reveal(count, paletteRows(self));
+    return self.palette.?.list.first;
+}
+/// Resolve the shared row lattice.
+pub fn paletteList(self: *const Host) widgets.Rows {
+    const box = paletteRect(self);
+    const profiles = self.palette.?.profile;
+    const stride: f32 = if (profiles) 44 else 36;
+    return .{ .rect = .{ .x = box.x + (if (profiles) @as(f32, 8) else 18), .y = box.y + (if (profiles) @as(f32, 94) else 62), .width = @max(1, box.width - (if (profiles) @as(f32, 24) else 44)), .height = @as(f32, @floatFromInt(paletteRows(self))) * stride }, .stride = stride };
+}
+/// Resolve one painted row.
+pub fn paletteRow(self: *const Host, number: usize) layout.Rect {
+    return paletteList(self).row(number);
+}
+/// Update hover independently of keyboard selection.
+pub fn paletteHover(self: *Host, x: f32, y: f32) !void {
+    var matches: [limit]usize = undefined;
+    const count = try self.palette.?.indices(self.configuration, &matches);
+    const first = paletteStart(self, count);
+    self.palette.?.list.hovered = null;
+    for (0..@min(count - first, paletteRows(self))) |row| {
+        if (paletteRow(self, row).contains(x, y)) {
+            self.palette.?.list.hovered = first + row;
+            break;
         }
-        /// Resolve an exact profile recipe index.
-        pub fn menuProfile(self: *const Host, index: usize) !config.Profile {
-            if (index < self.configuration.profileCount()) return self.configuration.profile(@intCast(index));
-            const offset = index - self.configuration.profileCount();
-            if (offset >= self.configuration.value.scanned_profiles.len) return error.InvalidDefaultProfile;
-            return self.configuration.value.scanned_profiles[offset].recipe;
-        }
-        /// Admit the chosen action or exact profile recipe.
-        pub fn choosePalette(self: *Host, index: usize) !void {
-            if (!self.palette.?.profile) {
-                if (index >= keybindings.definitions.len) return error.InvalidPickerIndex;
-                return self.dispatch(keybindings.definitions[index].target);
-            }
-            if (index >= self.menuProfileCount()) {
-                if (index == self.menuProfileCount()) return self.dispatch(.{ .action = .open_command_palette });
-                if (index == self.menuProfileCount() + 1) return self.dispatch(.{ .action = .open_settings });
-                return error.InvalidPickerIndex;
-            }
-            if (index >= self.configuration.profileCount()) {
-                const entry = self.configuration.value.scanned_profiles[index - self.configuration.profileCount()];
-                if (!entry.enabled or entry.stale) return error.InactiveScannedProfile;
-            }
-            const recipe = try self.menuProfile(index);
-            // Keep the overlay and original input owner intact if construction cannot commit.
-            try self.createTab(recipe, null);
-            try self.closePalette();
-        }
-        /// Resolve bounded visible row capacity.
-        pub fn paletteRows(self: *const Host) usize {
-            if (self.palette.?.profile) return @min(self.menuProfileCount() + 2, @max(1, @as(usize, @intFromFloat(@floor(@max(0, self.height - self.headerHeight() - 148) / 44)))));
-            return @max(1, @min(keybindings.definitions.len, @as(usize, @intFromFloat(@floor(@max(0, self.height - 134) / 36)))));
-        }
-        /// Resolve the shared menu bounds.
-        pub fn paletteRect(self: *const Host) layout.Rect {
-            if (self.palette.?.profile) {
-                const width = @min(480, @max(1, self.width - 24));
-                return .{ .x = @min(self.headerTabs(self.width).profiles().x, @max(0, self.width - width - 12)), .y = self.headerHeight(), .width = width, .height = @min(@max(1, self.height - self.headerHeight() - 12), 136 + @as(f32, @floatFromInt(self.paletteRows())) * 44) };
-            }
-            const tall = @min(@max(1, self.height - 32), 102 + @as(f32, @floatFromInt(self.paletteRows())) * 36);
-            const width = @min(580, @max(1, self.width - 32));
-            return .{ .x = (self.width - width) / 2, .y = @min(92, @max(0, (self.height - tall) / 2)), .width = width, .height = tall };
-        }
-        /// Resolve the shared query field.
-        pub fn paletteField(self: *const Host) layout.Rect {
-            const box = self.paletteRect();
-            return .{ .x = box.x + 12, .y = box.y + 12, .width = @max(1, box.width - 24), .height = 34 };
-        }
-        /// Resolve an exact category chip.
-        pub fn paletteFilterRect(self: *const Host, index: usize) layout.Rect {
-            const box = self.paletteRect();
-            const width = @max(1, (box.width - 24) / @as(f32, @floatFromInt(labels.len)));
-            return .{ .x = box.x + 12 + @as(f32, @floatFromInt(index)) * width, .y = box.y + 54, .width = @max(1, width - 4), .height = 28 };
-        }
-        /// Reconcile the list viewport.
-        pub fn paletteStart(self: *Host, count: usize) usize {
-            self.palette.?.list.reveal(count, self.paletteRows());
-            return self.palette.?.list.first;
-        }
-        /// Resolve the shared row lattice.
-        pub fn paletteList(self: *const Host) widgets.Rows {
-            const box = self.paletteRect();
-            const profiles = self.palette.?.profile;
-            const stride: f32 = if (profiles) 44 else 36;
-            return .{ .rect = .{ .x = box.x + (if (profiles) @as(f32, 8) else 18), .y = box.y + (if (profiles) @as(f32, 94) else 62), .width = @max(1, box.width - (if (profiles) @as(f32, 24) else 44)), .height = @as(f32, @floatFromInt(self.paletteRows())) * stride }, .stride = stride };
-        }
-        /// Resolve one painted row.
-        pub fn paletteRow(self: *const Host, number: usize) layout.Rect {
-            return self.paletteList().row(number);
-        }
-        /// Update hover independently of keyboard selection.
-        pub fn paletteHover(self: *Host, x: f32, y: f32) !void {
-            var matches: [limit]usize = undefined;
-            const count = try self.palette.?.indices(self.configuration, &matches);
-            const first = self.paletteStart(count);
-            self.palette.?.list.hovered = null;
-            for (0..@min(count - first, self.paletteRows())) |row| {
-                if (self.paletteRow(row).contains(x, y)) {
-                    self.palette.?.list.hovered = first + row;
-                    break;
-                }
-            }
-        }
-        /// Retire the current modal occurrence before returning to terminal input.
-        pub fn clearPalette(self: *Host) void {
-            if (self.palette == null) return;
-            self.retireFieldPresentation();
-            self.keyboard.retireOverlay();
-            self.palette = null;
-        }
+    }
+}
+/// Retire the current modal occurrence before returning to terminal input.
+pub fn clearPalette(self: *Host) void {
+    if (self.palette == null) return;
+    self.retireFieldPresentation();
+    self.keyboard.retireOverlay();
+    self.palette = null;
+}
 
-        /// Close and restore the currently eligible keyboard owner.
-        pub fn closePalette(self: *Host) !void {
-            self.clearPalette();
-            try self.gainKeyboard();
-        }
+/// Close and restore the currently eligible keyboard owner.
+pub fn closePalette(self: *Host) !void {
+    clearPalette(self);
+    try self.gainKeyboard();
+}
 
-        /// Shared logical menu navigation. The caller owns text and clipboard effects.
-        pub fn paletteNavigate(self: *Host, named: ?@import("howl_vt").Terminal.NamedKey, mods: @import("howl_vt").Terminal.InputModifier) !bool {
-            const key = named orelse return false;
-            var matches: [limit]usize = undefined;
-            const count = try self.palette.?.indices(self.configuration, &matches);
-            const selected = &self.palette.?.list.selected;
-            switch (key) {
-                .escape => try self.closePalette(),
-                .up => if (count != 0) {
-                    selected.* -|= 1;
-                },
-                .down => if (count != 0) {
-                    selected.* = @min(count - 1, selected.* + 1);
-                },
-                .page_up, .page_down => if (count != 0) {
-                    const delta = self.paletteRows();
-                    selected.* = if (key == .page_up) selected.* -| delta else @min(count - 1, selected.* + delta);
-                },
-                .home, .end => if (mods.control) {
-                    selected.* = if (key == .home) 0 else count -| 1;
-                } else return false,
-                .tab => self.palette.?.cycle(mods.shift),
-                .enter => if (count != 0) try self.choosePalette(matches[@min(selected.*, count - 1)]),
-                else => return false,
-            }
-            return true;
-        }
+/// Shared logical menu navigation. The caller owns text and clipboard effects.
+pub fn paletteNavigate(self: *Host, named: ?@import("howl_vt").Terminal.NamedKey, mods: @import("howl_vt").Terminal.InputModifier) !bool {
+    const key = named orelse return false;
+    var matches: [limit]usize = undefined;
+    const count = try self.palette.?.indices(self.configuration, &matches);
+    const selected = &self.palette.?.list.selected;
+    switch (key) {
+        .escape => try closePalette(self),
+        .up => if (count != 0) {
+            selected.* -|= 1;
+        },
+        .down => if (count != 0) {
+            selected.* = @min(count - 1, selected.* + 1);
+        },
+        .page_up, .page_down => if (count != 0) {
+            const delta = paletteRows(self);
+            selected.* = if (key == .page_up) selected.* -| delta else @min(count - 1, selected.* + delta);
+        },
+        .home, .end => if (mods.control) {
+            selected.* = if (key == .home) 0 else count -| 1;
+        } else return false,
+        .tab => self.palette.?.cycle(mods.shift),
+        .enter => if (count != 0) try choosePalette(self, matches[@min(selected.*, count - 1)]),
+        else => return false,
+    }
+    return true;
+}
 
-        /// Reset hover and keep the selected result visible after any key action.
-        pub fn paletteReconcile(self: *Host) !void {
-            if (self.palette) |*value| {
-                var matches: [limit]usize = undefined;
-                value.list.hovered = null;
-                value.list.reveal(try value.indices(self.configuration, &matches), self.paletteRows());
-            }
-        }
+/// Reset hover and keep the selected result visible after any key action.
+pub fn paletteReconcile(self: *Host) !void {
+    if (self.palette) |*value| {
+        var matches: [limit]usize = undefined;
+        value.list.hovered = null;
+        value.list.reveal(try value.indices(self.configuration, &matches), paletteRows(self));
+    }
+}
 
-        /// Apply the incumbent bounded wheel policy without retargeting the terminal.
-        pub fn paletteScroll(self: *Host, delta: f32) !void {
-            self.wheel.reset();
-            if (!std.math.isFinite(delta)) return;
-            var matches: [limit]usize = undefined;
-            const count = try self.palette.?.indices(self.configuration, &matches);
-            self.palette.?.list.scroll(@intFromFloat(std.math.clamp(-delta * 3, -256, 256)), count, self.paletteRows());
-        }
+/// Apply the bounded wheel policy without retargeting the terminal.
+pub fn paletteScroll(self: *Host, delta: f32) !void {
+    self.wheel.reset();
+    if (!std.math.isFinite(delta)) return;
+    var matches: [limit]usize = undefined;
+    const count = try self.palette.?.indices(self.configuration, &matches);
+    self.palette.?.list.scroll(@intFromFloat(std.math.clamp(-delta * 3, -256, 256)), count, paletteRows(self));
+}
 
-        /// Dispatch a click on a category or visible result, or dismiss outside.
-        /// The graphical host separately handles hits in its actual text field.
-        pub fn paletteClick(self: *Host, x: f32, y: f32) !void {
-            if (!self.paletteRect().contains(x, y)) return self.closePalette();
-            if (self.palette.?.profile) for (0..labels.len) |index| {
-                if (self.paletteFilterRect(index).contains(x, y)) {
-                    self.palette.?.filter = @fromBackingInt(@intCast(index));
-                    self.palette.?.reset();
-                    return;
-                }
-            };
-            var matches: [limit]usize = undefined;
-            const count = try self.palette.?.indices(self.configuration, &matches);
-            const start = self.paletteStart(count);
-            if (self.paletteList().hit(x, y)) |row| {
-                if (row < @min(count - start, self.paletteRows())) try self.choosePalette(matches[start + row]);
-            }
-        }
-
-        /// Paint the search or chooser list scrollbar.
-        // zig-audit: acknowledge anytype
-        // reason: Selected graphical sink only.
-        pub fn drawListScroll(self: *Host, sink: anytype, rows: widgets.Rows, first: usize, count: usize) !void {
-            const shown = @min(count, rows.visible());
-            if (shown == 0 or count <= shown) return;
-            const colors = try self.uiPalette();
-            const style = @import("app_palette.zig").ForColor(@TypeOf(colors.text));
-            const height = @as(f32, @floatFromInt(rows.visible())) * rows.stride - rows.gap;
-            const thumb = @min(height, @max(16, height * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(count))));
-            const offset = @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(count - shown));
-            const track: layout.Rect = .{ .x = rows.rect.x + rows.rect.width - 3, .y = rows.rect.y, .width = 3, .height = height };
-            const chip: layout.Rect = .{ .x = track.x, .y = track.y + (height - thumb) * offset, .width = 3, .height = thumb };
-            try sink.rounded(track, if (self.isHovered(track)) style.hover(colors.border) else colors.border, 1.5);
-            try sink.rounded(chip, if (self.isHovered(chip)) style.hover(colors.muted) else colors.muted, 1.5);
-        }
-        /// Paint selection and hover for a list-style row.
-        // zig-audit: acknowledge anytype
-        // reason: Selected graphical sink only.
-        pub fn drawListRow(self: *Host, sink: anytype, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
-            const colors = try self.uiPalette();
-            const style = @import("app_palette.zig").ForColor(@TypeOf(colors.text));
-            if (selected or hovered) {
-                const base = if (selected) colors.active else colors.idle;
-                try sink.rounded(rect, if (hovered) style.hover(base) else base, chrome.Geometry.chip_radius);
-            }
-            if (selected and focused) {
-                const inset = @min(7, @max(0, (rect.height - 1) / 2));
-                try sink.rounded(.{ .x = rect.x, .y = rect.y + inset, .width = @min(2, rect.width), .height = @max(1, rect.height - 2 * inset) }, colors.accent, 1);
-            }
-        }
-        /// Paint the exact menu model and geometry through the selected host sink.
-        // zig-audit: acknowledge anytype
-        // reason: Concrete SDL and Wattle paint sinks share this policy without a runtime adapter.
-        pub fn drawPalette(self: *Host, sink: anytype) !void {
-            var matches: [limit]usize = undefined;
-            const count = try self.palette.?.indices(self.configuration, &matches);
-            const box = self.paletteRect();
-            const colors = try self.uiPalette();
-            const profiles = self.palette.?.profile;
-            const style = @import("app_palette.zig").ForColor(@TypeOf(colors.text));
-            try sink.rounded(box, colors.border, chrome.Geometry.chip_radius);
-            try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = @max(1, box.width - 2), .height = @max(1, box.height - 2) }, colors.title, chrome.Geometry.chip_radius - 1);
-            const field = self.paletteField();
-            try sink.fieldStyled(field, &self.palette.?.edit, self.palette.?.query[0..self.palette.?.len], if (profiles) "Search profiles" else "Search commands", true, true);
-            if (profiles) for (labels, 0..) |label, index| {
-                const chip = self.paletteFilterRect(index);
-                const active = @backingInt(self.palette.?.filter) == index;
-                const base = if (active) colors.active else colors.idle;
-                try sink.rounded(chip, if (active) colors.accent else colors.border, chrome.Geometry.chip_radius);
-                try sink.rounded(.{ .x = chip.x + 1, .y = chip.y + 1, .width = @max(1, chip.width - 2), .height = @max(1, chip.height - 2) }, if (self.isHovered(chip)) style.hover(base) else base, chrome.Geometry.chip_radius - 1);
-                try sink.menuLabel(label, .{ .x = chip.x + 7, .y = chip.y, .width = @max(1, chip.width - 14), .height = chip.height }, chip.x + 7, if (active) colors.text else colors.muted);
-            };
-            const start = self.paletteStart(count);
-            const default_id = if (profiles) (try self.configuration.defaultProfile()).id else "";
-            if (count == 0) try sink.menuLabel("No matching entries", self.paletteRow(0), box.x + 18, colors.muted);
-            const shown = @min(count - start, self.paletteRows());
-            for (matches[start .. start + shown], start..) |index, number| {
-                const row = self.paletteRow(number - start);
-                try drawListRow(self, sink, row, number == self.palette.?.list.selected, self.palette.?.list.hovered == number, true);
-                if (profiles) {
-                    if (index < self.menuProfileCount()) {
-                        const recipe = try self.menuProfile(index);
-                        const default = std.mem.eql(u8, recipe.id, default_id);
-                        try sink.menuLabel(recipe.name, .{ .x = row.x + 10, .y = row.y, .width = @max(1, row.width - (if (default) @as(f32, 90) else 20)), .height = 23 }, row.x + 10, colors.text);
-                        var detail_buffer: [640]u8 = undefined;
-                        const kind = if (index < self.configuration.profileCount()) "Saved" else switch (self.configuration.value.scanned_profiles[index - self.configuration.profileCount()].kind) {
-                            .shell => "Shell",
-                            .repl => "REPL",
-                            .ssh => "Remote",
-                        };
-                        const detail = try std.fmt.bufPrint(&detail_buffer, "{s} · {s}", .{ kind, if (recipe.shell.len != 0) recipe.shell else "default shell" });
-                        try sink.menuLabel(detail, .{ .x = row.x + 10, .y = row.y + 18, .width = @max(1, row.width - 20), .height = 23 }, row.x + 10, colors.muted);
-                        if (default) try sink.menuLabel("default", .{ .x = row.x + row.width - 72, .y = row.y, .width = 68, .height = 23 }, row.x + row.width - 72, colors.muted);
-                    } else try sink.menuLabel(if (index == self.menuProfileCount()) "Command Palette" else "Settings", row, row.x + 10, colors.text);
-                } else {
-                    const binding = self.bindings.rows[index];
-                    const label: layout.Rect = .{ .x = row.x + 10, .y = row.y + 2, .width = @max(1, row.width - 205), .height = 28 };
-                    try sink.menuLabel(keybindings.definitions[index].label, label, label.x, if (self.targetEnabled(keybindings.definitions[index].target)) colors.text else colors.muted);
-                    if (binding.len != 0) try sink.menuLabel(binding.text[0..binding.len], .{ .x = row.x + row.width - 195, .y = row.y + 2, .width = 185, .height = 28 }, row.x + row.width - 195, colors.text);
-                }
-            }
-            try drawListScroll(self, sink, self.paletteList(), start, count);
-            var footer: [128]u8 = undefined;
-            const text = if (count > self.paletteRows())
-                try std.fmt.bufPrint(&footer, "{d}–{d} of {d} · {s}", .{ start + 1, start + shown, count, if (profiles) "Tab: category" else "↑↓: select" })
-            else if (profiles)
-                try std.fmt.bufPrint(&footer, "{d} entries · Tab: category", .{count})
-            else
-                "Enter: run · Esc: close";
-            try sink.menuLabel(text, .{ .x = box.x + 18, .y = box.y + box.height - 32, .width = @max(1, box.width - 36), .height = 26 }, box.x + 18, colors.muted);
+/// Dispatch a click on a category or visible result, or dismiss outside.
+/// The graphical host separately handles hits in its actual text field.
+pub fn paletteClick(self: *Host, x: f32, y: f32) !void {
+    if (!paletteRect(self).contains(x, y)) return closePalette(self);
+    if (self.palette.?.profile) for (0..labels.len) |index| {
+        if (paletteFilterRect(self, index).contains(x, y)) {
+            self.palette.?.filter = @fromBackingInt(@intCast(index));
+            self.palette.?.reset();
+            return;
         }
     };
+    var matches: [limit]usize = undefined;
+    const count = try self.palette.?.indices(self.configuration, &matches);
+    const start = paletteStart(self, count);
+    if (paletteList(self).hit(x, y)) |row| {
+        if (row < @min(count - start, paletteRows(self))) try choosePalette(self, matches[start + row]);
+    }
+}
+
+/// Paint the search or chooser list scrollbar.
+pub fn drawListScroll(self: *Host, sink: Chrome, rows: widgets.Rows, first: usize, count: usize) !void {
+    const shown = @min(count, rows.visible());
+    if (shown == 0 or count <= shown) return;
+    const colors = try self.uiPalette();
+    const style = @import("app_palette.zig");
+    const height = @as(f32, @floatFromInt(rows.visible())) * rows.stride - rows.gap;
+    const thumb = @min(height, @max(16, height * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(count))));
+    const offset = @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(count - shown));
+    const track: layout.Rect = .{ .x = rows.rect.x + rows.rect.width - 3, .y = rows.rect.y, .width = 3, .height = height };
+    const chip: layout.Rect = .{ .x = track.x, .y = track.y + (height - thumb) * offset, .width = 3, .height = thumb };
+    try sink.rounded(track, if (self.isHovered(track)) style.hover(colors.border) else colors.border, 1.5);
+    try sink.rounded(chip, if (self.isHovered(chip)) style.hover(colors.muted) else colors.muted, 1.5);
+}
+/// Paint selection and hover for a list-style row.
+pub fn drawListRow(self: *Host, sink: Chrome, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
+    const colors = try self.uiPalette();
+    const style = @import("app_palette.zig");
+    if (selected or hovered) {
+        const base = if (selected) colors.active else colors.idle;
+        try sink.rounded(rect, if (hovered) style.hover(base) else base, chrome.Geometry.chip_radius);
+    }
+    if (selected and focused) {
+        const inset = @min(7, @max(0, (rect.height - 1) / 2));
+        try sink.rounded(.{ .x = rect.x, .y = rect.y + inset, .width = @min(2, rect.width), .height = @max(1, rect.height - 2 * inset) }, colors.accent, 1);
+    }
+}
+/// Paint the exact menu model and geometry through the selected host sink.
+pub fn drawPalette(self: *Host, sink: Chrome) !void {
+    var matches: [limit]usize = undefined;
+    const count = try self.palette.?.indices(self.configuration, &matches);
+    const box = paletteRect(self);
+    const colors = try self.uiPalette();
+    const profiles = self.palette.?.profile;
+    const style = @import("app_palette.zig");
+    try sink.rounded(box, colors.border, chrome.Geometry.chip_radius);
+    try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = @max(1, box.width - 2), .height = @max(1, box.height - 2) }, colors.title, chrome.Geometry.chip_radius - 1);
+    const field = paletteField(self);
+    try sink.fieldStyled(field, &self.palette.?.edit, self.palette.?.query[0..self.palette.?.len], if (profiles) "Search profiles" else "Search commands", true, true);
+    if (profiles) for (labels, 0..) |label, index| {
+        const chip = paletteFilterRect(self, index);
+        const active = @backingInt(self.palette.?.filter) == index;
+        const base = if (active) colors.active else colors.idle;
+        try sink.rounded(chip, if (active) colors.accent else colors.border, chrome.Geometry.chip_radius);
+        try sink.rounded(.{ .x = chip.x + 1, .y = chip.y + 1, .width = @max(1, chip.width - 2), .height = @max(1, chip.height - 2) }, if (self.isHovered(chip)) style.hover(base) else base, chrome.Geometry.chip_radius - 1);
+        try sink.menuLabel(label, .{ .x = chip.x + 7, .y = chip.y, .width = @max(1, chip.width - 14), .height = chip.height }, chip.x + 7, if (active) colors.text else colors.muted);
+    };
+    const start = paletteStart(self, count);
+    const default_id = if (profiles) (try self.configuration.defaultProfile()).id else "";
+    if (count == 0) try sink.menuLabel("No matching entries", paletteRow(self, 0), box.x + 18, colors.muted);
+    const shown = @min(count - start, paletteRows(self));
+    for (matches[start .. start + shown], start..) |index, number| {
+        const row = paletteRow(self, number - start);
+        try drawListRow(self, sink, row, number == self.palette.?.list.selected, self.palette.?.list.hovered == number, true);
+        if (profiles) {
+            if (index < menuProfileCount(self)) {
+                const recipe = try menuProfile(self, index);
+                const default = std.mem.eql(u8, recipe.id, default_id);
+                try sink.menuLabel(recipe.name, .{ .x = row.x + 10, .y = row.y, .width = @max(1, row.width - (if (default) @as(f32, 90) else 20)), .height = 23 }, row.x + 10, colors.text);
+                var detail_buffer: [640]u8 = undefined;
+                const kind = if (index < self.configuration.profileCount()) "Saved" else switch (self.configuration.value.scanned_profiles[index - self.configuration.profileCount()].kind) {
+                    .shell => "Shell",
+                    .repl => "REPL",
+                    .ssh => "Remote",
+                };
+                const detail = try std.fmt.bufPrint(&detail_buffer, "{s} · {s}", .{ kind, if (recipe.shell.len != 0) recipe.shell else "default shell" });
+                try sink.menuLabel(detail, .{ .x = row.x + 10, .y = row.y + 18, .width = @max(1, row.width - 20), .height = 23 }, row.x + 10, colors.muted);
+                if (default) try sink.menuLabel("default", .{ .x = row.x + row.width - 72, .y = row.y, .width = 68, .height = 23 }, row.x + row.width - 72, colors.muted);
+            } else try sink.menuLabel(if (index == menuProfileCount(self)) "Command Palette" else "Settings", row, row.x + 10, colors.text);
+        } else {
+            const binding = self.bindings.rows[index];
+            const label: layout.Rect = .{ .x = row.x + 10, .y = row.y + 2, .width = @max(1, row.width - 205), .height = 28 };
+            try sink.menuLabel(keybindings.definitions[index].label, label, label.x, if (workspace.targetEnabled(self, keybindings.definitions[index].target)) colors.text else colors.muted);
+            if (binding.len != 0) try sink.menuLabel(binding.text[0..binding.len], .{ .x = row.x + row.width - 195, .y = row.y + 2, .width = 185, .height = 28 }, row.x + row.width - 195, colors.text);
+        }
+    }
+    try drawListScroll(self, sink, paletteList(self), start, count);
+    var footer: [128]u8 = undefined;
+    const text = if (count > paletteRows(self))
+        try std.fmt.bufPrint(&footer, "{d}–{d} of {d} · {s}", .{ start + 1, start + shown, count, if (profiles) "Tab: category" else "↑↓: select" })
+    else if (profiles)
+        try std.fmt.bufPrint(&footer, "{d} entries · Tab: category", .{count})
+    else
+        "Enter: run · Esc: close";
+    try sink.menuLabel(text, .{ .x = box.x + 18, .y = box.y + box.height - 32, .width = @max(1, box.width - 36), .height = 26 }, box.x + 18, colors.muted);
 }
 
 // Ranks fit bounded profile/action labels. No edit-distance correction guesses remote names.
@@ -513,4 +505,37 @@ test "palette caret inserts and deletes inside UTF8 text without splitting codep
     try std.testing.expectEqual(@as(f32, 0), p.edit.reveal(0, 100, 20));
     try p.erase(true);
     try std.testing.expectEqual(@as(usize, 0), p.edit.editor.cursor);
+}
+
+test "command palette exposes every mapping including directional multiplexing commands" {
+    var configuration = config.Config.defaults(std.testing.allocator);
+    defer configuration.deinit();
+    var p: Picker = .{};
+    var indices: [limit]usize = undefined;
+    const count = try p.indices(&configuration, &indices);
+    try std.testing.expectEqual(keybindings.definitions.len, count);
+    const query = "FOCUS PANE";
+    @memcpy(p.query[0..query.len], query);
+    p.len = query.len;
+    try std.testing.expectEqual(@as(usize, 4), try p.indices(&configuration, &indices));
+    for (indices[0..4]) |index| try std.testing.expect(keybindings.definitions[index].target == .pane_focus);
+    p = .{ .profile = true };
+    try std.testing.expectEqual(@as(usize, 3), try p.indices(&configuration, &indices));
+}
+
+test "profile palette uses saved recipes and resolves its configured default" {
+    var configuration = try config.Config.parse(std.testing.allocator, std.testing.io,
+        \\{"schema":1,"terminal_font_pixels":15,"app_theme":"howl_dark","default_profile":"build","profiles":[{"id":"build","name":"Build shell","shell":"/bin/sh","command":"exec sh","font_pixels":19}]}
+    );
+    defer configuration.deinit();
+    var p: Picker = .{ .profile = true };
+    var indices: [limit]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try p.indices(&configuration, &indices));
+    @memcpy(p.query[0..5], "BUILD");
+    p.len = 5;
+    try std.testing.expectEqual(@as(usize, 1), try p.indices(&configuration, &indices));
+    try std.testing.expectEqualStrings((try configuration.defaultProfile()).id, (try configuration.profile(@intCast(indices[0]))).id);
+    const recipe = try configuration.profile(@intCast(indices[0]));
+    try std.testing.expectEqualStrings("exec sh", recipe.command);
+    try std.testing.expectEqual(@as(i32, 19), recipe.font_pixels);
 }

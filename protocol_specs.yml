@@ -1100,7 +1100,7 @@ specifications:
         legacy_records:
         - kitty.sgr.underline
       - file: howl-app/src/canvas.zig
-        test: SGR text blink phase repaints only its row and preserves selected ink and positive graphics
+        test: Wattle translucent repair and text blink phase reconstruct without accumulated ink
         relation: protocol-family
         legacy_records:
         - kitty.sgr.blink
@@ -1129,7 +1129,7 @@ specifications:
         test: automatic bound admits dense framed shadow double underline and strike rows
         relation: protocol-family
       - file: howl-app/src/canvas.zig
-        test: ECMA enclosures and Mintty script ink have distinct bounded SDL pixels
+        test: ECMA enclosures and Mintty script ink have distinct bounded pixels
         relation: protocol-family
       - file: howl-vt/src/output/glyph_cache.zig
         test: ellipse coverage is symmetric hollow and bounded under tiny and oversized requests
@@ -9487,11 +9487,11 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
+      - file: howl-app/src/input.zig
+        test: shared keyboard owner preserves original target, layout identity and consumed retirement across two PTYs
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
+      - file: howl-app/src/keyboard.zig
+        test: layout identity, normalized shortcuts and exact text remain distinct
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
@@ -9499,8 +9499,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty additional functional keys preserve legacy navigation and modifier silence
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL extended functional key mapping preserves explicit keypad provenance
+      - file: howl-app/src/keyboard.zig
+        test: explicit XKB functional repertoire includes extended keys and preserves keypad distinction
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_01:
@@ -9556,17 +9556,17 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
+      - file: howl-app/src/keyboard.zig
+        test: physical modifier updates resolve in wire order without fabricating toggles or another side
         relation: protocol-family
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
+      - file: howl-app/src/input.zig
+        test: shared keyboard owner preserves original target, layout identity and consumed retirement across two PTYs
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
+      - file: howl-app/src/keyboard.zig
+        test: layout identity, normalized shortcuts and exact text remain distinct
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
@@ -9574,8 +9574,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: pending platform keys follow live negotiation and close at the SDL batch boundary
+      - file: howl-app/src/input.zig
+        test: pending text follows live negotiation and flushes once at the input boundary
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_01:
@@ -9647,14 +9647,14 @@ specifications:
       - file: howl-vt/src/input.zig
         test: Kitty alternate identity rejects non-Unicode scalars only in emitted fields
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
+      - file: howl-app/src/input.zig
+        test: shared keyboard owner preserves original target, layout identity and consumed retirement across two PTYs
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
+      - file: howl-app/src/keyboard.zig
         test: PC101 base identity is confined to standard printable positions
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
+      - file: howl-app/src/keyboard.zig
+        test: layout identity, normalized shortcuts and exact text remain distinct
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_02:
@@ -9704,8 +9704,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
+      - file: howl-app/src/keyboard.zig
+        test: physical modifier updates resolve in wire order without fabricating toggles or another side
         relation: protocol-family
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
@@ -9714,25 +9714,25 @@ specifications:
         test: Kitty pure committed text obeys canonical negotiated mode without inventing a key
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: SDL composition stays local, uses its caret area and clears before pane input ownership changes
+        test: rename and preedit retire with the exact tab while notices expire once
         relation: protocol-family
       - file: howl-app/src/terminal.zig
         test: live maximum Kitty text commit reaches child intact before later input
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
+      - file: howl-app/src/input.zig
+        test: shared keyboard owner preserves original target, layout identity and consumed retirement across two PTYs
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
+      - file: howl-app/src/keyboard.zig
         test: PC101 base identity is confined to standard printable positions
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
+      - file: howl-app/src/keyboard.zig
+        test: layout identity, normalized shortcuts and exact text remain distinct
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL extended functional key mapping preserves explicit keypad provenance
+      - file: howl-app/src/keyboard.zig
+        test: explicit XKB functional repertoire includes extended keys and preserves keypad distinction
         relation: protocol-family
       - file: howl-vt/src/native.zig
         test: every native key tag means its exact canonical key
@@ -9740,8 +9740,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: pending platform keys follow live negotiation and close at the SDL batch boundary
+      - file: howl-app/src/input.zig
+        test: pending text follows live negotiation and flushes once at the input boundary
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_01:
@@ -9828,7 +9828,7 @@ specifications:
         test: Kitty committed text validates exact expanded extent and allocation failure
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: SDL composition stays local, uses its caret area and clears before pane input ownership changes
+        test: rename and preedit retire with the exact tab while notices expire once
         relation: protocol-family
       - file: howl-app/src/pty_vt.zig
         test: large Kitty committed text stays behind earlier replies and ahead of later input under pressure
@@ -9845,8 +9845,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: platform key text admission rejects controls and invalid scalars without changing raw input
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: pending platform keys follow live negotiation and close at the SDL batch boundary
+      - file: howl-app/src/input.zig
+        test: pending text follows live negotiation and flushes once at the input boundary
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_02:
@@ -9924,20 +9924,20 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty typed committed text preserves multiple scalars and unknown key identity
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
+      - file: howl-app/src/keyboard.zig
+        test: physical modifier updates resolve in wire order without fabricating toggles or another side
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty pure committed text obeys canonical negotiated mode without inventing a key
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: SDL composition stays local, uses its caret area and clears before pane input ownership changes
+        test: rename and preedit retire with the exact tab while notices expire once
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty additional functional keys preserve legacy navigation and modifier silence
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL extended functional key mapping preserves explicit keypad provenance
+      - file: howl-app/src/keyboard.zig
+        test: explicit XKB functional repertoire includes extended keys and preserves keypad distinction
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
@@ -9945,8 +9945,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: platform key text admission rejects controls and invalid scalars without changing raw input
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: pending platform keys follow live negotiation and close at the SDL batch boundary
+      - file: howl-app/src/input.zig
+        test: pending text follows live negotiation and flushes once at the input boundary
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_01:
@@ -10019,8 +10019,8 @@ specifications:
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
+      - file: howl-app/src/keyboard.zig
+        test: physical modifier updates resolve in wire order without fabricating toggles or another side
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty pure committed text obeys canonical negotiated mode without inventing a key
@@ -10029,7 +10029,7 @@ specifications:
         test: Kitty committed text validates exact expanded extent and allocation failure
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: SDL composition stays local, uses its caret area and clears before pane input ownership changes
+        test: rename and preedit retire with the exact tab while notices expire once
         relation: protocol-family
       - file: howl-app/src/pty_vt.zig
         test: large Kitty committed text stays behind earlier replies and ahead of later input under pressure
@@ -10037,17 +10037,17 @@ specifications:
       - file: howl-app/src/terminal.zig
         test: live maximum Kitty text commit reaches child intact before later input
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
+      - file: howl-app/src/input.zig
+        test: shared keyboard owner preserves original target, layout identity and consumed retirement across two PTYs
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
+      - file: howl-app/src/keyboard.zig
+        test: layout identity, normalized shortcuts and exact text remain distinct
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL extended functional key mapping preserves explicit keypad provenance
+      - file: howl-app/src/keyboard.zig
+        test: explicit XKB functional repertoire includes extended keys and preserves keypad distinction
         relation: protocol-family
       - file: howl-vt/src/native.zig
         test: every native key tag means its exact canonical key
@@ -10055,8 +10055,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty platform text intent follows current bank without fabricating legacy characters
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: pending platform keys follow live negotiation and close at the SDL batch boundary
+      - file: howl-app/src/input.zig
+        test: pending text follows live negotiation and flushes once at the input boundary
         relation: protocol-family
       evidence:
         howl_qualification_20261126_keyboard_01:
@@ -10125,14 +10125,14 @@ specifications:
       - file: howl-vt/src/input.zig
         test: Kitty event parameter covers every factual modifier combination
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: Kitty live modifier lifecycle preserves both sides and does not acknowledge Rex
+      - file: howl-app/src/keyboard.zig
+        test: physical modifier updates resolve in wire order without fabricating toggles or another side
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: report-all alphabet keys carry committed text repeat release and focus cleanup exactly once
+      - file: howl-app/src/input.zig
+        test: shared keyboard owner preserves original target, layout identity and consumed retirement across two PTYs
         relation: protocol-family
-      - file: howl-app/src/sdl_input.zig
-        test: SDL layout identities encode Cyrillic French and missing alternate facts without substitution
+      - file: howl-app/src/keyboard.zig
+        test: layout identity, normalized shortcuts and exact text remain distinct
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: Kitty author functional repertoire encodes every named identity and event kind
@@ -10602,7 +10602,7 @@ specifications:
         test: all canonical Kitty image identities publish with exact bindings and immutable held cuts
         relation: protocol-family
       - file: howl-app/src/canvas.zig
-        test: Canvas draws all canonical image slots and retires high identities across cuts
+        test: Wattle full canonical image inventory retires stale high identities without disturbing atlas
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_graphics_02:
@@ -11507,7 +11507,7 @@ specifications:
         test: every graphics staging allocation failure retains the previous cut and retries
         relation: protocol-family
       - file: howl-app/src/canvas.zig
-        test: Canvas draws all canonical image slots and retires high identities across cuts
+        test: Wattle full canonical image inventory retires stale high identities without disturbing atlas
         relation: protocol-family
       - file: howl-vt/src/graphics.zig
         test: decoded image final reference retirement reclaims exact bytes across screen operations
@@ -11943,7 +11943,7 @@ specifications:
         test: all canonical Kitty image identities publish with exact bindings and immutable held cuts
         relation: protocol-family
       - file: howl-app/src/canvas.zig
-        test: Canvas draws all canonical image slots and retires high identities across cuts
+        test: Wattle full canonical image inventory retires stale high identities without disturbing atlas
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_graphics_02:
@@ -12562,7 +12562,7 @@ specifications:
         test: selected clipboard broker refuses malformed replacement and retires the prior grant
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O
+        test: clipboard worker preserves ordered replies and revokes consent on focus loss
         relation: protocol-family
       - file: howl-app/src/terminal.zig
         test: selected clipboard worker observes PTY hangup while consent blocks further reads
@@ -12570,11 +12570,11 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard owner deadline survives expired main queries and unrelated worker turns
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard callback retains moved binary aliases through replacement and cleanup
+      - file: howl-app/src/clipboard.zig
+        test: prepared Kitty bundle retains opaque direct bytes and shares exact aliases
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard failed registrations separate retirement from return value
+      - file: howl-app/src/clipboard.zig
+        test: clipboard publication failures distinguish authority capacity and malformed offers
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard supersession revokes prepared data without changing focus or replaying a provider
@@ -12714,8 +12714,8 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory reset and dead owner retire outstanding provider results
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard inventory copies only complete bounded metadata and filters provider identity
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard inventory admits complete owned metadata or rejects without a partial name
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_01:
@@ -12803,7 +12803,7 @@ specifications:
         test: selected clipboard broker refuses malformed replacement and retires the prior grant
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O
+        test: clipboard worker preserves ordered replies and revokes consent on focus loss
         relation: protocol-family
       - file: howl-app/src/terminal.zig
         test: selected clipboard worker observes PTY hangup while consent blocks further reads
@@ -12811,14 +12811,14 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard owner deadline survives expired main queries and unrelated worker turns
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard callback retains moved binary aliases through replacement and cleanup
+      - file: howl-app/src/clipboard.zig
+        test: prepared Kitty bundle retains opaque direct bytes and shares exact aliases
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard failed registrations separate retirement from return value
+      - file: howl-app/src/clipboard.zig
+        test: clipboard publication failures distinguish authority capacity and malformed offers
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard preflight failure leaves old offer and new caller data intact
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker reset and retired provider outcomes cannot authorize a successor
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard supersession revokes prepared data without changing focus or replaying a provider
@@ -12899,7 +12899,7 @@ specifications:
         test: clipboard broker expires pending and prepared writes before provider admission
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O
+        test: clipboard worker preserves ordered replies and revokes consent on focus loss
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard owner deadline survives expired main queries and unrelated worker turns
@@ -13031,7 +13031,7 @@ specifications:
         test: selected clipboard broker refuses malformed replacement and retires the prior grant
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O
+        test: clipboard worker preserves ordered replies and revokes consent on focus loss
         relation: protocol-family
       - file: howl-app/src/terminal.zig
         test: selected clipboard worker observes PTY hangup while consent blocks further reads
@@ -13127,8 +13127,8 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard callback retains moved binary aliases through replacement and cleanup
+      - file: howl-app/src/clipboard.zig
+        test: prepared Kitty bundle retains opaque direct bytes and shares exact aliases
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_03:
@@ -13271,8 +13271,8 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory pressure retries the snapshot without another provider call and revokes before admission
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard inventory copies only complete bounded metadata and filters provider identity
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard inventory admits complete owned metadata or rejects without a partial name
         relation: protocol-family
       - file: howl-app/src/consequences.zig
         test: selected inventory retries reply allocation without repeating provider access
@@ -13370,7 +13370,7 @@ specifications:
         test: selected clipboard broker refuses malformed replacement and retires the prior grant
         relation: protocol-family
       - file: howl-app/src/main.zig
-        test: selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O
+        test: clipboard worker preserves ordered replies and revokes consent on focus loss
         relation: protocol-family
       - file: howl-app/src/terminal.zig
         test: selected clipboard worker observes PTY hangup while consent blocks further reads
@@ -13378,14 +13378,14 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard owner deadline survives expired main queries and unrelated worker turns
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard callback retains moved binary aliases through replacement and cleanup
+      - file: howl-app/src/clipboard.zig
+        test: prepared Kitty bundle retains opaque direct bytes and shares exact aliases
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard failed registrations separate retirement from return value
+      - file: howl-app/src/clipboard.zig
+        test: clipboard publication failures distinguish authority capacity and malformed offers
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard preflight failure leaves old offer and new caller data intact
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker reset and retired provider outcomes cannot authorize a successor
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard supersession revokes prepared data without changing focus or replaying a provider
@@ -13885,7 +13885,7 @@ specifications:
         test: transparent colour metadata retains explicit alpha and host fallback without dimming opaque output
         relation: protocol-family
       - file: howl-app/src/canvas.zig
-        test: configured selection colors paint real background and readable clipped glyph ink
+        test: Wattle independent pixels prove depth order selection ink cursor and clipped pane
         relation: protocol-family
       evidence:
         howl_qualification_20261127_colour_01:
@@ -25385,8 +25385,8 @@ specifications:
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty period inventory reply admits all three packets atomically or retains the exact request
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard inventory copies only complete bounded metadata and filters provider identity
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard inventory admits complete owned metadata or rejects without a partial name
         relation: protocol-family
       evidence:
         howl_qualification_20261127_kitty_clipboard_02:
@@ -25504,8 +25504,8 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory reset and dead owner retire outstanding provider results
         relation: protocol-family
-      - file: howl-app/src/native_clipboard.zig
-        test: native clipboard inventory copies only complete bounded metadata and filters provider identity
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard inventory admits complete owned metadata or rejects without a partial name
         relation: protocol-family
       - file: howl-app/src/consequences.zig
         test: selected inventory retries reply allocation without repeating provider access
@@ -34227,7 +34227,7 @@ specifications:
         test: ECMA tiny and sized enclosure geometry stays bounded through history
         relation: protocol-family
       - file: howl-app/src/canvas.zig
-        test: ECMA enclosures and Mintty script ink have distinct bounded SDL pixels
+        test: ECMA enclosures and Mintty script ink have distinct bounded pixels
         relation: protocol-family
     - id: private-vertical-align
       section: Tips / Text attributes
@@ -41766,7 +41766,7 @@ reconciliation:
       test: all canonical Kitty image identities publish with exact bindings and immutable held cuts
       relation: protocol-family
     - file: howl-app/src/canvas.zig
-      test: Canvas draws all canonical image slots and retires high identities across cuts
+      test: Wattle full canonical image inventory retires stale high identities without disturbing atlas
       relation: protocol-family
     verified_subset: Bank-local placement and number identity, ancestry, virtual projection, retirement, quota, crop,
       cursor and layer behavior have named proofs. The per-clause closing review records remaining geometry and integration
@@ -42753,7 +42753,7 @@ reconciliation:
     - howl-vt/src/terminal.zig:abandonKittyClipboardWrite
     tests:
     - file: howl-app/src/main.zig
-      test: selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O
+      test: clipboard worker preserves ordered replies and revokes consent on focus loss
       relation: protocol-family
     - file: howl-app/src/terminal.zig
       test: selected clipboard worker observes PTY hangup while consent blocks further reads
@@ -42823,14 +42823,14 @@ reconciliation:
     - howl-app/src/main.zig:App
     - howl-app/src/clipboard_broker.zig:Broker
     tests:
-    - file: howl-app/src/native_clipboard.zig
-      test: native clipboard callback retains moved binary aliases through replacement and cleanup
+    - file: howl-app/src/clipboard.zig
+      test: prepared Kitty bundle retains opaque direct bytes and shares exact aliases
       relation: protocol-family
-    - file: howl-app/src/native_clipboard.zig
-      test: native clipboard failed registrations separate retirement from return value
+    - file: howl-app/src/clipboard.zig
+      test: clipboard publication failures distinguish authority capacity and malformed offers
       relation: protocol-family
-    - file: howl-app/src/native_clipboard.zig
-      test: native clipboard preflight failure leaves old offer and new caller data intact
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard broker reset and retired provider outcomes cannot authorize a successor
       relation: protocol-family
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard supersession revokes prepared data without changing focus or replaying a provider
@@ -42918,8 +42918,8 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard inventory reset and dead owner retire outstanding provider results
       relation: protocol-family
-    - file: howl-app/src/native_clipboard.zig
-      test: native clipboard inventory copies only complete bounded metadata and filters provider identity
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard inventory admits complete owned metadata or rejects without a partial name
       relation: protocol-family
     - file: howl-app/src/consequences.zig
       test: selected inventory retries reply allocation without repeating provider access

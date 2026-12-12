@@ -265,12 +265,12 @@ for path in tracked:
         require(dependency != (root / "howl-app").resolve(),
                 f"{path}: reusable module depends on host {relative}")
 
-for path, pattern, directory in (
-    ("howl-app/src/main.zig", r'const version = "([^"]+)";', "howl-app"),
-):
-    match = re.search(pattern, Path(path).read_text())
-    require(match is not None and match.group(1) == package_version(directory),
-            f"{path}: advertised version differs from owning package")
+# The app test runs the real executable against this same package version.
+app_build = Path("howl-app/build.zig").read_text()
+require('const version = @import("build.zig.zon").version;' in app_build and
+        'options.addOption([]const u8, "version", version);' in app_build and
+        'identity.expectStdErrEqual("Howl " ++ version ++' in app_build,
+        "howl-app: --version must be checked against the owning manifest")
 require(f'version: {snapshot["version"]}' in Path("project_version_scope.yml").read_text().splitlines(),
         "project_version_scope.yml: workspace snapshot version mismatch")
 PYSNAPSHOT

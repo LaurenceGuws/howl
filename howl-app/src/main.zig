@@ -1,2736 +1,2482 @@
-//! Owns the local SDL window, pane layout, input routing and terminal workers.
+//! Howl on Wattle Window with CPU or Vulkan compute panes.
+//! Workspace, chrome, terminal input and gestures remain app-owned.
 const std = @import("std");
-const c = @import("desktop");
-const vt = @import("howl_vt");
-const commands = @import("howl_vt_output_commands");
-const limits = @import("howl_vt_output_limits");
-const font_owner = @import("fonts.zig");
-const terminal = @import("terminal.zig");
-const sdl_wake = @import("sdl_wake.zig");
-const canvas = @import("canvas.zig");
-const terminal_cursor = @import("cursor.zig");
-const chrome = @import("chrome.zig");
-const layout = @import("layout.zig");
-const keybindings = @import("keybindings.zig");
-const input = @import("input.zig");
-const sdl_input = @import("sdl_input.zig");
-const pointer = @import("pointer.zig");
-const composition = @import("composition.zig");
-const config = @import("config.zig");
+const api = @import("wattle_window");
+const W = api.Window;
+const render = @import("wattle_render");
+const ui = @import("wattle_ui");
+const options = @import("app_options");
+// Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
+const compute = !@import("builtin").is_test and options.compute;
+const gpu = if (compute) @import("wattle_render_vulkan_frame") else struct {};
+const Renderer = if (compute) gpu.Renderer else render.Renderer;
+const DrawingCanvas = if (compute) gpu.Canvas else render.Canvas;
+const Painter = ui.PainterFor(Renderer, DrawingCanvas);
+const icons = @import("wattle_icons");
+const Catalog = icons.Catalog(&.{ .lucide_x, .lucide_minus, .lucide_plus, .lucide_chevron_right, .lucide_ellipsis, .lucide_search, .lucide_chevron_up, .lucide_chevron_down, .lucide_pencil });
+const workspace = @import("workspace.zig");
+const fields = @import("field_policy.zig");
+const field_view = @import("field_presentation.zig");
 const widgets = @import("widgets.zig");
-const tab_title = @import("tab_title.zig");
-const host_status = @import("program_status.zig");
-const clipboard_broker = @import("clipboard_broker.zig");
-const native_clipboard = @import("native_clipboard.zig");
-const status_toast = @import("status_toast.zig");
 const settings = @import("settings.zig");
-const pages = @import("settings_pages.zig");
+const font_chooser = @import("font_chooser.zig");
 const settings_input = @import("settings_input.zig");
 const settings_paint = @import("settings_paint.zig");
-const discovery = @import("discovery.zig");
 const picker = @import("picker.zig");
-const palette_limit = picker.limit;
-const appearance = @import("appearance.zig");
-const color_config = @import("colors.zig");
-const font_chooser = @import("font_chooser.zig");
-const selection = @import("selection.zig");
+const ime = @import("ime.zig");
+const selection_clipboard = @import("clipboard.zig");
+const clipboard_broker = @import("clipboard_broker.zig");
+const clipboard_ui = @import("clipboard_ui.zig");
 const find = @import("find.zig");
-const scrollbar = @import("scrollbar.zig");
+const terminal = @import("terminal.zig");
+const VT = @import("howl_vt").Terminal;
+const gestures = @import("workspace_pointer.zig");
+const canvas = @import("canvas.zig");
+const config = @import("config.zig");
 const desktop = @import("desktop.zig");
-const drawing = @import("pixels.zig");
-const icons = @import("icons.zig");
+const fonts_module = @import("fonts.zig");
+const wake = @import("host_wake.zig");
+const key = @import("keyboard.zig");
+const mouse = @import("axis.zig");
+const bindings_module = @import("keybindings.zig");
+const pointer = @import("pointer.zig");
+const chrome = @import("chrome.zig");
+const layout = @import("layout.zig");
+const scrollbar = @import("scrollbar.zig");
+const policy = @import("pane_paint.zig");
+const toast = @import("status_toast.zig");
+const host_status = @import("program_status.zig");
+const Color = @import("howl_vt_output_commands").Color;
 const allocator = std.heap.smp_allocator;
-const version = "0.1.9-dev";
-const tab_limit = workspace.tab_limit;
-const workspace = @import("workspace.zig");
-const Types = workspace.Types(canvas.Canvas);
-const GraphicsFailure = Types.GraphicsFailure;
-const CreationError = workspace.CreationError;
-const Pane = Types.Pane;
-const Tab = Types.Tab;
-const RenameEditor = Types.RenameEditor;
-const Palette = picker.Picker;
-const FindEditor = workspace.FindEditor;
-const Gestures = @import("workspace_pointer.zig").ForHost(App, Pane);
-const Drag = @import("workspace_pointer.zig").Drag;
-const PointerCapture = Gestures.PointerCapture;
-const ScrollDrag = Gestures.ScrollDrag;
-const SelectionDrag = Gestures.SelectionDrag;
-const SelectionHit = workspace.SelectionHit;
-const SettingsHeaderAction = pages.SettingsHeaderAction;
-const settings_header_height = pages.settings_header_height;
-const settings_nav_top = pages.settings_nav_top;
-const settings_card_padding = pages.settings_card_padding;
-const Header = @import("header_paint.zig").ForColor(c.SDL_Color);
-const HeaderLabel = @import("header_paint.zig").HeaderLabel;
-const HeaderPicture = Header.Picture;
-test "top-right OSC 7501 toast leaves tab labels unchanged" {
-    const plain: host_status.Summary = .{ .state = .working, .progress = 32, .count = 1 };
-    var status = plain;
-    @memcpy(status.app[0..3], "zig");
-    status.app_len = 3;
-    const view = status_toast.fromStatus(status, .{}, "", 0).?;
-    try std.testing.expectEqualStrings("⣾ 32% - zig", view.text());
-    const geometry = status_toast.geometry(900, 650, chrome.height, 120, .top_right).?;
-    try std.testing.expect(geometry.x > 700);
-    try std.testing.expect(geometry.y >= chrome.height);
-    var label: HeaderLabel = .{};
-    label.set("SHELL");
-    try std.testing.expectEqualStrings("SHELL", label.text());
+const linux = std.os.linux;
+const Palette = @import("app_palette.zig");
+const Header = @import("header_paint.zig");
+const HeaderIcon = Header.Icon;
+/// Pane storage specialized for the selected renderer.
+pub const PaneCanvas = canvas.CanvasFor(Renderer, DrawingCanvas);
+const Pane = workspace.Pane;
+const Gestures = gestures.ForHost(App, Pane);
+const ms = std.time.ns_per_ms;
+
+fn rgb(c: Color) render.Rgb {
+    return .{ .red = c.r, .green = c.g, .blue = c.b };
+}
+fn physical(r: layout.Rect, s: f32) render.FractionalRect {
+    return .{ .x = @as(f64, r.x) * s, .y = @as(f64, r.y) * s, .width = @as(f64, r.width) * s, .height = @as(f64, r.height) * s };
+}
+fn clip(r: layout.Rect, s: f32) render.Rect {
+    const p = physical(r, s);
+    const x = @floor(p.x);
+    const y = @floor(p.y);
+    return .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(0, @ceil(p.x + p.width) - x)), .height = @intFromFloat(@max(0, @ceil(p.y + p.height) - y)) };
+}
+fn target(bytes: []u8, w: u32, h: u32, stride: usize) !render.Target {
+    return render.Target.init(bytes, .{ .width_px = w, .height_px = h, .stride_bytes = stride, .max_bytes = bytes.len });
 }
 
-test "tab chip labels remain only terminal or manual titles, never status" {
-    var label: HeaderLabel = .{};
-    label.set("AUTOMATIC");
-    try std.testing.expectEqualStrings("AUTOMATIC", label.text());
-    label.set("MANUAL");
-    try std.testing.expectEqualStrings("MANUAL", label.text());
-    var full: [1024]u8 = @splat('x');
-    @memcpy(full[1021..1024], "界");
-    label.set(&full);
-    try std.testing.expectEqual(@as(usize, 1024), label.text().len);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(label.text()));
+// The same configured path recipe as the terminal and UI.
+fn painter(renderer: *Renderer, fonts: *const fonts_module.Fonts, scale: f32) !*Painter {
+    var fallbacks: [5][]const u8 = undefined;
+    var count: usize = 0;
+    for (fonts.paths[4..]) |path| {
+        if (path.len == 0) continue;
+        fallbacks[count] = path;
+        count += 1;
+    }
+    return Painter.initPath(allocator, renderer, .{ .font_size = @intFromFloat(@max(1, @round(15 * scale))), .primary = fonts.paths[0], .fallbacks = fallbacks[0..count] });
 }
-
+/// Frame-local chrome painter over the selected renderer.
+pub const Chrome = struct {
+    app: *App,
+    canvas: DrawingCanvas,
+    painter: *Painter,
+    scale: f32,
+    /// Paint shared chrome fill at physical density.
+    pub fn fill(self: Chrome, r: layout.Rect, c: Color) !void {
+        try self.canvas.fillFractionalRect(physical(r, self.scale), rgb(c));
+    }
+    fn dividerStroke(self: Chrome, divider: layout.Divider, thickness: f32, color: Color) !void {
+        const r = layout.dividerStroke(divider.rect, divider.axis, thickness, .{ self.scale, self.scale });
+        try self.canvas.fillFractionalRect(.{ .x = r.x, .y = r.y, .width = r.w, .height = r.h }, rgb(color));
+    }
+    /// Paint shared rounded chrome at physical density.
+    pub fn rounded(self: Chrome, r: layout.Rect, c: Color, radius: f32) !void {
+        try self.canvas.roundedRect(physical(r, self.scale), .{ .radius = @as(f64, radius) * self.scale, .color = rgb(c) });
+    }
+    /// Borrow retained text within the exact clipped label.
+    pub fn label(self: Chrome, bytes: []const u8, r: layout.Rect, x: f32, c: Color, density: f32) !void {
+        if (bytes.len == 0 or r.width <= 0 or r.height <= 0) return;
+        std.debug.assert(density == self.scale);
+        const bounds = clip(r, self.scale);
+        const child = try self.canvas.child(bounds);
+        if (child.clip == null) return;
+        const y = r.y + @max(0, (r.height - 18) / 2);
+        try self.painter.draw(child, bytes, rgb(c), x * self.scale - @as(f32, @floatFromInt(bounds.x)), y * self.scale - @as(f32, @floatFromInt(bounds.y)));
+    }
+    /// Draw the common square menu border.
+    pub fn outline(self: Chrome, rect: layout.Rect, color: Color) !void {
+        try self.canvas.roundedRect(physical(rect, self.scale), .{ .radius = 0, .stroke = self.scale, .color = rgb(color) });
+    }
+    /// Borrow the current retained label painter.
+    pub fn menuLabel(self: Chrome, bytes: []const u8, rect: layout.Rect, x: f32, color: Color) !void {
+        try self.label(bytes, rect, x, color, self.scale);
+    }
+    /// The exact same retained field painter as Rename and Find.
+    pub fn field(self: Chrome, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
+        try self.app.drawField(self, rect, edit, bytes, placeholder, active);
+    }
+    /// Draw a label in the active application palette.
+    pub fn plainLabel(self: Chrome, bytes: []const u8, rect: layout.Rect, x: f32) !void {
+        try self.menuLabel(bytes, rect, x, (try self.app.uiPalette()).text);
+    }
+    /// Draw one free-standing title in root coordinates.
+    pub fn text(self: Chrome, bytes: []const u8, x: f32, y: f32) !void {
+        try self.painter.draw(self.canvas, bytes, rgb((try self.app.uiPalette()).text), x * self.scale, y * self.scale);
+    }
+    /// Restrict this frame-local root view to the document viewport.
+    pub fn setClip(self: *Chrome, rect: layout.Rect) !void {
+        self.clearClip();
+        self.canvas.clip = (try self.canvas.child(clip(rect, self.scale))).clip;
+    }
+    /// Restore root clipping, never extend beyond the frame bounds.
+    pub fn clearClip(self: *Chrome) void {
+        self.canvas.clip = self.canvas.bounds;
+    }
+    /// Paint the same retained field with the document's chosen chrome style.
+    pub fn fieldStyled(self: Chrome, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool, round_corners: bool) !void {
+        try self.app.drawFieldStyled(self, rect, edit, bytes, placeholder, active, round_corners);
+    }
+    /// Paint shared list highlight policy in the selected renderer.
+    pub fn listRow(self: Chrome, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
+        try picker.drawListRow(self.app, self, rect, selected, hovered, focused);
+    }
+    /// Paint shared list scrollbar policy.
+    pub fn listScroll(self: Chrome, rows: widgets.Rows, first: usize, count: usize) !void {
+        try picker.drawListScroll(self.app, self, rows, first, count);
+    }
+    /// Sample the shared icon vocabulary from Wattle's selected catalog.
+    pub fn icon(self: Chrome, name: HeaderIcon, r: layout.Rect, c: Color) !void {
+        const asset: icons.Name = switch (name) {
+            .x => .lucide_x,
+            .minus => .lucide_minus,
+            .plus => .lucide_plus,
+            .chevron_right => .lucide_chevron_right,
+            .ellipsis => .lucide_ellipsis,
+            .search => .lucide_search,
+            .chevron_up => .lucide_chevron_up,
+            .chevron_down => .lucide_chevron_down,
+            .pencil => .lucide_pencil,
+        };
+        const side = @min(r.width, r.height);
+        if (side <= 0) return;
+        const square: layout.Rect = .{ .x = r.x + (r.width - side) / 2, .y = r.y + (r.height - side) / 2, .width = side, .height = side };
+        const desired = side * self.scale;
+        var size = icons.sizes[0];
+        for (icons.sizes[1..]) |candidate| if (@abs(@as(f32, @floatFromInt(candidate)) - desired) < @abs(@as(f32, @floatFromInt(size)) - desired)) {
+            size = candidate;
+        };
+        const sample: render.Sample = .{ .destination = physical(square, self.scale), .filter = .linear };
+        if (comptime compute) {
+            const index = std.mem.indexOfScalar(icons.Name, Catalog.included, asset) orelse return error.NotIncluded;
+            const density = std.mem.indexOfScalar(u16, &icons.sizes, size) orelse return error.UnsupportedSize;
+            const slot = &self.app.icon_textures[index][density];
+            if (slot.* == null) slot.* = try self.app.renderer.createTexture(try Catalog.view(asset, size));
+            try self.canvas.drawTextureMask(slot.*.?, sample, rgb(c));
+        } else try self.canvas.drawMask(try Catalog.view(asset, size), sample, rgb(c));
+    }
+};
 const HeaderCache = struct {
-    texture: ?*c.SDL_Texture = null,
-    width: c_int = 0,
-    height: c_int = 0,
-    picture: ?HeaderPicture = null,
-
+    pixels: []u8 = &.{},
+    width: u32 = 0,
+    height: u32 = 0,
+    picture: ?Header.Picture = null,
     fn deinit(self: *HeaderCache) void {
-        if (self.texture) |texture| c.SDL_DestroyTexture(texture);
+        allocator.free(self.pixels);
         self.* = .{};
     }
+    fn prepare(self: *HeaderCache, app: *App) !void {
+        if (comptime compute) return; // Direct chrome; no raster header upload.
+        if (app.headerHeight() == 0) {
+            self.deinit();
+            return;
+        }
+        const picture = try Header.capture(app);
+        if (self.picture) |*previous| if (previous.eql(&picture)) return;
+        const w: u32 = @intFromFloat(@ceil(picture.width * picture.scale));
+        const h: u32 = @intFromFloat(@ceil(chrome.height * picture.scale));
+        const bytes = @as(usize, w) * h * 4;
+        if (bytes > 2 * 1024 * 1024) {
+            self.deinit();
+            return;
+        }
+        if (self.pixels.len != bytes) self.pixels = try allocator.realloc(self.pixels, bytes);
+        self.picture = null;
+        const drawing = try app.renderer.begin(try target(self.pixels, w, h, @as(usize, w) * 4), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact synchronous frame remains owned until end.
+        errdefer drawing.abort() catch unreachable;
+        try drawing.clear(rgb(picture.colors.title));
+        try Header.draw(Chrome{ .app = app, .canvas = try drawing.canvas(), .painter = app.ui_painter, .scale = app.scale }, &picture);
+        try drawing.end();
+        self.width = w;
+        self.height = h;
+        self.picture = picture;
+    }
+    fn draw(self: *const HeaderCache, app: *App, sink: Chrome) !void {
+        if (app.headerHeight() == 0) return;
+        if (comptime !compute) {
+            if (self.picture != null) {
+                const view = try render.PixelView.init(self.pixels, .{ .extent = .{ .width = self.width, .height = self.height }, .stride_bytes = @as(usize, self.width) * 4, .max_bytes = self.pixels.len, .format = .xrgb8888 });
+                try sink.canvas.drawImage(view, .{ .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.width), .height = @floatFromInt(self.height) }, .filter = .nearest });
+                return;
+            }
+        }
+        const picture = try Header.capture(app);
+        try Header.draw(sink, &picture);
+    }
 };
-// Main owns provider selection and actual clipboard effects. No provider
-// receives a mutable VT. Other host backends can select the same contract.
-const ClipboardHost = struct {
-    broker: *clipboard_broker.Broker,
-    provider: union(enum) {
-        native: *native_clipboard.Provider,
-        synthetic: *const fn (*vt.Terminal.KittyWriteData) vt.Terminal.KittyWriteStatus,
-    },
 
-    fn inventory(self: ClipboardHost) clipboard_broker.InventoryResult {
-        return switch (self.provider) {
-            .native => |provider| provider.inventory(),
-            .synthetic => .unavailable,
+// Complete painted editor context. The wire receipt borrows only this
+// copied snapshot during synchronous publication, never a mutable draft.
+const FieldContext = struct {
+    epoch: u64,
+    worker: ?u64 = null,
+    surrounding: ime.Surrounding,
+    rectangle: api.ime.Rectangle,
+    cause: @FieldType(api.ime.Context, "cause"),
+
+    fn wire(self: *const FieldContext) api.ime.Context {
+        return .{
+            .surrounding = self.surrounding.wire(),
+            .content = if (self.worker != null) .{ .hint = .{}, .purpose = .terminal } else null,
+            .rectangle = self.rectangle,
+            .cause = self.cause,
         };
     }
 
-    fn publish(self: ClipboardHost, data: *vt.Terminal.KittyWriteData) vt.Terminal.KittyWriteStatus {
-        return switch (self.provider) {
-            .native => |provider| provider.publish(data),
-            .synthetic => |provider| provider(data),
+    fn rectangleAt(rect: render.FractionalRect, scale: f32, width: f32, height: f32) api.ime.Rectangle {
+        const x = std.math.clamp(@round(rect.x / scale), 0, @max(0, width - 1));
+        const y = std.math.clamp(@round(rect.y / scale), 0, @max(0, height - 1));
+        return .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(1, @min(width - x, @round(rect.width / scale)))), .height = @intFromFloat(@max(1, @min(height - y, @round(rect.height / scale)))) };
+    }
+
+    fn capture(epoch: u64, bytes: []const u8, edit: widgets.Text, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) !FieldContext {
+        return .{
+            .epoch = epoch,
+            .surrounding = try ime.Surrounding.capture(bytes, edit),
+            .rectangle = rectangleAt(rect, scale, width, height),
+            .cause = cause,
+        };
+    }
+
+    fn captureTerminal(epoch: u64, worker: u64, rect: render.FractionalRect, scale: f32, width: f32, height: f32, cause: @FieldType(api.ime.Context, "cause")) FieldContext {
+        return .{
+            .epoch = epoch,
+            .worker = worker,
+            // No terminal-owned surrounding text or edit offsets.
+            .surrounding = .{ .source_len = 0, .cursor = 0, .anchor = 0 },
+            .rectangle = rectangleAt(rect, scale, width, height),
+            .cause = cause,
         };
     }
 };
-const clipboard_ui = @import("clipboard_ui.zig");
-const ClipboardConsent = clipboard_ui.Consent;
-const ClipboardPress = clipboard_ui.Press;
 
-/// Direct SDL host for terminal panes, Settings state and desktop lifecycle.
+fn innerField(rect: layout.Rect) layout.Rect {
+    return .{ .x = rect.x + 7, .y = rect.y + 3, .width = @max(1, rect.width - 14), .height = @max(1, rect.height - 6) };
+}
+
+/// Actual Local workspace with selected Window and renderer owners.
 pub const App = struct {
     init: std.process.Init,
     configuration: *config.Config,
-    fonts: *font_owner.Fonts,
-    window: *c.SDL_Window,
-    renderer: *c.SDL_Renderer,
-    header_cache: HeaderCache = .{},
-    ui_fonts: *@import("sdl_fonts.zig").TextFonts,
-    geometry: *canvas.Geometry,
-    wake_event: u32,
-    window_visibility: c.SDL_WindowFlags = 0,
-    visibility_retry_pending: bool = false,
-    scale: f32,
-    workspace: Types.State = .{},
-    keyboard: input.Keyboard(c.SDL_SCANCODE_COUNT) = .{},
-    preedit: composition.Composition = .{},
-    input_timestamp: u64 = 0,
-    capture: ?PointerCapture = null,
-    wheel: pointer.WheelOwner(Pane) = .{},
-    selecting: ?SelectionDrag = null,
-    scrolling: ?ScrollDrag = null,
-    selection_tick: u64 = 0,
-    bindings: keybindings.Bindings,
-    palette: ?Palette = null,
-    rename_editor: ?RenameEditor = null,
-    settings_editor: ?settings.Editor = null,
-    settings_draft: ?config.Config = null,
-    settings_scroll_offset: f32 = 0,
-    settings_scroll_grab: ?f32 = null,
-    chooser: ?*font_chooser.Chooser = null,
-    chooser_preview_base: ?config.Config = null,
-    chooser_sample: ?struct { key: font_chooser.SampleKey, font: *c.TTF_Font } = null,
-    drag: Drag = .none,
-    chrome_pressed: chrome.Button = .none,
-    hover_point: ?struct { x: f32, y: f32 } = null,
-    pointer_buttons: u32 = 0,
-    hover_divider: ?layout.Drag = null,
-    color_drag: ?u8 = null,
-    cursors: [4]?*c.SDL_Cursor = @splat(null),
-    cursor_shape: ?usize = null,
-    cursor_deadline: ?u64 = null,
-    consume_left_release: bool = false,
-    focused: bool = false,
-    clipboard_host: ?ClipboardHost = null,
-    clipboard_input_prompt: ?clipboard_broker.Ticket = null,
-    clipboard_displayed: ?ClipboardConsent = null,
-    clipboard_displayed_ns: u64 = 0,
-    clipboard_press: ?ClipboardPress = null,
-    clipboard_consume_release: bool = false,
+    fonts: *fonts_module.Fonts,
+    display: *W.Display,
+    window: *W.Surface,
+    renderer: *Renderer,
+    ui_painter: *Painter,
+    wake_fd: std.posix.fd_t,
+    bindings: bindings_module.Bindings,
     width: f32 = 1000,
     height: f32 = 650,
-    notice: [256]u8 = @splat(0),
+    scale: f32 = 1,
+    now: u64 = 0,
+    workspace: workspace.State = .{},
+    keyboard: key.Keyboard = .{},
+    adapter: key.Adapter = .{},
+    axes: mouse.AxisFrame = .{},
+    pending_sync: bool = false,
+    sync_covers_modifier: bool = false,
+    focused: bool = false,
+    visibility_retry_pending: bool = false,
+    rename_editor: ?workspace.RenameEditor = null,
+    palette: ?picker.Picker = null,
+    settings_editor: ?settings.Editor = null,
+    settings_draft: ?config.Config = null,
+    chooser: ?*font_chooser.Chooser = null,
+    chooser_preview_base: ?config.Config = null,
+    chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *Painter } = null,
+    clipboard: ?selection_clipboard.Clipboard = null,
+    primary: ?selection_clipboard.Primary = null,
+    drop_choice: ?DropChoice = null,
+    clipboard_trigger: ?W.DataTrigger = null,
+    osc52_trigger: ?W.DataTrigger = null,
+    broker: ?*clipboard_broker.Broker = null,
+    clipboard_known: bool = false,
+    clipboard_selection: ?selection_clipboard.Offer = null,
+    clipboard_input_prompt: ?clipboard_broker.Ticket = null,
+    clipboard_displayed: ?clipboard_ui.Consent = null,
+    clipboard_press: ?clipboard_ui.Press = null,
+    clipboard_consume_release: bool = false,
+    clipboard_painted: ?clipboard_ui.Consent = null,
+    clipboard_candidate: ?clipboard_ui.Consent = null,
+    clipboard_configures: u64 = 0,
+    clipboard_scale: u32 = 0,
+    clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger } = null,
+    settings_scroll_offset: f32 = 0,
+    settings_scroll_grab: ?f32 = null,
+    color_drag: ?u8 = null,
+    field_workspace: ?*field_view.Workspace = null,
+    field_used: bool = false,
+    field_epoch: u64 = 1,
+    preedit: field_view.Preedit = .{},
+    painted_context: ?FieldContext = null,
+    published_context: ?FieldContext = null,
+    ime_field: ?struct { field: api.ime.Field, epoch: u64, worker: ?u64 = null } = null,
+    context_cause: @FieldType(api.ime.Context, "cause") = .other,
+
+    capture: ?Gestures.PointerCapture = null,
+    wheel: pointer.WheelOwner(Pane) = .{},
+    selecting: ?Gestures.SelectionDrag = null,
+    scrolling: ?Gestures.ScrollDrag = null,
+    selection_tick: u64 = 0,
+    drag: gestures.Drag = .none,
+    chrome_pressed: chrome.Button = .none,
+    hover_point: ?struct { x: f32, y: f32 } = null,
+    hover_divider: ?layout.Drag = null,
+    consume_left_release: bool = false,
+    window_grab: bool = false,
+    cursor_deadline: ?u64 = null,
+    notice: [256]u8 = undefined,
     notice_len: usize = 0,
     notice_until: u64 = 0,
-    // UI-only transient lifetime and Braille refresh, never PTY state.
+    toast_animated: bool = false,
     toast_owner: ?u16 = null,
     toast_last_summary: host_status.Summary = .{},
     toast_done_until: u64 = 0,
-    toast_animated: bool = false,
-
-    /// Read the incumbent host's monotonic gesture clock.
-    pub fn nowNs(_: *App) u64 {
-        return c.SDL_GetTicksNS();
+    header: HeaderCache = .{},
+    icon_textures: if (compute) [Catalog.included.len][icons.sizes.len]?render.Texture else void = if (compute) @splat(@splat(null)) else {},
+    /// Borrow the current active tab.
+    pub const tab = workspace.tab;
+    /// Borrow the current active pane.
+    pub const pane = workspace.pane;
+    /// Return the persisted header visibility policy.
+    pub const headerHeight = workspace.headerHeight;
+    /// Resolve the exact logical pane layout region.
+    pub const terminalBody = workspace.terminalBody;
+    /// Map a pointer through the currently held terminal lattice.
+    pub const pointerLocation = Gestures.pointerLocation;
+    /// Selected retained pane resource owner.
+    pub fn makeCanvas(self: *App) PaneCanvas {
+        return PaneCanvas.init(allocator, self.renderer, 64 * 1024 * 1024);
     }
-    /// Shared app gesture or accepted-lattice operation.
-    pub const continueCapture = Gestures.continueCapture;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const pointerBodyDown = Gestures.pointerBodyDown;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const pointerBodyUp = Gestures.pointerBodyUp;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const moveGesture = Gestures.moveGesture;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const terminalMotion = Gestures.terminalMotion;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const wheelTerminal = Gestures.wheelTerminal;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const cancelPaneDrag = Gestures.cancelPaneDrag;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const resizePane = Gestures.resizePane;
-    const Work = workspace.ForHost(@This(), Types);
-    const Fields = @import("field_policy.zig").ForHost(@This(), Types);
-    const Menus = picker.ForHost(@This());
-    /// Shared picker policy.
-    pub const menuProfileCount = Menus.menuProfileCount;
-    /// Shared picker policy.
-    pub const menuProfile = Menus.menuProfile;
-    /// Shared picker policy.
-    pub const choosePalette = Menus.choosePalette;
-    /// Shared picker policy.
-    pub const paletteRows = Menus.paletteRows;
-    /// Shared picker policy.
-    pub const paletteRect = Menus.paletteRect;
-    /// Shared picker policy.
-    pub const paletteField = Menus.paletteField;
-    /// Shared picker policy.
-    pub const paletteFilterRect = Menus.paletteFilterRect;
-    /// Shared picker policy.
-    pub const paletteStart = Menus.paletteStart;
-    /// Shared picker policy.
-    pub const paletteList = Menus.paletteList;
-    /// Shared picker policy.
-    pub const paletteRow = Menus.paletteRow;
-    /// Shared picker policy.
-    pub const paletteHover = Menus.paletteHover;
-    /// Shared picker policy.
-    pub const clearPalette = Menus.clearPalette;
-    /// Shared picker policy.
-    pub const closePalette = Menus.closePalette;
-    /// Shared picker policy.
-    pub const paletteNavigate = Menus.paletteNavigate;
-    /// Shared picker policy.
-    pub const paletteReconcile = Menus.paletteReconcile;
-    /// Shared picker policy.
-    pub const paletteScroll = Menus.paletteScroll;
-    /// Shared picker policy.
-    pub const paletteClick = Menus.paletteClick;
-    const drawPickerListScroll = Menus.drawListScroll;
-    const drawPickerListRow = Menus.drawListRow;
+    /// Compare deadlines in the exact worker clock domain.
+    pub fn clipboardNow(self: *const App) u64 {
+        return @intCast(std.Io.Clock.awake.now(self.init.io).toNanoseconds());
+    }
+    /// Metadata only; never fetch a clipboard payload on child request.
+    pub fn clipboardInventory(self: *App) clipboard_broker.InventoryResult {
+        const clipboard = if (self.clipboard) |*value| value else return .unavailable;
+        return clipboard.inventory();
+    }
+    /// Publish using only the real release ticket of this exact consent.
+    pub fn clipboardPublish(self: *App, ticket: clipboard_broker.Ticket, data: *VT.KittyWriteData) VT.KittyWriteStatus {
+        const clipboard = if (self.clipboard) |*value| value else return .ENOSYS;
+        const approved = self.clipboard_approval orelse return .EPERM;
+        if (!std.meta.eql(approved.ticket, ticket)) return .EPERM;
+        return clipboard.publishKitty(approved.trigger, data);
+    }
+    /// Record the real, already delivered approval release occurrence.
+    pub fn admitClipboardApproval(self: *App, ticket: clipboard_broker.Ticket) bool {
+        const trigger = self.clipboard_trigger orelse return false;
+        self.display.input.checkDataTrigger(.clipboard, trigger) catch return false;
+        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger };
+        return true;
+    }
+    /// Retire transport authority independently of the broker's copied payload.
+    pub fn retireClipboardApproval(self: *App) void {
+        self.clipboard_approval = null;
+        self.osc52_trigger = null;
+        if (self.broker) |broker| broker.setWriteTicket(0);
+    }
+    /// Clear unarmed paint receipts and modal input without spinning idle.
+    pub fn retireClipboardPresentation(self: *App) void {
+        const had_prompt = self.clipboard_input_prompt != null or self.clipboard_painted != null or self.clipboard_candidate != null;
+        self.clipboard_painted = null;
+        self.clipboard_candidate = null;
+        if (had_prompt) {
+            self.keyboard.retireOverlay();
+            self.display.input.cancelActiveRepeat();
+            self.window.invalidate();
+        }
+    }
+    /// Yield all current terminal input to the exact consent occurrence.
+    pub fn retireClipboardInput(self: *App) !void {
+        self.retireFieldPresentation();
+        Gestures.cancelPaneDrag(self);
+        self.chrome_pressed = .none;
+        self.window_grab = false;
+        self.wheel.reset();
+        self.axes = .{};
+        try Gestures.finishPointer(self);
+        self.display.input.cancelActiveRepeat();
+        try self.keyboard.releaseTerminal();
+        self.window.invalidate();
+    }
+    const setClipboardFocus = clipboard_ui.setClipboardFocus;
+    const clipboardSuperseded = clipboard_ui.clipboardSuperseded;
 
-    /// Rename takes precedence over the incumbent's other overlay owners.
-    pub fn closeOtherEditors(self: *App) !void {
-        if (self.chooser != null) try self.chooserCancel();
-        self.clearPalette();
-        self.closeSettings();
+    fn observeClipboard(self: *App) void {
+        const clipboard = if (self.clipboard) |*value| value else return;
+        const selected = clipboard.selection() catch {
+            if (self.clipboard_known) self.clipboardSuperseded();
+            self.clipboard_known = false;
+            self.clipboard_selection = null;
+            self.setClipboardFocus(null);
+            return;
+        };
+        if (self.clipboard_known and !std.meta.eql(selected, self.clipboard_selection)) self.clipboardSuperseded();
+        self.clipboard_known = true;
+        self.clipboard_selection = selected;
     }
 
-    /// SDL's existing cancellation is performed by gain/loseKeyboard.
-    pub fn retireFieldPresentation(_: *App) void {}
+    fn clipboardGeometryCurrent(self: *const App) bool {
+        return self.window.configures == self.clipboard_configures and self.window.scale == self.clipboard_scale;
+    }
 
-    /// Execute the shared workspace action; false delegates a host effect.
-    pub const dispatchCommon = Work.dispatchCommon;
+    // A committed draw is not itself input authority. Wait for its frame
+    // callback and drain earlier input before arming the visible prompt.
+    fn armClipboardConsent(self: *App) void {
+        const candidate = self.clipboard_candidate orelse return;
+        if (!self.clipboardGeometryCurrent()) {
+            self.clipboard_displayed = null;
+            self.clipboard_press = null;
+            self.retireClipboardPresentation();
+            return;
+        }
+        if (self.window.callback != null or self.display.input.hasFor(self.window.surface)) return;
+        const prompt = clipboard_ui.prompt(self) orelse return;
+        if (!std.meta.eql(candidate.ticket, prompt.ticket) or !self.focused) return;
+        // Includes any un-delivered input tickets still in a framed queue.
+        self.display.input.revokeDataTrigger();
+        self.clipboard_displayed = candidate;
+        self.clipboard_candidate = null;
+    }
 
-    /// Retiring backend-specific gesture state before pane destruction.
-    pub fn retirePane(self: *App, value: *Pane) void {
-        if (self.scrolling) |dragging| if (dragging.pane == value) self.cancelDrag();
-        if (self.selecting) |dragging| if (dragging.pane == value) self.cancelDrag();
-        if (self.capture) |held| if (held.target == value) {
-            self.finishPointer() catch |failure| self.report(failure);
+    fn clipboardPointer(self: *App, event: api.input.Event) bool {
+        const prompt = clipboard_ui.prompt(self);
+        if (prompt) |value| clipboard_ui.admitPrompt(self, value);
+        switch (event.value) {
+            .pointer_enter => return false,
+            .pointer_leave => {
+                self.clipboard_press = null;
+                return false;
+            },
+            .button => |b| {
+                if (mouse.button(b.code) != .left) {
+                    self.clipboard_press = null;
+                    return prompt != null;
+                }
+                const x = mouse.logical(b.at.x);
+                const y = mouse.logical(b.at.y);
+                var fresh = self.clipboardGeometryCurrent();
+                if (self.clipboard_trigger) |trigger| {
+                    self.display.input.checkDataTrigger(.clipboard, trigger) catch {
+                        fresh = false;
+                    };
+                } else fresh = false;
+                if (b.pressed) return clipboard_ui.press(self, x, y, fresh);
+                return clipboard_ui.release(self, x, y, fresh);
+            },
+            .motion => |e| {
+                if (prompt == null) return false;
+                self.hover_point = .{ .x = mouse.logical(e.at.x), .y = mouse.logical(e.at.y) };
+                return true;
+            },
+            else => return prompt != null,
+        }
+    }
+    /// Stage the retained painter using the same candidate font recipe.
+    pub const ConfigurationPainter = *Painter;
+    /// Acquire the new painter before any worker or persisted state changes.
+    pub fn stageConfigurationPainter(self: *App, fonts: *const fonts_module.Fonts) !ConfigurationPainter {
+        return painter(self.renderer, fonts, self.scale);
+    }
+    /// Retire old visual caches only after the shared transaction commits.
+    pub fn adoptConfigurationPainter(self: *App, replacement: ConfigurationPainter) void {
+        self.retireWorkspace();
+        self.retireFieldPresentation();
+        self.ui_painter.deinit();
+        self.ui_painter = replacement;
+        self.header.deinit();
+    }
+
+    /// Resolve the actual saved palette.
+    pub fn uiPalette(self: *const App) !Palette.Palette {
+        return Palette.resolve(self.configuration.value.app_theme, self.configuration.value.app_colors);
+    }
+
+    /// Retire logical gestures and key holds before the pane dies.
+    pub fn retirePane(self: *App, p: *Pane) void {
+        if (self.capture) |held| if (held.target == p) {
+            Gestures.finishPointer(self) catch |failure| self.report(failure);
             self.capture = null;
         };
-        if (self.wheel.target == value) self.wheel.reset();
-        if (value.owner) |owner| self.keyboard.forget(owner);
-    }
-
-    /// Select the incumbent canvas without changing workspace policy.
-    pub fn makeCanvas(_: *App) canvas.Canvas {
-        return canvas.Canvas.init(allocator);
-    }
-
-    /// Borrow the existing SDL event wake target.
-    pub fn notification(self: *App) @import("host_wake.zig").Notification {
-        return sdl_wake.notification(self.wake_event);
-    }
-
-    /// The selected clipboard broker, if admitted by the desktop host.
-    pub fn clipboardBroker(self: *App) ?*clipboard_broker.Broker {
-        return if (self.clipboard_host) |host| host.broker else null;
-    }
-
-    /// Observed incumbent visibility, not a predicted window state.
-    pub fn windowVisible(self: *const App) bool {
-        return self.window_visibility == 0;
-    }
-
-    const InputUI = settings_input.ForHost(@This());
-    const ClipboardUI = clipboard_ui.ForHost(@This());
-    const ChooserUI = font_chooser.ForHost(@This());
-    const PaintUI = settings_paint.ForHost(@This());
-    /// Concrete color and drawing sink used by the shared Settings document.
-    pub const SettingsColor = c.SDL_Color;
-    /// The incumbent renderer remains a concrete sink, not a second document.
-    pub const SettingsSink = HeaderSink;
-    /// Paint the shared Settings document in the incumbent frame.
-    pub fn drawSettings(self: *App) !void {
-        var sink: SettingsSink = .{ .app = self };
-        try PaintUI.drawSettings(self, &sink);
-    }
-
-    fn deinit(self: *App) void {
-        self.discardSettings();
-        self.header_cache.deinit();
-        if (!c.SDL_SetCursor(c.SDL_GetDefaultCursor())) self.report(error.SDL);
-        for (self.cursors) |cursor| if (cursor) |owned| c.SDL_DestroyCursor(owned);
-        if (self.chooser != null) ChooserUI.releaseChooser(self);
-        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| self.destroyTab(value.?);
-    }
-    /// Borrow the current active tab.
-    pub const tab = Work.tab;
-    /// Borrow the current active pane.
-    pub const pane = Work.pane;
-    /// Check pointer hover against one exact painted control rectangle.
-    pub fn isHovered(self: *const App, rect: layout.Rect) bool {
-        return if (self.hover_point) |point| rect.contains(point.x, point.y) else false;
-    }
-    /// Resolve the shared caption geometry.
-    pub const headerTabs = Work.headerTabs;
-    /// Height of the visible or hidden native tab header.
-    pub const headerHeight = Work.headerHeight;
-    /// Resolve the exact logical pane layout region.
-    pub const terminalBody = Work.terminalBody;
-    /// Stage a bounded, transient notice for the host overlay.
-    pub fn setNotice(self: *App, message: []const u8) void {
-        self.notice_len = @min(message.len, self.notice.len);
-        @memcpy(self.notice[0..self.notice_len], message[0..self.notice_len]);
-        self.notice_until = c.SDL_GetTicks() +| 5000;
-    }
-    /// Expire the current notice on the host clock.
-    pub fn expireNotice(self: *App, now: u64) void {
-        if (now >= self.notice_until) self.notice_len = 0;
-    }
-    fn waitTimeout(self: *const App, now: u64) ?c_int {
-        const scrolling = self.selecting != null and self.selecting.?.edge != 0;
-        var timeout: ?u64 = if (scrolling) 50 else null;
-        if (self.notice_len != 0) timeout = @min(timeout orelse std.math.maxInt(c_int), @max(1, self.notice_until -| now));
-        if (self.toast_animated) timeout = @min(timeout orelse std.math.maxInt(c_int), status_toast.frame_ms - now % status_toast.frame_ms);
-        if (self.toast_done_until != 0) timeout = @min(timeout orelse std.math.maxInt(c_int), @max(1, self.toast_done_until -| now));
-        if (self.cursor_deadline) |deadline| timeout = @min(timeout orelse std.math.maxInt(c_int), @max(1, deadline -| now));
-        return if (timeout) |value| @intCast(@min(value, std.math.maxInt(c_int))) else null;
-    }
-    const toastState = Work.toastState;
-
-    // One non-interactive overlay for user notices and program progress.
-    // This draws after panes without reserving rows or touching the header
-    // texture cache, so status changes cannot redraw tab-chip titles.
-    fn drawToast(self: *App, now: u64) !void {
-        const view = self.toastState(now) orelse return;
-        const text_width = try self.textWidth(view.text());
-        const rect = status_toast.geometry(
-            self.width,
-            self.height,
-            self.headerHeight(),
-            text_width,
-            self.configuration.value.status_toast_position,
-        ) orelse return;
-        const colors = try self.uiPalette();
-        const surface = switch (view.kind) {
-            .failed => appearance.closeHover(colors.title),
-            .blocked => appearance.hover(colors.title),
-            .notice, .running, .done => colors.title,
+        if (self.selecting) |held| if (held.pane == p) {
+            self.selecting = null;
         };
-        // Follow the same four-pixel corners as the tab chips and Settings
-        // cards. The prior 12px pill looked foreign to the chrome theme.
-        const radius = chrome.Geometry.chip_radius;
-        try drawing.fillRounded(self.renderer, rect, colors.border, radius);
-        const inner: layout.Rect = .{
-            .x = rect.x + 1,
-            .y = rect.y + 1,
-            .width = @max(0, rect.width - 2),
-            .height = @max(0, rect.height - 2),
+        if (self.scrolling) |held| if (held.pane == p) {
+            self.scrolling = null;
         };
-        try drawing.fillRounded(self.renderer, inner, surface, radius - 1);
-        const label: layout.Rect = .{
-            .x = inner.x + 12,
-            .y = inner.y,
-            .width = @max(0, inner.width - 24),
-            .height = inner.height,
-        };
-        if (label.width > 0)
-            try self.clippedTextColor(view.text(), label, label.x, colors.text);
+        if (self.wheel.target == p) self.wheel.reset();
+        if (p.owner) |owner| {
+            if (self.ime_field) |held| {
+                if (held.epoch == self.field_epoch and held.worker == owner.occurrenceIdentity()) self.retireFieldPresentation();
+            }
+            self.keyboard.forget(owner);
+        }
     }
-
-    /// Report a nonfatal application error as a visible notice.
-    // zig-audit: acknowledge anytype
-    // reason: The UI formats exact inferred error sets from distinct owned operations; it neither erases nor returns their error authority.
-    pub fn report(self: *App, failure: anytype) void {
-        self.setNotice(if (std.mem.eql(u8, @errorName(failure), "InvalidFontFaces")) "Font styles need matching terminal metrics" else @errorName(failure));
-    }
-    /// Resolve a recipe font size against the saved default.
-    pub const profileFont = Work.profileFont;
-    /// Resolve the saved startup recipe.
-    pub const startup = Work.startup;
-    /// Borrow the existing shared Text store and cursor stroke policy.
-    pub const presentationConfig = Work.presentationConfig;
-    /// Create the complete selected terminal worker with the original profile policy.
-    pub const launch = Work.launch;
-    /// Create one owned pane or retain its explicit creation failure.
-    pub const createPane = Work.createPane;
-    /// Retire backend gestures, frame, worker, recipe and pane.
-    pub const destroyPane = Work.destroyPane;
-    /// Retire all owned panes and the tab recipe.
-    pub const destroyTab = Work.destroyTab;
-    /// Discard text preedit before changing the active input owner.
-    pub fn cancelComposition(self: *App) void {
-        self.preedit.cancel(self.input_timestamp);
-        if (!c.SDL_ClearComposition(self.window)) self.report(error.SDLComposition);
-    }
-    /// Retire the prior logical keyboard owner and its focus.
+    /// Retire the old logical input owner.
     pub fn loseKeyboard(self: *App) !void {
         self.setClipboardFocus(null);
+        const was_overlay = self.overlay();
+        self.settings_scroll_grab = null;
+        self.color_drag = null;
+        self.retireFieldPresentation();
+        self.keyboard.retireOverlay();
         self.cursor_deadline = null;
         if (self.workspace.tab_count != 0) {
             self.pane().blink.reset();
             self.pane().motion.reset();
         }
-        self.hover_divider = null;
-        self.setPointer(null) catch |failure| self.report(failure);
-        self.cancelDrag();
-        self.cancelComposition();
-        try self.finishPointer();
+        try Gestures.finishPointer(self);
         self.wheel.reset();
+        Gestures.cancelPaneDrag(self);
+        self.display.input.cancelActiveRepeat();
         try self.keyboard.releaseTerminal();
-        if (self.workspace.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
+        if (self.workspace.tab_count == 0 or !self.focused or was_overlay) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
         if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .out } });
     }
-    /// Publish focus to the newly active terminal owner.
+    /// Route actual focus only when a terminal owns input.
     pub fn gainKeyboard(self: *App) !void {
-        self.syncClipboardFocus();
-        self.cancelComposition();
-        if (self.workspace.tab_count == 0 or !self.focused or (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null)) return;
+        clipboard_ui.syncClipboardFocus(self);
+        if (self.workspace.tab_count == 0 or !self.focused or self.overlay()) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
         if (status.failure == null and !status.closed) try owner.submit(.{ .input = .{ .focus = .in } });
     }
-    /// Observe tab, zoom and host visibility together.
-    pub const panePotentiallyVisible = Work.panePotentiallyVisible;
 
-    /// Apply existing visible-worker projection policy.
-    pub const syncVisible = Work.syncVisible;
-    /// Change tab with exact keyboard and visibility retirement.
-    pub const selectTab = Work.selectTab;
-    /// Admit a new tab and initial pane before changing active state.
-    pub const createTab = Work.createTab;
-    /// Retire the active tab; closing the last ends the app.
-    pub const closeTab = Work.closeTab;
-    /// Commit the candidate split only after its pane is admitted.
-    pub const split = Work.split;
-    /// Close one pane, or its entire final tab.
-    pub const closePane = Work.closePane;
-    /// Change active pane without retargeting a held key.
-    pub const focusPane = Work.focusPane;
-    /// Reorder the exact active tab identity.
-    pub const moveTab = Work.moveTab;
-    /// Open the selected incumbent command or profile menu.
-    pub fn openPalette(self: *App, profile: bool) !void {
-        try self.finishRename(false);
-        if (self.settings_editor != null) self.closeSettings();
-        if (self.palette) |current| {
-            if (current.profile == profile) {
-                return self.closePalette();
-            }
+    /// Rename takes precedence over the other modal owner.
+    pub fn closeOtherEditors(self: *App) !void {
+        if (self.chooser != null) try font_chooser.chooserCancel(self);
+        picker.clearPalette(self);
+        if (self.settings_editor != null) settings_input.closeSettings(self);
+    }
+
+    /// Check hover against the exact shared control geometry.
+    pub fn isHovered(self: *const App, rect: layout.Rect) bool {
+        return if (self.hover_point) |point| rect.contains(point.x, point.y) else false;
+    }
+
+    /// Immediately retire logical provider authority. The exact wire
+    /// field is disabled after draining already queued provider facts.
+    pub fn retireFieldPresentation(self: *App) void {
+        self.cancelClipboardRead();
+        std.debug.assert(self.field_epoch != std.math.maxInt(u64));
+        self.field_epoch += 1;
+        self.cancelComposition();
+        self.published_context = null;
+        self.context_cause = .other;
+    }
+
+    /// Clear transient field composition, not committed bytes.
+    pub fn cancelComposition(self: *App) void {
+        self.preedit.clear();
+        self.painted_context = null;
+    }
+
+    fn overlay(self: *const App) bool {
+        return self.workspace.tab_count != 0 and
+            (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.chooser != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
+    }
+
+    fn localFieldChange(self: *App) void {
+        self.cancelClipboardRead();
+        if (self.preedit.len != 0) self.retireFieldPresentation() else self.cancelComposition();
+        self.context_cause = .other;
+        self.window.invalidate();
+    }
+
+    fn fieldWorkspace(self: *App) !*field_view.Workspace {
+        if (self.field_workspace == null) self.field_workspace = try field_view.Workspace.create(allocator);
+        return self.field_workspace.?;
+    }
+
+    fn retireWorkspace(self: *App) void {
+        if (self.field_workspace) |value| {
+            value.destroy();
+            self.ui_painter.releaseVisualScratch();
         }
+        self.field_workspace = null;
+    }
+
+    /// Open or toggle the actual application menu.
+    pub fn openPalette(self: *App, profile: bool) !void {
+        if (self.chooser != null) return error.FontChooserActive;
+        if (self.palette) |current| if (current.profile == profile) return picker.closePalette(self);
         try self.loseKeyboard();
-        self.clearPalette();
+        fields.clearRename(self);
+        if (self.settings_editor != null) settings_input.closeSettings(self);
         self.palette = .{ .profile = profile };
     }
-    /// Recover the actual worker or its presentation from the saved recipe.
-    pub const recover = Work.recover;
-    /// Check contextual availability of an application action.
-    pub const actionEnabled = Work.actionEnabled;
-    /// Check contextual availability of a typed shortcut target.
-    pub const targetEnabled = Work.targetEnabled;
-    /// Dispatch the exact shared command registry target.
-    pub fn dispatch(self: *App, target: keybindings.Target) !void {
-        if (self.chooser != null) return error.FontChooserActive;
-        if (!self.targetEnabled(target)) return;
-        self.notice_len = 0;
-        if (!(target == .action and target.action == .rename_tab)) try self.finishRename(false);
-        if (self.settings_editor != null and !(target == .action and target.action == .open_settings)) {
-            self.closeSettings();
-            try self.gainKeyboard();
-        }
-        if (self.palette != null and !(target == .action and
-            (target.action == .open_command_palette or target.action == .open_profile_menu)))
-        {
-            try self.closePalette();
-        }
-        if (try self.dispatchCommon(target)) return;
-        switch (target) {
-            .action => |action| switch (action) {
-                .rename_tab => try self.beginRename(),
-                .new_window => try self.newWindow(),
-                .toggle_fullscreen => {
-                    if (!c.SDL_SetWindowFullscreen(self.window, c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_FULLSCREEN == 0)) return error.SDL;
-                },
-                .open_command_palette => try self.openPalette(false),
-                .open_profile_menu => try self.openPalette(true),
-                .open_settings => try self.toggleSettings(),
-                else => return error.UnexpectedHostAction,
-            },
-            .paste_clipboard => {
-                const text = c.SDL_GetClipboardText() orelse return error.SDL;
-                defer c.SDL_free(text);
-                if (self.pane().finder != null) try self.findAppend(std.mem.span(text)) else try self.pane().submit(.{ .input = .{ .paste = std.mem.span(text) } });
-            },
-            .toggle_find => try self.toggleFind(),
-            .copy_selection => {
-                const bytes = try (try self.pane().requireOwner()).copySelection(allocator, 1024 * 1024);
-                defer allocator.free(bytes);
-                try self.copyClipboard(bytes);
-            },
-            else => return error.UnexpectedHostAction,
-        }
-    }
-    /// Resolve the physical resize extent of a controlled visible pane.
-    pub const surfaceFor = Work.surfaceFor;
-    /// Apply one transactional worker font reconfiguration.
-    pub const configureFont = Work.configureFont;
-    fn displayScale(self: *App) void {
-        const next = c.SDL_GetWindowDisplayScale(self.window);
-        if (next == self.scale) return;
-        if (!std.math.isFinite(next) or next <= 0 or next > 8) {
-            self.report(error.DisplayScale);
-            return;
-        }
-        self.scale = next;
-        self.ui_fonts.setSize(15 * next) catch |failure| self.report(failure);
-        for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |value| {
-            const status = value.snapshot();
-            if (value.owner == null or status.failure != null or status.closed) continue;
-            self.configureFont(value, value.font_size, true) catch |failure| self.report(failure);
-        };
-    }
-    /// Resolve the staged or live Settings palette for all host chrome.
-    pub fn uiPalette(self: *const App) error{ InvalidTheme, InvalidColor }!appearance.Palette {
-        return appearance.resolve(self.configuration.value.app_theme, self.configuration.value.app_colors);
-    }
-    /// Shared configuration persistence.
-    pub const applyConfiguration = Work.applyConfiguration;
-    /// Persist a candidate through the shared worker transaction.
-    pub const applyConfigurationAt = Work.applyConfigurationAt;
-    /// Shared configuration preview transaction.
-    pub const updateConfiguration = Work.updateConfiguration;
+    /// Read the open draft or live settings when no draft exists.
+    pub const settingsConfiguration = settings_input.settingsConfiguration;
 
-    /// Concrete incumbent painter staged before the shared worker transaction.
-    pub const ConfigurationPainter = @import("sdl_fonts.zig").TextFonts;
-    /// Open the replacement SDL faces without retiring the current painter.
-    pub fn stageConfigurationPainter(self: *App, fonts: *const font_owner.Fonts) !ConfigurationPainter {
-        return ConfigurationPainter.open(allocator, fonts, 15 * self.scale);
-    }
-    /// Adopt only after the shared transaction has committed.
-    pub fn adoptConfigurationPainter(self: *App, owned: ConfigurationPainter) void {
-        self.ui_fonts.deinit();
-        self.ui_fonts.* = owned;
-        self.header_cache.picture = null;
-    }
-    /// Shared Settings transaction and modal policy.
-    pub const toggleSettings = InputUI.toggleSettings;
-    /// Shared Settings transaction and modal policy.
-    pub const settingsConfiguration = InputUI.settingsConfiguration;
-    /// Shared Settings transaction and modal policy.
-    pub const discardSettings = InputUI.discardSettings;
-    /// Shared Settings transaction and modal policy.
-    pub const closeSettings = InputUI.closeSettings;
-    /// Shared Settings transaction and modal policy.
-    pub const settingsCancel = InputUI.settingsCancel;
-    /// Shared Settings transaction and modal policy.
-    pub const settingsSave = InputUI.settingsSave;
-    /// Shared Settings transaction and modal policy.
-    pub const settingsSaveAt = InputUI.settingsSaveAt;
-    /// Shared Settings transaction and modal policy.
-    pub const profileInUse = InputUI.profileInUse;
-    /// Shared Settings transaction and modal policy.
-    pub const changeSetting = InputUI.changeSetting;
-
-    /// Retire incumbent Settings composition at a logical field boundary.
+    /// Retire logical input ownership on a Settings field transition.
     pub fn settingsFieldBoundary(self: *App) void {
-        self.cancelComposition();
+        self.retireFieldPresentation();
         self.keyboard.retireOverlay();
+        self.display.input.cancelActiveRepeat();
     }
-    /// Shared font chooser policy.
-    pub const openFontChooser = ChooserUI.openFontChooser;
-    /// Shared font chooser policy.
-    pub const chooserApply = ChooserUI.chooserApply;
-    /// Shared font chooser policy.
-    pub const chooserRestore = ChooserUI.chooserRestore;
-    /// Shared font chooser policy.
-    pub const chooserCancel = ChooserUI.chooserCancel;
-    /// Shared font chooser policy.
-    pub const chooserField = ChooserUI.chooserField;
-    /// Shared font chooser policy.
-    pub const chooserList = ChooserUI.chooserList;
-    /// Shared font chooser policy.
-    pub const chooserRows = ChooserUI.chooserRows;
-    /// Shared font chooser policy.
-    pub const chooserVisible = ChooserUI.chooserVisible;
-    /// Shared font chooser policy.
-    pub const chooserStart = ChooserUI.chooserStart;
-    /// Shared font chooser policy.
-    pub const chooserClick = ChooserUI.chooserClick;
-    fn chooserKey(self: *App, event_value: c.SDL_KeyboardEvent) !void {
-        try ChooserUI.chooserKey(self, sdl_input.shortcutKey(event_value.key), sdl_input.semanticModifiers(event_value.mod), null);
-    }
-    /// Retire exactly one incumbent sample face.
+    /// Retire the exact selected-face painter and its retained glyph resources.
     pub fn retireChooserSample(self: *App) void {
-        if (self.chooser_sample) |sample| c.TTF_CloseFont(sample.font);
+        if (self.chooser_sample) |sample| sample.painter.deinit();
         self.chooser_sample = null;
     }
-    /// Render the selected face alone using the incumbent sample painter.
-    pub fn drawChooserSample(self: *App, sink: *SettingsSink, ink: layout.Rect) !void {
+    /// Paint the selected face independently of the live UI font and terminal recipe.
+    pub fn drawChooserSample(self: *App, sink: *Chrome, ink: layout.Rect) !void {
         const chooser = self.chooser.?;
         const identity = try chooser.sampleKey(self.scale);
         if (self.chooser_sample == null or !std.meta.eql(self.chooser_sample.?.key, identity)) {
             self.retireChooserSample();
-            const path = try allocator.dupeSentinel(u8, try chooser.selectedPath(), 0);
-            defer allocator.free(path);
-            const font = c.TTF_OpenFont(path, 18 * self.scale) orelse return error.TTF;
-            self.chooser_sample = .{ .key = identity, .font = font };
+            const sample = try Painter.initPath(allocator, self.renderer, .{ .font_size = @intFromFloat(@max(1, @round(18 * self.scale))), .primary = try chooser.selectedPath() });
+            self.chooser_sample = .{ .key = identity, .painter = sample };
         }
-        try sink.setClip(ink);
-        defer sink.clearClip();
+        const region = clip(ink, self.scale);
+        const child = try sink.canvas.child(region);
+        const colors = try self.uiPalette();
+        const origin_x = ink.x * self.scale - @as(f32, @floatFromInt(region.x));
         for (font_chooser.sample_lines, 0..) |line, number| {
             const y = ink.y + 8 + @as(f32, @floatFromInt(number)) * 26;
             if (y >= ink.y + ink.height) break;
-            try self.drawTextFont(self.chooser_sample.?.font, line, ink.x, y);
+            try self.chooser_sample.?.painter.draw(child, line, rgb(colors.text), origin_x, y * self.scale - @as(f32, @floatFromInt(region.y)));
         }
-    }
-    fn drawChooser(self: *App) !void {
-        var sink: SettingsSink = .{ .app = self };
-        try ChooserUI.drawChooser(self, &sink);
-    }
-    /// Open the shared tab-title editor.
-    pub const beginRename = Fields.beginRename;
-    /// Retire the shared title editor.
-    pub const clearRename = Fields.clearRename;
-    /// Commit or cancel the exact live tab-title draft.
-    pub const finishRename = Fields.finishRename;
-    /// Resolve shared title editor geometry.
-    pub const renameField = Fields.renameField;
-    fn renameKey(self: *App, key: c.SDL_KeyboardEvent) !void {
-        if (key.key == c.SDLK_ESCAPE) return self.finishRename(false);
-        if (key.key == c.SDLK_RETURN) return self.finishRename(true);
-        const editor = &self.rename_editor.?;
-        if (try self.textKey(&editor.edit, &editor.bytes, &editor.len, key)) self.cancelComposition();
-    }
-    fn renameClick(self: *App, x: f32, clicks: u8, extend: bool) !void {
-        const rect = try self.renameField();
-        const editor = &self.rename_editor.?;
-        if (clicks >= 2) {
-            try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
-        } else {
-            const point = x - rect.x - 7 + editor.edit.scroll;
-            var offset: usize = 0;
-            var left: f32 = 0;
-            while (offset < editor.len) {
-                const next = try @import("wattle_ui_grapheme_editor").adjacent(editor.bytes[0..editor.len], offset, .next);
-                const right = try self.textWidth(editor.bytes[0..next]);
-                if (point < (left + right) / 2) break;
-                offset = next;
-                left = right;
-            }
-            try editor.edit.editor.jump(editor.bytes[0..editor.len], offset, extend);
-        }
-        self.cancelComposition();
-        self.consume_left_release = true;
     }
 
-    /// Apply UTF-8 keyboard edits to a caller-owned bounded text buffer.
-    pub fn textKey(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, event_value: c.SDL_KeyboardEvent) !bool {
-        return self.settingsTextKey(edit, buffer, len, sdl_input.shortcutKey(event_value.key), sdl_input.semanticModifiers(event_value.mod), null);
+    /// Delegate the admitted URI to the ordinary desktop handler.
+    pub fn launchHyperlink(self: *App, bytes: []const u8) !void {
+        try desktop.openUri(self.init.io, bytes);
     }
-    /// Selected SDL edit and clipboard effects for neutral Settings input.
-    pub fn settingsTextKey(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, key: ?keybindings.Key, mods: vt.Terminal.InputModifier, _: ?[]const u8) !bool {
-        switch (@import("field_policy.zig").keyEdit(edit, buffer, len, key, mods) catch |failure| return failure) {
-            .ignored, .navigated => return false,
-            .select_all => {
-                self.keyboard.suppress_text = true;
-                return false;
+    /// Record a bounded visible notice.
+    pub fn setNotice(self: *App, message: []const u8) void {
+        self.notice_len = @min(message.len, self.notice.len);
+        @memcpy(self.notice[0..self.notice_len], message[0..self.notice_len]);
+        self.notice_until = self.now / ms +| 5000;
+        self.window.invalidate();
+    }
+    /// Expire on the same clock as cursor and status.
+    pub fn expireNotice(self: *App, now: u64) void {
+        if (now >= self.notice_until) self.notice_len = 0;
+    }
+    /// Report the precise nonfatal host error.
+    // zig-audit: acknowledge anytype
+    // reason: Distinct owner errors retain their exact inferred error sets.
+    pub fn report(self: *App, failure: anytype) void {
+        std.log.warn("Howl Wattle: {s}", .{@errorName(failure)});
+        self.setNotice(if (std.mem.eql(u8, @errorName(failure), "InvalidFontFaces")) "Font styles need matching terminal metrics" else @errorName(failure));
+    }
+
+    /// Dispatch the exact common command registry target.
+    pub fn dispatch(self: *App, action: bindings_module.Target) !void {
+        if (self.chooser != null) return error.FontChooserActive;
+        if (!workspace.targetEnabled(self, action)) return;
+        if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation();
+        self.notice_len = 0;
+        if (!(action == .action and action.action == .rename_tab)) try fields.finishRename(self, false);
+        if (self.settings_editor != null and !(action == .action and action.action == .open_settings)) {
+            settings_input.closeSettings(self);
+            try self.gainKeyboard();
+        }
+        if (self.palette != null and !(action == .action and
+            (action.action == .open_command_palette or action.action == .open_profile_menu))) try picker.closePalette(self);
+        if (try workspace.dispatchCommon(self, action)) return;
+        switch (action) {
+            .action => |a| switch (a) {
+                .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
+                .new_window => try desktop.newWindow(self.init.io),
+                .rename_tab => try fields.beginRename(self),
+                .open_command_palette => try self.openPalette(false),
+                .open_profile_menu => try self.openPalette(true),
+                .open_settings => try settings_input.toggleSettings(self),
+                else => return error.OverlayUnavailable,
             },
-            .changed => return true,
-            .copy, .cut => {
-                const action = if (key != null and key.? == .ascii and key.?.ascii == 'x') @import("field_policy.zig").KeyEdit.cut else .copy;
-                self.keyboard.suppress_text = true;
-                if (try edit.editor.selected(buffer[0..len.*])) |range| {
-                    try self.copyClipboard(buffer[range.start..range.end]);
-                    if (action == .cut) {
-                        try edit.erase(buffer, len, false);
-                        return true;
-                    }
-                }
-                return false;
+            .paste_clipboard => try self.beginClipboardPaste(),
+            .copy_selection => {
+                const bytes = try (try self.pane().requireOwner()).copySelection(allocator, selection_clipboard.copy_limit);
+                defer allocator.free(bytes);
+                try self.copyClipboard(bytes);
             },
-            .paste => {
-                self.keyboard.suppress_text = true;
-                const text = c.SDL_GetClipboardText() orelse return error.SDL;
-                defer c.SDL_free(text);
-                try edit.insert(buffer, len, std.mem.span(text));
-                return true;
-            },
+            .toggle_find => try fields.toggleFind(self),
+            else => return error.ActionUnavailable,
         }
     }
-    /// Translate one actual incumbent keyboard event into shared Settings policy.
-    pub fn settingsKey(self: *App, event_value: c.SDL_KeyboardEvent) !void {
-        return InputUI.settingsKey(self, sdl_input.shortcutKey(event_value.key), sdl_input.semanticModifiers(event_value.mod), null);
+    fn clipboardDestination(self: *App) ?selection_clipboard.Destination {
+        if (!self.focused or !self.workspace.running or self.workspace.tab_count == 0 or self.window.closed) return null;
+        const owner = self.pane().owner orelse return null;
+        const status = owner.snapshot();
+        if (status.closed or status.child_exit != null or status.failure != null) return null;
+        if (self.chooser) |chooser| {
+            if (chooser.button != null) return null;
+        } else if (self.settings_editor != null and self.settingsFieldOwner() == .none) return null;
+        return .{ .worker = owner.occurrenceIdentity(), .epoch = self.field_epoch, .field = self.overlay() };
     }
-    /// Paint an editable text field using the shared UI style.
-    pub fn drawField(self: *App, rect: layout.Rect, edit: *widgets.Text, text: []const u8, placeholder: []const u8, active: bool) !void {
-        return self.drawFieldStyled(rect, edit, text, placeholder, active, false);
+
+    const DropTarget = struct {
+        destination: selection_clipboard.Destination,
+        configures: u64,
+        scale: u32,
+    };
+    const DropChoice = struct {
+        id: selection_clipboard.DragId,
+        target: ?DropTarget,
+        format: ?selection_clipboard.DropFormat,
+    };
+
+    fn dropPane(self: *App, x_256: i32, y_256: i32) ?*Pane {
+        if (!self.workspace.running or self.window.closed or self.workspace.tab_count == 0 or
+            self.overlay() or clipboard_ui.prompt(self) != null or self.capture != null or
+            self.selecting != null or self.scrolling != null or self.drag != .none or self.window_grab) return null;
+        const logical = self.window.logical orelse return null;
+        if (self.width != @as(f32, @floatFromInt(logical.width)) or self.height != @as(f32, @floatFromInt(logical.height)) or
+            self.scale != @as(f32, @floatFromInt(self.window.scale)) / 120) return null;
+        const x = @as(f32, @floatFromInt(x_256)) / 256;
+        const y = @as(f32, @floatFromInt(y_256)) / 256;
+        const slot = Gestures.pointerPane(self, x, y) orelse return null;
+        const p = self.tab().panes[slot] orelse return null;
+        const owner = p.owner orelse return null;
+        const status = owner.snapshot();
+        if (status.closed or status.child_exit != null or status.failure != null or p.finder != null or p.graphics_failure != null) return null;
+        if (self.pointerLocation(p, x, y, false) == null) return null;
+        return p;
     }
-    /// Paint a text field with explicit rounded or square styling.
-    pub fn drawFieldStyled(self: *App, rect: layout.Rect, edit: *widgets.Text, text: []const u8, placeholder: []const u8, active: bool, rounded: bool) !void {
-        const colors = try self.uiPalette();
-        if (rounded) {
-            try drawing.fillRounded(self.renderer, rect, if (active) colors.accent else colors.border, chrome.Geometry.chip_radius);
-            try drawing.fillRounded(self.renderer, .{ .x = rect.x + 1, .y = rect.y + 1, .width = @max(1, rect.width - 2), .height = @max(1, rect.height - 2) }, colors.panel, chrome.Geometry.chip_radius - 1);
-        } else {
-            try fill(self.renderer, rect, colors.panel);
-            try outline(self.renderer, rect, if (active) colors.accent else colors.border);
-        }
-        const inner: layout.Rect = .{ .x = rect.x + 7, .y = rect.y + 3, .width = @max(1, rect.width - 14), .height = @max(1, rect.height - 6) };
-        try edit.editor.validate(text);
-        const caret = try self.textWidth(text[0..edit.editor.cursor]);
-        const scroll = edit.reveal(caret, try self.textWidth(text), inner.width - 2);
-        try setClip(self.renderer, inner);
-        defer clearClip(self.renderer);
-        const origin = inner.x - scroll;
-        const ink_y = rect.y + 6;
-        try self.drawTextTint(self.ui_fonts.faces[0], if (text.len == 0) placeholder else text, origin, ink_y, if (text.len == 0) colors.muted else colors.text, self.scale);
-        if (active) if (try edit.editor.selected(text)) |range| {
-            const left = origin + try self.textWidth(text[0..range.start]);
-            const right = origin + try self.textWidth(text[0..range.end]);
-            const highlight = widgets.intersection(inner, .{ .x = left, .y = inner.y, .width = right - left, .height = inner.height });
-            if (highlight) |area| {
-                const selected = appearance.selection(colors);
-                try fill(self.renderer, area, selected.background);
-                try setClip(self.renderer, area);
-                try self.drawTextTint(self.ui_fonts.faces[0], text, origin, ink_y, selected.foreground, self.scale);
-                try setClip(self.renderer, inner);
-            }
+
+    fn dropTarget(self: *App, x_256: i32, y_256: i32) ?DropTarget {
+        const p = self.dropPane(x_256, y_256) orelse return null;
+        return .{
+            .destination = .{ .worker = p.owner.?.occurrenceIdentity(), .epoch = self.field_epoch, .field = false },
+            .configures = self.window.configures,
+            .scale = self.window.scale,
         };
-        if (active and self.focused and self.preedit.len == 0) try fill(self.renderer, .{ .x = inner.x + caret - scroll, .y = rect.y + 6, .width = 1, .height = @min(18, inner.height) }, colors.accent);
     }
 
-    /// Paint the shared search or chooser list scrollbar.
-    pub fn drawListScroll(self: *App, rows: widgets.Rows, first: usize, count: usize) !void {
-        try self.drawPickerListScroll(HeaderSink{ .app = self }, rows, first, count);
-    }
-    /// Paint shared selection and hover for a list-style row.
-    pub fn drawListRow(self: *App, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
-        try self.drawPickerListRow(HeaderSink{ .app = self }, rect, selected, hovered, focused);
-    }
-    fn newWindow(self: *App) !void {
-        try desktop.newWindow(self.init.io);
-    }
-    fn cancelDrag(self: *App) void {
-        self.color_drag = null;
-        if (self.settings_scroll_grab != null) {
-            self.settings_scroll_grab = null;
-            self.consume_left_release = true;
-        }
-        self.cancelPaneDrag();
-    }
-    fn paletteKey(self: *App, code: c.SDL_Keycode, mods: c.SDL_Keymod) !void {
-        const named = sdl_input.shortcutKey(code);
-        if (!try self.paletteNavigate(if (named) |k| if (k == .named) k.named else null else null, sdl_input.semanticModifiers(mods))) {
-            var event_value = std.mem.zeroes(c.SDL_KeyboardEvent);
-            event_value.key = code;
-            event_value.mod = mods;
-            const value = &self.palette.?;
-            if (try self.textKey(&value.edit, &value.query, &value.len, event_value)) value.reset();
-        }
-        try self.paletteReconcile();
-    }
-    /// Admit a canonical worker Find request.
-    pub const findRequest = Fields.findRequest;
-    /// Toggle the shared pane Find owner.
-    pub const toggleFind = Fields.toggleFind;
-    /// Commit a checked Find query edit.
-    pub const findAppend = Fields.findAppend;
-    fn findKey(self: *App, event_key: c.SDL_KeyboardEvent) !void {
-        const p = self.pane();
-        switch (event_key.key) {
-            c.SDLK_ESCAPE => try self.toggleFind(),
-            c.SDLK_RETURN, c.SDLK_KP_ENTER, c.SDLK_DOWN, c.SDLK_UP => try self.findRequest(p, .{
-                .serial = 0,
-                .kind = if (event_key.key == c.SDLK_UP or event_key.mod & c.SDL_KMOD_SHIFT != 0) .previous else .next,
-            }),
-            else => {
-                var editor = p.finder.?;
-                if (try self.textKey(&editor.edit, &editor.bytes, &editor.len, event_key)) {
-                    try self.findRequest(p, try find.Request.query(0, editor.bytes[0..editor.len]));
-                    editor.serial = p.selection_serial;
+    fn dropTurn(self: *App, clipboard: *selection_clipboard.Clipboard) !void {
+        // A retained drop has priority over hover. Recheck the exact
+        // destination at the final coordinates, not the current focus.
+        if (try clipboard.pendingDrop()) |drop| {
+            errdefer {
+                if (clipboard.pendingDrop() catch null) |pending| {
+                    if (std.meta.eql(pending.id, drop.id)) clipboard.discardDrop(drop.id) catch |failure| self.report(failure);
                 }
-                p.finder = editor;
-            },
+                self.drop_choice = null;
+            }
+            const choice = self.drop_choice orelse return error.StaleDrop;
+            const destination_target = self.dropTarget(drop.x_256, drop.y_256) orelse return error.StaleDrop;
+            if (!std.meta.eql(choice.id, drop.id) or !std.meta.eql(choice.target, @as(?DropTarget, destination_target))) return error.StaleDrop;
+            const format = choice.format orelse return error.StaleDrop;
+            if (drop.phase == .awaiting_read) {
+                // Share the ordinary receive lane and revoke any previous
+                // primary paste; a drop is never a second pending paste.
+                if (self.primary) |*primary| try primary.cancel();
+                try clipboard.beginDrop(drop.id, destination_target.destination, self.now);
+            } else if (drop.phase != .reading) return error.DropNotComplete;
+            const complete = (try clipboard.readTurn(destination_target.destination, self.now)) orelse return;
+            defer complete.deinit();
+            if (!std.meta.eql(complete.drop, @as(?selection_clipboard.DragId, drop.id))) return error.StaleDrop;
+            const quoted: []u8 = if (format == .files) try allocator.alloc(u8, selection_clipboard.paste_limit) else &.{};
+            defer allocator.free(quoted);
+            const bytes = try selection_clipboard.dropPayload(format, complete.bytes(), quoted);
+            const p = self.dropPane(drop.x_256, drop.y_256) orelse return error.StaleDrop;
+            try p.submit(.{ .input = .{ .paste = bytes } });
+            // The worker now owns the complete copied paste intent.
+            // No finish for invalid data or a refused worker admission.
+            try clipboard.finishDrop(drop.id);
+            self.drop_choice = null;
+            if (self.ime_field != null) self.retireFieldPresentation();
+            self.window.invalidate();
+            return;
         }
-    }
-    fn findField(rect: c.SDL_FRect) layout.Rect {
-        return @import("workspace_pointer.zig").findField(.{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h });
-    }
-    fn drawFind(self: *App, p: *Pane, rect: c.SDL_FRect, status: terminal.Status) !void {
-        const editor = if (p.finder) |*value| value else return;
-        const field = findField(rect);
-        const colors = try self.uiPalette();
-        try fill(self.renderer, field, colors.active);
-        const query_rect = @import("field_policy.zig").findQuery(field);
-        try self.drawField(query_rect, &editor.edit, editor.bytes[0..editor.len], "Find — type text", true);
-        var buffer: [128]u8 = undefined;
-        const text = try @import("field_policy.zig").findLabel(status.search, editor.serial, &buffer);
-        const info_rect = @import("field_policy.zig").findInfo(field);
-        try self.clippedText(text, info_rect, info_rect.x);
-    }
-
-    /// Processes every event; unchanged composition acknowledgments cannot repaint themselves.
-    fn processEvent(self: *App, value: c.SDL_Event) bool {
-        // SDL_SetTextInputArea can elicit an empty editing acknowledgment.
-        // Drawing that unchanged preedit sends another caret area and feeds itself.
-        const unchanged = value.type == c.SDL_EVENT_TEXT_EDITING and self.preedit.len == 0 and std.mem.span(value.edit.text).len == 0;
-        self.event(value) catch |failure| {
-            self.report(failure);
-            return true;
+        const hover = clipboard.hover() catch |failure| switch (failure) {
+            error.MimeLimit => null,
+            else => return failure,
+        } orelse {
+            self.drop_choice = null;
+            return;
         };
-        return !unchanged;
-    }
-    fn event(self: *App, value: c.SDL_Event) !void {
-        switch (value.type) {
-            c.SDL_EVENT_CLIPBOARD_UPDATE => {
-                // Ignore our own publication event; it is not an external
-                // acceptance receipt. No clipboard bytes are read here.
-                if (!value.clipboard.owner) self.clipboardSuperseded();
-            },
-            c.SDL_EVENT_WINDOW_FOCUS_LOST,
-            c.SDL_EVENT_WINDOW_HIDDEN,
-            c.SDL_EVENT_WINDOW_MINIMIZED,
-            c.SDL_EVENT_QUIT,
-            c.SDL_EVENT_WINDOW_CLOSE_REQUESTED,
-            => self.setClipboardFocus(null),
-            c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                self.clipboard_displayed = null;
-                self.clipboard_press = null;
-            },
-            else => {},
+        const destination_target = if (hover.id.surface == self.window.surface.stamp and hover.copy_offered and clipboard.readIdle())
+            self.dropTarget(hover.x_256, hover.y_256)
+        else
+            null;
+        if (self.drop_choice) |previous| {
+            // Motion within the same admitted pane is not a new MIME
+            // decision. On a boundary change chooseDrag still receives the
+            // exact current hover revision from Platform.
+            if (std.meta.eql(previous.id, hover.id) and std.meta.eql(previous.target, destination_target)) return;
         }
-        if (self.clipboardEvent(value)) return;
-        // These events can submit terminal input or change its owner. Retire
-        // earlier key intent first, but allow unrelated worker/render wakes
-        // between a key-down and its immediate SDL text event.
-        switch (value.type) {
-            c.SDL_EVENT_MOUSE_BUTTON_DOWN,
-            c.SDL_EVENT_MOUSE_BUTTON_UP,
-            c.SDL_EVENT_MOUSE_MOTION,
-            c.SDL_EVENT_MOUSE_WHEEL,
-            c.SDL_EVENT_DROP_FILE,
-            c.SDL_EVENT_DROP_TEXT,
-            c.SDL_EVENT_WINDOW_FOCUS_GAINED,
-            c.SDL_EVENT_WINDOW_FOCUS_LOST,
-            => try self.keyboard.flushPending(),
-            else => {},
-        }
-        if (try self.chromeEvent(value)) return;
-        self.input_timestamp = value.common.timestamp;
-        if (self.visibility_retry_pending and value.type == self.wake_event) self.syncVisible();
-        switch (value.type) {
-            c.SDL_EVENT_RENDER_TARGETS_RESET => {
-                for (self.workspace.tabs[0..self.workspace.tab_count]) |tab_value| {
-                    for (tab_value.?.panes) |maybe_pane| {
-                        if (maybe_pane) |p| p.canvas.invalidateContent();
-                    }
-                }
-            },
-            c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => self.workspace.running = false,
-            c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
-                const press = value.type == c.SDL_EVENT_KEY_DOWN;
-                if (press) self.cancelDrag();
-                const mapping = self.bindings.find(sdl_input.shortcutKey(value.key.key), sdl_input.semanticModifiers(value.key.mod));
-                const command = if (mapping) |index| blk: {
-                    const target = keybindings.definitions[index].target;
-                    if (self.chooser != null or self.rename_editor != null) break :blk null;
-                    if (self.settings_editor) |e| {
-                        if (e.editing != null or !(target == .action and target.action == .open_settings)) break :blk null;
-                    }
-                    break :blk target;
-                } else null;
-                const route = try self.keyboard.route(sdl_input.transition(value.key, press), self.pane().owner, command, self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null);
-                switch (route) {
-                    .handled => {},
-                    .command => |target| try self.dispatch(target),
-                    .overlay => if (self.rename_editor != null) try self.renameKey(value.key) else if (self.chooser != null) try self.chooserKey(value.key) else if (self.settings_editor != null) try self.settingsKey(value.key) else if (self.palette != null) try self.paletteKey(value.key.key, value.key.mod) else try self.findKey(value.key),
-                }
-            },
-            c.SDL_EVENT_TEXT_EDITING => {
-                if (!self.focused or !self.preedit.accepts(value.edit.timestamp)) return;
-                const text = std.mem.span(value.edit.text);
-                if (text.len != 0) self.keyboard.beginComposition();
-                try self.preedit.set(text, value.edit.start, value.edit.length);
-            },
-            c.SDL_EVENT_TEXT_INPUT => {
-                if (!self.focused or !self.preedit.accepts(value.text.timestamp)) return;
-                self.preedit.clear();
-                const text = std.mem.span(value.text.text);
-                if (try self.keyboard.commitText(text)) return;
-                if (self.rename_editor) |*editor| {
-                    try editor.edit.insert(&editor.bytes, &editor.len, text);
-                } else if (self.chooser) |chooser| {
-                    try chooser.append(text);
-                } else if (self.settings_editor) |*e| {
-                    if (!e.recording) try e.append(text);
-                } else if (self.palette) |*p| {
-                    try p.append(text);
-                } else if (self.pane().finder != null) try self.findAppend(text) else try self.pane().submit(.{ .input = .{ .committed_text = text } });
-            },
-            c.SDL_EVENT_MOUSE_BUTTON_DOWN => if (mouseButton(value.button.button)) |button|
-                try self.pointerDown(value.button.x, value.button.y, button, sdl_input.semanticModifiers(c.SDL_GetModState()), value.button.clicks),
-            c.SDL_EVENT_MOUSE_BUTTON_UP => {
-                const button = mouseButton(value.button.button) orelse return;
-                try self.pointerUp(value.button.x, value.button.y, button, sdl_input.semanticModifiers(c.SDL_GetModState()));
-            },
-            c.SDL_EVENT_MOUSE_MOTION => try self.pointerMotion(value.motion.x, value.motion.y, sdl_input.semanticModifiers(c.SDL_GetModState())),
-            c.SDL_EVENT_DROP_FILE, c.SDL_EVENT_DROP_TEXT => {
-                if (value.drop.windowID != c.SDL_GetWindowID(self.window)) return;
-                try self.drop(value.drop.data, value.type == c.SDL_EVENT_DROP_FILE);
-            },
-            c.SDL_EVENT_MOUSE_WHEEL => try self.pointerWheel(sdl_input.scroll(value.wheel, c.SDL_GetModState())),
-            c.SDL_EVENT_WINDOW_HIDDEN => {
-                self.window_visibility |= c.SDL_WINDOW_HIDDEN;
-                self.syncVisible();
-            },
-            c.SDL_EVENT_WINDOW_SHOWN => {
-                self.window_visibility &= ~c.SDL_WINDOW_HIDDEN;
-                self.syncVisible();
-            },
-            c.SDL_EVENT_WINDOW_MINIMIZED => {
-                self.window_visibility |= c.SDL_WINDOW_MINIMIZED;
-                self.syncVisible();
-            },
-            c.SDL_EVENT_WINDOW_RESTORED, c.SDL_EVENT_WINDOW_MAXIMIZED => {
-                self.window_visibility &= ~c.SDL_WINDOW_MINIMIZED;
-                self.syncVisible();
-            },
-            c.SDL_EVENT_WINDOW_FOCUS_GAINED => {
-                self.focused = true;
-                try self.gainKeyboard();
-            },
-            c.SDL_EVENT_WINDOW_FOCUS_LOST => {
-                self.cancelDrag();
-                try self.loseKeyboard();
-                self.focused = false;
-            },
-            else => {},
-        }
-    }
-    // Actual shared application gesture dispatch; host facts only.
-    fn pointerUp(self: *App, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier) !void {
-        if (button == .left and self.settings_scroll_grab != null) {
-            defer self.settings_scroll_grab = null;
-            InputUI.settingsScrollbarMove(self, y);
-            return;
-        }
-        if (button == .left and self.color_drag != null) {
-            const channel = self.color_drag.?;
-            self.color_drag = null;
-            try InputUI.colorPoint(self, channel, x);
-            return;
-        }
-        try self.pointerBodyUp(x, y, button, mods);
+        self.drop_choice = null;
+        const format = try clipboard.chooseDrop(hover, destination_target != null);
+        self.drop_choice = .{ .id = hover.id, .target = destination_target, .format = format };
     }
 
-    fn pointerMotion(self: *App, x: f32, y: f32, mods: vt.Terminal.InputModifier) !void {
-        if (self.settings_scroll_grab != null) {
-            InputUI.settingsScrollbarMove(self, y);
-        } else if (self.color_drag) |channel| {
-            try InputUI.colorPoint(self, channel, x);
-        } else if (try self.moveGesture(x, y, mods)) {
-            return;
-        } else if (self.palette != null) {
-            try self.paletteHover(x, y);
-        } else if (self.settings_editor == null and self.rename_editor == null) {
-            try self.terminalMotion(x, y, mods);
-        }
+    fn cancelClipboardRead(self: *App) void {
+        self.drop_choice = null;
+        if (self.clipboard) |*clipboard| clipboard.cancel() catch |failure| self.report(failure);
+        if (self.primary) |*primary| primary.cancel() catch |failure| self.report(failure);
     }
 
-    fn pointerDown(self: *App, x: f32, y: f32, button: vt.Terminal.MouseButton, mods: vt.Terminal.InputModifier, clicks: u8) !void {
-        if (self.rename_editor != null) {
-            if (button == .left and (try self.renameField()).contains(x, y)) return self.renameClick(x, clicks, mods.shift);
-            // Commit an outside click, but do not deliver that same click to the
-            // terminal. Header clicks may still select, close or reorder tabs.
-            try self.finishRename(true);
-            if (y >= self.headerHeight()) {
-                if (button == .left) self.consume_left_release = true;
-                return;
-            }
-        }
-        if (try self.continueCapture(x, y, button, mods)) return;
-        if (self.chooser != null) {
-            if (button == .left) try self.chooserClick(x, y);
-            return;
-        }
-        if (self.settings_editor != null) {
-            if (button == .left) try InputUI.settingsClick(self, x, y, clicks);
-            return;
-        }
-        if (self.palette != null) {
-            if (button == .left) {
-                self.consume_left_release = true;
-                try self.paletteClick(x, y);
-            }
-            return;
-        }
-        try self.pointerBodyDown(x, y, button, mods, clicks);
+    /// Publish the exact completed user selection on primary only.
+    /// Unsupported primary managers do not prevent ordinary selection.
+    pub fn publishPrimarySelection(self: *App, p: *Pane) !void {
+        const primary = if (self.primary) |*value| value else return;
+        if (!self.focused or self.overlay() or clipboard_ui.prompt(self) != null or self.pane() != p) return;
+        const trigger = self.clipboard_trigger orelse return error.NoClipboardTrigger;
+        const owner = try p.requireOwner();
+        const bytes = owner.copySelectionAt(allocator, selection_clipboard.copy_limit, p.selection_serial) catch |failure| switch (failure) {
+            error.NoSelection => return,
+            else => return failure,
+        };
+        defer allocator.free(bytes);
+        if (bytes.len == 0) return;
+        // No ordinary broker supersession: the channels are independent.
+        try primary.publish(trigger, bytes);
     }
-    /// Shared canonical hyperlink extraction and admission.
-    pub const openHyperlink = Gestures.openHyperlink;
 
-    /// Dispatch the already admitted URI through the incumbent platform.
-    pub fn launchHyperlink(_: *App, bytes: []const u8) !void {
-        const uri = try allocator.dupeSentinel(u8, bytes, 0);
-        defer allocator.free(uri);
-        if (!c.SDL_OpenURL(uri)) return error.SDLBrowser;
+    /// Read only the primary channel into the actual clicked terminal pane.
+    pub fn pastePrimarySelection(self: *App, p: *Pane) !void {
+        const primary = if (self.primary) |*value| value else return error.PrimarySelectionUnavailable;
+        if (self.pane() != p or self.overlay() or clipboard_ui.prompt(self) != null) return;
+        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+        if (destination.field) return;
+        self.cancelClipboardRead();
+        try primary.begin(destination, self.now);
     }
-    fn drop(self: *App, data: ?[*:0]const u8, file: bool) !void {
-        if (data == null or self.rename_editor != null or self.palette != null or self.settings_editor != null or self.pane().finder != null) return;
-        const p = self.pane();
-        const status = p.snapshot();
-        if (p.owner == null or status.failure != null or status.closed) return;
-        const supplied = try desktop.eventText(data.?, file);
-        var quoted: [desktop.quoted_limit]u8 = undefined;
-        const bytes = if (file) try desktop.quoteFile(supplied, &quoted) else try desktop.dropText(supplied);
-        self.cancelComposition();
-        try p.submit(.{ .input = .{ .paste = bytes } });
+
+    fn beginClipboardPaste(self: *App) !void {
+        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        self.cancelClipboardRead();
+        // Retire composed ink before capturing the committed destination.
+        if (self.overlay()) self.localFieldChange();
+        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+        try clipboard.begin(destination, self.now);
     }
-    /// The shared broker uses the same clock as the worker.
-    pub fn clipboardNow(self: *const App) u64 {
-        return @intCast(std.Io.Clock.awake.now(self.init.io).toNanoseconds());
-    }
-    /// Incumbent provider is selected only while its desktop is live.
-    pub fn clipboardReady(self: *App) bool {
-        return self.clipboard_host != null;
-    }
-    /// Concrete provider's copied MIME inventory.
-    pub fn clipboardInventory(self: *App) clipboard_broker.InventoryResult {
-        return self.clipboard_host.?.inventory();
-    }
-    /// Incumbent callback-provider publication; no serial supplied by the app.
-    pub fn clipboardPublish(self: *App, _: clipboard_broker.Ticket, data: *vt.Terminal.KittyWriteData) vt.Terminal.KittyWriteStatus {
-        return self.clipboard_host.?.publish(data);
-    }
-    /// The incumbent relies on its freshly painted SDL click.
-    pub fn admitClipboardApproval(_: *App, _: clipboard_broker.Ticket) bool {
-        return true;
-    }
-    /// Incumbent approval has no additional retained transport token.
-    pub fn retireClipboardApproval(_: *App) void {}
-    /// No extra pending paint beyond the shared displayed receipt.
-    pub fn retireClipboardPresentation(_: *App) void {}
-    /// Release the existing terminal input lane before consent.
-    pub fn retireClipboardInput(self: *App) !void {
-        self.cancelDrag();
-        self.cancelComposition();
-        try self.finishPointer();
-        try self.keyboard.releaseTerminal();
-    }
-    const setClipboardFocus = ClipboardUI.setClipboardFocus;
-    const clipboardSuperseded = ClipboardUI.clipboardSuperseded;
-    const clipboardTurn = ClipboardUI.turn;
-    const clipboardBox = ClipboardUI.clipboardBox;
-    const clipboardButtons = ClipboardUI.clipboardButtons;
-    /// Reconcile actual terminal focus with the shared broker.
-    pub const syncClipboardFocus = ClipboardUI.syncClipboardFocus;
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
+        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
         self.clipboardSuperseded();
-        try setClipboard(bytes);
+        try clipboard.publish(self.clipboard_trigger, bytes);
     }
 
-    fn clipboardEvent(self: *App, value: c.SDL_Event) bool {
-        if (self.clipboard_host == null) return false;
-        switch (value.type) {
-            c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
-                if (value.button.button != c.SDL_BUTTON_LEFT) return ClipboardUI.prompt(self) != null;
-                const fresh = value.button.windowID == c.SDL_GetWindowID(self.window) and value.button.timestamp >= self.clipboard_displayed_ns;
-                return if (value.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN)
-                    ClipboardUI.press(self, value.button.x, value.button.y, fresh)
-                else
-                    ClipboardUI.release(self, value.button.x, value.button.y, fresh);
-            },
-            c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP, c.SDL_EVENT_TEXT_INPUT, c.SDL_EVENT_TEXT_EDITING, c.SDL_EVENT_MOUSE_MOTION, c.SDL_EVENT_MOUSE_WHEEL, c.SDL_EVENT_DROP_FILE, c.SDL_EVENT_DROP_TEXT => {
-                if (ClipboardUI.prompt(self)) |prompt| {
-                    ClipboardUI.admitPrompt(self, prompt);
-                    return true;
+    fn clipboardTurn(self: *App) void {
+        if (self.clipboard != null) {
+            self.observeClipboard();
+            clipboard_ui.turn(self);
+            if (self.clipboard_approval) |approved| {
+                if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
+            }
+        }
+        if (self.clipboard) |*clipboard| self.dropTurn(clipboard) catch |failure| self.report(failure);
+        // Distinct leases and pipe interests, singular complete-paste
+        // admission. Failure or absence of one channel cannot service
+        // the other channel's payload or prevent its outgoing progress.
+        inline for (.{ &self.clipboard, &self.primary }) |slot| {
+            if (slot.*) |*channel| {
+                channel.sendTurn(self.now) catch |failure| self.report(failure);
+                if (!channel.readingDrop()) {
+                    const destination = self.clipboardDestination();
+                    const completed = channel.readTurn(destination, self.now) catch |failure| blk: {
+                        self.report(failure);
+                        break :blk null;
+                    };
+                    if (completed) |value| {
+                        defer value.deinit();
+                        if (destination.?.field) {
+                            // Complete payload, not a manufactured physical key.
+                            self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.report(failure);
+                        } else self.pane().submit(.{ .input = .{ .paste = value.bytes() } }) catch |failure| self.report(failure);
+                        self.window.invalidate();
+                    }
                 }
-                return false;
+            }
+        }
+    }
+
+    fn route(self: *App, fact: *const key.Fact) !bool {
+        if (clipboard_ui.prompt(self)) |prompt| {
+            clipboard_ui.admitPrompt(self, prompt);
+            self.clipboard_press = null;
+            // Retain the shared physical key/held-release bookkeeping but
+            // never turn a modal key into an editor or terminal operation.
+            // zig-audit: acknowledge discard
+            // reason: The consent modal deliberately consumes all text and key routes.
+            _ = try key.route(&self.keyboard, fact, null, null, true);
+            return false;
+        }
+        if (fact.transition.action != .release) self.cancelClipboardRead();
+        if (fact.transition.action == .press) {
+            if (!self.overlay() and self.preedit.len != 0 and
+                (fact.transition.named == null or !VT.isModifierKey(fact.transition.named.?))) self.retireFieldPresentation();
+            const before = self.settingsFieldOwner();
+            self.color_drag = null;
+            if (self.settings_scroll_grab != null) {
+                self.settings_scroll_grab = null;
+                self.consume_left_release = true;
+            }
+            self.reconcileSettingsField(before);
+            Gestures.cancelPaneDrag(self);
+        }
+        const epoch = self.field_epoch;
+        const field_owned = self.overlay();
+        const command = if (!fact.compose_consumed and self.rename_editor == null and self.chooser == null) blk: {
+            const index = self.bindings.find(fact.shortcut, fact.transition.mods.effective) orelse break :blk null;
+            if (self.settings_editor) |e| {
+                const selected_action = bindings_module.definitions[index].target;
+                if (e.editing != null or !(selected_action == .action and selected_action.action == .open_settings)) break :blk null;
+            }
+            break :blk index;
+        } else null;
+        const owner = self.pane().owner;
+        const result = try key.route(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, field_owned);
+        switch (result.route) {
+            .command => |action| self.dispatch(action) catch |failure| self.report(failure),
+            .overlay => self.fieldKey(fact.transition.named, fact.shortcut, fact.transition.mods.effective, result.text) catch |failure| self.report(failure),
+            .handled => if (result.text) |bytes| if (!field_owned) if (owner) |t| {
+                const status = t.snapshot();
+                if (status.failure == null and !status.closed) try t.submit(.{ .input = .{ .committed_text = bytes } });
             },
-            else => return false,
         }
+        // Clipboard actions are one-shot; a repeat cannot publish another
+        // selection or keep restarting an in-flight read.
+        const clipboard_key = if (fact.shortcut) |shortcut| shortcut == .ascii and fact.transition.mods.effective.control and
+            (shortcut.ascii == 'c' or shortcut.ascii == 'x' or shortcut.ascii == 'v') else false;
+        return !(clipboard_key and field_owned and result.route == .overlay) and (result.route == .handled or result.route == .overlay) and fact.repeatable and fact.transition.action == .press and epoch == self.field_epoch;
     }
 
-    fn drawClipboardConsent(self: *App) !?ClipboardConsent {
-        var sink: SettingsSink = .{ .app = self };
-        return ClipboardUI.draw(self, &sink);
+    // Apply the existing checked editor, with effects admitted by the
+    // selected clipboard owner. A failed copy cannot cut the field.
+    fn editField(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !fields.KeyEdit {
+        const result = try fields.keyEdit(edit, buffer, len, shortcut, mods);
+        switch (result) {
+            .copy, .cut => {
+                const selected = (try edit.editor.selected(buffer[0..len.*])) orelse return .ignored;
+                try self.copyClipboard(buffer[selected.start..selected.end]);
+                if (result == .cut) {
+                    try edit.erase(buffer, len, false);
+                    return .changed;
+                }
+                return .ignored;
+            },
+            .paste => {
+                try self.beginClipboardPaste();
+                return .ignored;
+            },
+            .ignored => if (bytes) |text_bytes| {
+                try edit.insert(buffer, len, text_bytes);
+                return .changed;
+            },
+            else => {},
+        }
+        return result;
     }
 
-    fn desktopHost(self: *App) !void {
-        var attention = false;
-        for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
-            const sets = owner.takeClipboardSets();
-            defer sets.deinit();
-            if (sets.clipboard) |set| try self.copyClipboard(set.bytes);
-            if (owner.takeAttention()) attention = true;
-        };
-        if (attention and c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_INPUT_FOCUS == 0)
-            if (!c.SDL_FlashWindow(self.window, c.SDL_FLASH_BRIEFLY)) return error.SDLAttention;
+    /// Use actual local text and the same checked editor for Settings.
+    pub fn settingsTextKey(self: *App, edit: *widgets.Text, bytes: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, committed: ?[]const u8) !bool {
+        const result = try self.editField(edit, bytes, len, shortcut, mods, committed);
+        if (result != .ignored) self.localFieldChange();
+        return result == .changed;
     }
 
-    /// Shared app gesture or accepted-lattice operation.
-    pub const scrollPoint = Gestures.scrollPoint;
-    fn drawScrollbar(self: *App, p: *Pane, rect: c.SDL_FRect, frame: @import("frame_info.zig").Info) !void {
-        const bar = scrollbar.Bar.fromFrame(.{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h }, frame, self.scale) orelse return;
-        const colors = try self.uiPalette();
-        const dragging = if (self.scrolling) |held| held.pane == p else false;
-        try fill(self.renderer, bar.track, if (self.isHovered(bar.track) or dragging) appearance.hover(colors.idle) else colors.idle);
-        try fill(self.renderer, bar.thumb, if (self.isHovered(bar.thumb) or dragging) appearance.hover(colors.border) else colors.border);
+    const SettingsField = union(enum) { none, search, edit: settings.Target };
+    fn settingsFieldOwner(self: *const App) SettingsField {
+        if (self.chooser != null) return .none;
+        const e = self.settings_editor orelse return .none;
+        if (e.recording or e.button != null or self.color_drag != null) return .none;
+        if (e.editing) |field_target| {
+            if ((settings.Row{ .page = e.page, .label = "", .target = field_target }).choice()) return .none;
+            return .{ .edit = field_target };
+        }
+        return if (e.search) .search else .none;
+    }
+    fn reconcileSettingsField(self: *App, before: SettingsField) void {
+        if (!std.meta.eql(before, self.settingsFieldOwner())) self.settingsFieldBoundary();
     }
 
-    /// Incumbent SDL host retains its existing explicit clipboard policy.
-    /// Primary selection is enabled only on the successor host.
-    pub fn publishPrimarySelection(_: *App, _: *Pane) !void {}
-    /// Incumbent SDL middle-button behavior remains unchanged.
-    pub fn pastePrimarySelection(_: *App, _: *Pane) !void {}
-
-    /// Shared app gesture or accepted-lattice operation.
-    pub const extendSelection = Gestures.extendSelection;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const selectionEdge = Gestures.selectionEdge;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const selectionTick = Gestures.selectionTick;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const pointerPane = Gestures.pointerPane;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const pointerLocation = Gestures.pointerLocation;
-    // Host retains the implicit physical grab; shared capture binds
-    // the original terminal owner and immutable frame coordinate facts.
-    /// Shared app gesture or accepted-lattice operation.
-    pub const pointerPress = Gestures.pointerPress;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const pointerRelease = Gestures.pointerRelease;
-    /// Shared app gesture or accepted-lattice operation.
-    pub const finishPointer = Gestures.finishPointer;
-    /// Route wheel input to the current modal, page or terminal owner.
-    pub fn pointerWheel(self: *App, wheel: pointer.Scroll) !void {
-        if (!std.math.isFinite(wheel.units) or !std.math.isFinite(wheel.x) or !std.math.isFinite(wheel.y)) return;
-        const delta = wheel.detents();
-        if (self.rename_editor != null) {
-            self.wheel.reset();
+    fn fieldKey(self: *App, named: ?VT.NamedKey, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
+        if (self.rename_editor) |*editor| {
+            if (named == .escape) return fields.finishRename(self, false);
+            if (named == .enter) return fields.finishRename(self, true);
+            if (try self.editField(&editor.edit, &editor.bytes, &editor.len, shortcut, mods, bytes) != .ignored) self.localFieldChange();
             return;
         }
-        if (self.chooser != null) {
-            ChooserUI.chooserScroll(self, delta);
+        if (self.chooser != null) return font_chooser.chooserKey(self, shortcut, mods, bytes);
+        if (self.settings_editor != null) {
+            const before = self.settingsFieldOwner();
+            defer self.reconcileSettingsField(before);
+            return settings_input.settingsKey(self, shortcut, mods, bytes);
+        }
+        if (self.palette) |*value| {
+            if (try picker.paletteNavigate(self, named, mods)) {
+                try picker.paletteReconcile(self);
+                return;
+            }
+            const result = try self.editField(&value.edit, &value.query, &value.len, shortcut, mods, bytes);
+            if (result == .changed) value.reset();
+            if (result != .ignored) self.localFieldChange();
+            try picker.paletteReconcile(self);
             return;
         }
-        if (self.settings_editor != null) return InputUI.settingsWheel(self, wheel);
-        if (self.palette != null) return self.paletteScroll(delta);
-        try self.wheelTerminal(wheel);
-    }
-    fn drawPalette(self: *App) !void {
-        try Menus.drawPalette(self, HeaderSink{ .app = self });
-    }
-    /// Paint UI text clipped to the specified rectangle.
-    pub fn clippedText(self: *App, text: []const u8, rect: layout.Rect, x: f32) !void {
-        return self.clippedTextColor(text, rect, x, (try self.uiPalette()).text);
-    }
-    /// Paint tinted UI text without escaping its clipping bounds.
-    pub fn clippedTextColor(self: *App, text: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color) !void {
-        return self.clippedTextColorAtScale(text, rect, x, color, self.scale);
-    }
-    /// Borrow an accepted header's scale instead of the mutable window scale.
-    fn clippedTextColorAtScale(self: *App, text: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color, scale: f32) !void {
-        const nested = c.SDL_RenderClipEnabled(self.renderer);
-        var previous: c.SDL_Rect = undefined;
-        if (nested and !c.SDL_GetRenderClipRect(self.renderer, &previous)) return error.SDL;
-        var clip = rect;
-        if (nested) {
-            const left = @max(rect.x, @as(f32, @floatFromInt(previous.x)));
-            const top = @max(rect.y, @as(f32, @floatFromInt(previous.y)));
-            const right = @min(rect.x + rect.width, @as(f32, @floatFromInt(previous.x + previous.w)));
-            const bottom = @min(rect.y + rect.height, @as(f32, @floatFromInt(previous.y + previous.h)));
-            if (right <= left or bottom <= top) return;
-            clip = .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
+        const p = self.pane();
+        if (p.finder == null) return error.NoFieldOwner;
+        if (named == .escape) return fields.toggleFind(self);
+        if (named == .enter or named == .keypad_enter or named == .up or named == .down) {
+            self.localFieldChange();
+            return fields.findRequest(self, p, .{ .serial = 0, .kind = if (named == .up or mods.shift) .previous else .next });
         }
-        try setClip(self.renderer, clip);
-        defer if (nested) {
-            std.debug.assert(c.SDL_SetRenderClipRect(self.renderer, &previous));
-        } else clearClip(self.renderer);
-        try self.drawTextTint(self.ui_fonts.faces[0], text, x, rect.y + 6, color, scale);
-    }
-    /// Paint a string using the app's active text font.
-    pub fn drawText(self: *App, bytes: []const u8, x: f32, y: f32) !void {
-        try self.drawTextFont(self.ui_fonts.faces[0], bytes, x, y);
-    }
-    fn drawTextFont(self: *App, font: *c.TTF_Font, bytes: []const u8, x: f32, y: f32) !void {
-        return self.drawTextTint(font, bytes, x, y, (try self.uiPalette()).text, self.scale);
-    }
-    fn drawTextTint(self: *App, font: *c.TTF_Font, bytes: []const u8, x: f32, y: f32, color: c.SDL_Color, scale: f32) !void {
-        if (bytes.len == 0) return;
-        const surface = c.TTF_RenderText_Blended(font, bytes.ptr, bytes.len, color) orelse return error.TTF;
-        defer c.SDL_DestroySurface(surface);
-        const texture = c.SDL_CreateTextureFromSurface(self.renderer, surface) orelse return error.SDL;
-        defer c.SDL_DestroyTexture(texture);
-        const rect: c.SDL_FRect = .{ .x = x, .y = y, .w = @as(f32, @floatFromInt(surface.*.w)) / scale, .h = @as(f32, @floatFromInt(surface.*.h)) / scale };
-        if (!c.SDL_RenderTexture(self.renderer, texture, null, &rect)) return error.SDL;
-    }
-    fn textWidth(self: *App, bytes: []const u8) !f32 {
-        if (bytes.len == 0) return 0;
-        var width: c_int = 0;
-        var height: c_int = 0;
-        if (!c.TTF_GetStringSize(self.ui_fonts.faces[0], bytes.ptr, bytes.len, &width, &height)) return error.TTF;
-        return @as(f32, @floatFromInt(width)) / self.scale;
-    }
-    fn drawComposition(self: *App) !void {
-        if (!self.focused) return;
-        var clip: layout.Rect = undefined;
-        var x: f32 = undefined;
-        var y: f32 = undefined;
-        var cell_height: f32 = 20;
-        var logical_font: f32 = 15;
-        if (self.rename_editor) |editor| {
-            clip = try self.renameField();
-            x = clip.x + 7 + try self.textWidth(editor.bytes[0..editor.edit.editor.cursor]) - editor.edit.scroll;
-            y = clip.y + 6;
-        } else if (self.chooser) |chooser| {
-            clip = self.chooserField();
-            x = clip.x + 7 + try self.textWidth(chooser.query[0..chooser.edit.editor.cursor]) - chooser.edit.scroll;
-            y = clip.y + 6;
-        } else if (self.settings_editor) |e| {
-            if ((e.editing == null and !e.search) or e.recording or (e.editing != null and (settings.Row{ .page = e.page, .label = "", .target = e.editing.? }).choice()) or e.button != null) {
-                if (!c.SDL_SetTextInputArea(self.window, null, 0)) return error.SDL;
-                return;
-            }
-            clip = InputUI.settingsField(self);
-            const text = if (e.editing != null) e.buffer[0..e.len] else e.query[0..e.query_len];
-            const edit = if (e.editing != null) e.edit else e.query_edit;
-            x = clip.x + 7 + try self.textWidth(text[0..edit.editor.cursor]) - edit.scroll;
-            y = clip.y + 6;
-        } else if (self.palette) |p| {
-            clip = self.paletteField();
-            x = clip.x + 7 + try self.textWidth(p.query[0..p.edit.editor.cursor]) - p.edit.scroll;
-            y = clip.y + 1;
-        } else if (self.pane().finder) |editor| {
-            const p = self.pane();
-            var places: [layout.pane_limit]layout.Placement = undefined;
-            var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-            const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-            var found = false;
-            for (places[0..result.panes]) |place| if (self.tab().panes[place.pane] == p) {
-                clip = findField(terminalContent(place.rect, p.snapshot().closed));
-                clip.width = @max(1, clip.width * 0.55 - 6);
-                found = true;
-                break;
-            };
-            if (!found) return;
-            x = clip.x + 13 + try self.textWidth(editor.bytes[0..editor.edit.editor.cursor]) - editor.edit.scroll;
-            y = clip.y + @min(6, @max(0, clip.height - 1));
-        } else {
-            const p = self.pane();
-            const frame = p.canvas.frame() orelse {
-                if (!c.SDL_SetTextInputArea(self.window, null, 0)) return error.SDL;
-                return;
-            };
-            if (frame.history_offset != 0) {
-                if (!c.SDL_SetTextInputArea(self.window, null, 0)) return error.SDL;
-                return;
-            }
-            var places: [layout.pane_limit]layout.Placement = undefined;
-            var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
-            const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
-            var found = false;
-            for (places[0..result.panes]) |place| if (self.tab().panes[place.pane] == p) {
-                const rect = terminalPlacement(terminalContent(place.rect, p.snapshot().closed), frame.surface, self.scale);
-                clip = .{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h };
-                found = true;
-                break;
-            };
-            if (!found) return;
-            const status = p.snapshot();
-            const cell_width = @as(f32, @floatFromInt(frame.cell_size.width)) / self.scale;
-            cell_height = @as(f32, @floatFromInt(frame.cell_size.height)) / self.scale;
-            x = clip.x + @as(f32, @floatFromInt(status.cursor_col)) * cell_width;
-            y = clip.y + @as(f32, @floatFromInt(status.cursor_row)) * cell_height;
-            x = std.math.clamp(x, clip.x, clip.x + clip.width - @min(1, clip.width));
-            y = std.math.clamp(y, clip.y, clip.y + clip.height - @min(cell_height, clip.height));
-            logical_font = @floatFromInt(p.font_size);
+        var candidate = p.finder.?;
+        const result = try self.editField(&candidate.edit, &candidate.bytes, &candidate.len, shortcut, mods, bytes);
+        if (result == .ignored) return;
+        // Retire preedit before findRequest clears it. Do not publish a
+        // candidate query unless the actual worker admits its serial.
+        self.localFieldChange();
+        if (result == .changed) {
+            try fields.findRequest(self, p, try find.Request.query(0, candidate.bytes[0..candidate.len]));
+            candidate.serial = p.selection_serial;
         }
-        if (self.preedit.len != 0) try self.ui_fonts.setSize(logical_font * self.scale);
-        defer if (self.preedit.len != 0) self.ui_fonts.setSize(15 * self.scale) catch |failure| self.report(failure);
-        const text = self.preedit.text();
-        const text_width = try self.textWidth(text);
-        const caret = try self.textWidth(text[0..composition.byteOffset(text, self.preedit.start)]);
-        const available = @max(1, clip.x + clip.width - x);
-        const area: c.SDL_Rect = .{
-            .x = @intFromFloat(@floor(x)),
-            .y = @intFromFloat(@floor(y)),
-            .w = @intFromFloat(@ceil(@min(available, @max(2, @max(text_width, caret + 2))))),
-            .h = @intFromFloat(@ceil(@min(cell_height, clip.y + clip.height - y))),
-        };
-        if (!c.SDL_SetTextInputArea(self.window, &area, @intFromFloat(@floor(@min(caret, @as(f32, @floatFromInt(area.w - 1))))))) return error.SDL;
-        if (text.len == 0) return;
-        const target: c.SDL_Rect = .{ .x = @intFromFloat(@floor(clip.x)), .y = @intFromFloat(@floor(clip.y)), .w = @intFromFloat(@ceil(clip.width)), .h = @intFromFloat(@ceil(clip.height)) };
-        if (!c.SDL_SetRenderClipRect(self.renderer, &target)) return error.SDL;
-        defer clearClip(self.renderer);
-        try fill(self.renderer, .{ .x = x, .y = y, .width = @min(available, @max(2, text_width)), .height = cell_height }, .{ .r = 24, .g = 25, .b = 33, .a = 255 });
-        try self.drawText(text, x, y);
-        try fill(self.renderer, .{ .x = x, .y = y + cell_height - 1, .width = @min(available, @max(2, text_width)), .height = 1 }, (try self.uiPalette()).accent);
+        p.finder = candidate;
     }
-    fn setPointer(self: *App, shape: ?usize) !void {
-        if (shape == self.cursor_shape) return;
-        if (shape) |index| {
-            if (self.cursors[index] == null) self.cursors[index] = c.SDL_CreateSystemCursor(([_]c.SDL_SystemCursor{ c.SDL_SYSTEM_CURSOR_EW_RESIZE, c.SDL_SYSTEM_CURSOR_NS_RESIZE, c.SDL_SYSTEM_CURSOR_TEXT, c.SDL_SYSTEM_CURSOR_MOVE })[index]) orelse return error.SDL;
-            if (!c.SDL_SetCursor(self.cursors[index].?)) return error.SDL;
-        } else if (!c.SDL_SetCursor(c.SDL_GetDefaultCursor())) return error.SDL;
-        self.cursor_shape = shape;
+
+    fn fieldHit(self: *App, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, x: f32, extend: bool) !void {
+        defer self.consume_left_release = true;
+        // A click on composed ink cancels that occurrence; it cannot
+        // reinterpret its display-only offset as a committed source byte.
+        if (self.preedit.len != 0) {
+            self.localFieldChange();
+            return;
+        }
+        const surface = render.Rect{ .x = 0, .y = 0, .width = @intFromFloat(@round(self.width * self.scale)), .height = @intFromFloat(@round(self.height * self.scale)) };
+        const inner = clip(innerField(rect), self.scale).intersect(surface) orelse return;
+        const offset = x * self.scale - @as(f32, @floatFromInt(inner.x)) + edit.scroll * self.scale;
+        const w = try self.fieldWorkspace();
+        const hit = try w.hit(self.ui_painter, bytes, offset);
+        try edit.editor.jump(bytes, hit.byte, extend);
+        edit.affinity = if (hit.side == .upstream) .upstream else .downstream;
+        self.localFieldChange();
     }
-    fn pointerHover(self: *App, x: f32, y: f32) !void {
-        if (self.chooser != null) {
-            ChooserUI.chooserHover(self, x, y);
-        } else if (self.settings_editor != null) try InputUI.settingsHover(self, x, y);
-        const hover = try Gestures.hover(self);
-        self.hover_divider = hover.preview;
-        try self.setPointer(switch (hover.shape) {
-            .default => null,
-            .ew_resize => 0,
-            .ns_resize => 1,
-            .text => 2,
-            .move => 3,
-        });
-    }
-    fn chromeEvent(self: *App, event_value: c.SDL_Event) !bool {
-        if (event_value.type == c.SDL_EVENT_WINDOW_FOCUS_LOST) {
-            self.pointer_buttons = 0;
-            self.chrome_pressed = .none;
-            self.hover_point = null;
-        }
-        if (event_value.type == c.SDL_EVENT_WINDOW_MOUSE_LEAVE) {
-            self.wheel.reset();
-            self.hover_point = null;
-            self.hover_divider = null;
-            try self.setPointer(null);
-        }
-        if (event_value.type == c.SDL_EVENT_MOUSE_MOTION) {
-            self.hover_point = .{ .x = event_value.motion.x, .y = event_value.motion.y };
-            try self.pointerHover(event_value.motion.x, event_value.motion.y);
-            return self.chrome_pressed != .none;
-        }
-        const down = event_value.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-        if (!down and event_value.type != c.SDL_EVENT_MOUSE_BUTTON_UP) return false;
-        const event_button = event_value.button;
-        if (event_button.button > 0 and event_button.button < 32) {
-            const bit = @as(u32, 1) << @as(u5, @intCast(event_button.button));
-            if (down) self.pointer_buttons |= bit else self.pointer_buttons &= ~bit;
-        }
-        if (self.headerHeight() == 0) return false;
-        const target = chrome.buttonAt(event_button.x, event_button.y, self.width);
-        if (event_button.button == c.SDL_BUTTON_LEFT) {
-            if (down and target != .none) {
-                self.chrome_pressed = target;
+
+    fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier, clicks: u8) !bool {
+        if (self.rename_editor) |*editor| {
+            if (button == .middle) return true;
+            const rect = try fields.renameField(self);
+            if (button == .left and rect.contains(x, y)) {
+                if (clicks >= 2 and self.preedit.len == 0) {
+                    try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
+                    editor.edit.affinity = .downstream;
+                    self.localFieldChange();
+                    self.consume_left_release = true;
+                } else try self.fieldHit(rect, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
                 return true;
             }
-            if (!down and self.chrome_pressed != .none) {
-                const pressed = self.chrome_pressed;
-                self.chrome_pressed = .none;
-                if (pressed == target) switch (target) {
-                    .none => {},
-                    .minimize => if (!c.SDL_MinimizeWindow(self.window)) return error.SDL,
-                    .maximize => {
-                        const flags = c.SDL_GetWindowFlags(self.window);
-                        if (flags & c.SDL_WINDOW_FULLSCREEN == 0) {
-                            if (flags & c.SDL_WINDOW_MAXIMIZED != 0) {
-                                if (!c.SDL_RestoreWindow(self.window)) return error.SDL;
-                            } else if (!c.SDL_MaximizeWindow(self.window)) return error.SDL;
-                        }
+            try fields.finishRename(self, true);
+            if (y >= self.headerHeight()) {
+                if (button == .left) self.consume_left_release = true;
+                return true;
+            }
+        }
+        if (self.chooser) |chooser| {
+            if (button == .left) {
+                self.consume_left_release = true;
+                const rect = font_chooser.chooserField(self);
+                if (rect.contains(x, y)) {
+                    if (chooser.button != null) self.settingsFieldBoundary();
+                    chooser.button = null;
+                    try self.fieldHit(rect, &chooser.edit, chooser.query[0..chooser.query_len], x, mods.shift);
+                } else try font_chooser.chooserClick(self, x, y);
+            }
+            return true;
+        }
+        if (self.settings_editor) |*editor| {
+            if (button == .left) {
+                self.consume_left_release = true;
+                const before = self.settingsFieldOwner();
+                defer self.reconcileSettingsField(before);
+                const rect = settings_input.settingsField(self);
+                switch (before) {
+                    .edit => if (settings_input.settingsBody(self).contains(x, y) and rect.contains(x, y)) {
+                        try self.fieldHit(rect, &editor.edit, editor.buffer[0..editor.len], x, mods.shift);
+                        return true;
                     },
-                    .close => self.workspace.running = false,
-                };
-                return true;
+                    .search => if (rect.contains(x, y)) {
+                        try self.fieldHit(rect, &editor.query_edit, editor.query[0..editor.query_len], x, mods.shift);
+                        return true;
+                    },
+                    .none => {},
+                }
+                try settings_input.settingsClick(self, x, y, clicks);
             }
+            return true;
         }
-        if (down and event_button.button == c.SDL_BUTTON_RIGHT and self.headerTabs(self.width).caption().contains(event_button.x, event_button.y)) {
-            if (!c.SDL_ShowWindowSystemMenu(self.window, @intFromFloat(event_button.x), @intFromFloat(event_button.y))) return error.SDL;
+        if (self.palette) |*value| {
+            if (button == .left) {
+                self.consume_left_release = true;
+                const rect = picker.paletteField(self);
+                if (rect.contains(x, y)) try self.fieldHit(rect, &value.edit, value.query[0..value.len], x, mods.shift) else try picker.paletteClick(self, x, y);
+            }
+            return true;
+        }
+        if (button != .left or self.capture != null or self.selecting != null or self.scrolling != null or self.drag != .none) return false;
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const visible = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        for (places[0..visible.panes]) |place| {
+            const p = self.tab().panes[place.pane].?;
+            if (p.finder == null) continue;
+            const bar = gestures.findField(gestures.terminalContent(place.rect, p.snapshot().closed));
+            if (!bar.contains(x, y)) continue;
+            try workspace.focusPane(self, place.pane);
+            const query = fields.findQuery(bar);
+            if (query.contains(x, y)) {
+                const editor = &p.finder.?;
+                try self.fieldHit(query, &editor.edit, editor.bytes[0..editor.len], x, mods.shift);
+            }
+            self.consume_left_release = true;
             return true;
         }
         return false;
     }
-    /// Observed maximize state, never a requested state.
-    pub fn windowMaximized(self: *App) bool {
-        return c.SDL_GetWindowFlags(self.window) & c.SDL_WINDOW_MAXIMIZED != 0;
-    }
-    fn headerPicture(self: *App) !HeaderPicture {
-        return Header.capture(self);
-    }
-    const HeaderSink = struct {
-        app: *App,
 
-        /// Existing SDL rounded chrome fill.
-        pub fn rounded(self: HeaderSink, rect: layout.Rect, color: c.SDL_Color, radius: f32) !void {
-            try drawing.fillRounded(self.app.renderer, rect, color, radius);
-        }
-        /// Existing SDL solid chrome fill.
-        pub fn fill(self: HeaderSink, rect: layout.Rect, color: c.SDL_Color) !void {
-            try drawing.fill(self.app.renderer, rect, color);
-        }
-        /// Existing bounded SDL label paint.
-        pub fn label(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color, density: f32) !void {
-            try self.app.clippedTextColorAtScale(bytes, rect, x, color, density);
-        }
-        /// Existing SDL border paint.
-        pub fn outline(self: HeaderSink, rect: layout.Rect, color: c.SDL_Color) !void {
-            try drawing.outline(self.app.renderer, rect, color);
-        }
-        /// Existing clipped label at the current UI density.
-        pub fn menuLabel(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32, color: c.SDL_Color) !void {
-            try self.app.clippedTextColor(bytes, rect, x, color);
-        }
-        /// Existing SDL field painter.
-        pub fn field(self: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
-            try self.app.drawField(rect, edit, bytes, placeholder, active);
-        }
-        /// Draw a label in the current application palette.
-        pub fn plainLabel(self: HeaderSink, bytes: []const u8, rect: layout.Rect, x: f32) !void {
-            try self.app.clippedText(bytes, rect, x);
-        }
-        /// Draw a free-standing title.
-        pub fn text(self: HeaderSink, bytes: []const u8, x: f32, y: f32) !void {
-            try self.app.drawText(bytes, x, y);
-        }
-        /// Select the document's clipped viewport.
-        pub fn setClip(self: *HeaderSink, rect: layout.Rect) !void {
-            try drawing.setClip(self.app.renderer, rect);
-        }
-        /// Restore the frame viewport.
-        pub fn clearClip(self: *HeaderSink) void {
-            drawing.clearClip(self.app.renderer);
-        }
-        /// Shared styled field with incumbent text painting.
-        pub fn fieldStyled(self: HeaderSink, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool, round_corners: bool) !void {
-            try self.app.drawFieldStyled(rect, edit, bytes, placeholder, active, round_corners);
-        }
-        /// Shared list highlight paint.
-        pub fn listRow(self: HeaderSink, rect: layout.Rect, selected: bool, hovered: bool, focused: bool) !void {
-            try self.app.drawPickerListRow(self, rect, selected, hovered, focused);
-        }
-        /// Shared list scrollbar.
-        pub fn listScroll(self: HeaderSink, rows: widgets.Rows, first: usize, count: usize) !void {
-            try self.app.drawPickerListScroll(self, rows, first, count);
-        }
-        /// Map the exact shared icon to the incumbent catalog.
-        pub fn icon(self: HeaderSink, name: @import("header_paint.zig").Icon, rect: layout.Rect, color: c.SDL_Color) !void {
-            try icons.draw(self.app.renderer, switch (name) {
-                .x => .x,
-                .minus => .minus,
-                .plus => .plus,
-                .chevron_right => .chevron_right,
-                .ellipsis => .ellipsis,
-                .search => .search,
-                .chevron_up => .chevron_up,
-                .chevron_down => .chevron_down,
-                .pencil => .pencil,
-            }, rect, color);
-        }
-    };
-    fn drawHeader(self: *App, picture: *const HeaderPicture) !void {
-        try Header.draw(HeaderSink{ .app = self }, picture);
-    }
-    fn drawRetainedHeader(self: *App) !void {
-        if (self.headerHeight() == 0) {
-            self.header_cache.deinit();
-            return;
-        }
-        const picture = try self.headerPicture();
-        const width: c_int = @intFromFloat(@ceil(picture.width * picture.scale));
-        const height: c_int = @intFromFloat(@ceil(chrome.height * picture.scale));
-        // A single bounded chrome surface, not one allocation per tab/icon.
-        if (width <= 0 or height <= 0 or @as(u64, @intCast(width)) * @as(u64, @intCast(height)) * 4 > 2 * 1024 * 1024) {
-            self.header_cache.deinit();
-            return self.drawHeader(&picture);
-        }
-        if (self.header_cache.width != width or self.header_cache.height != height) self.header_cache.deinit();
-        if (self.header_cache.texture == null) {
-            const texture = c.SDL_CreateTexture(self.renderer, c.SDL_PIXELFORMAT_RGBA32, c.SDL_TEXTUREACCESS_TARGET, width, height) orelse return self.drawHeader(&picture);
-            if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_NONE) or !c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST)) {
-                c.SDL_DestroyTexture(texture);
-                return self.drawHeader(&picture);
-            }
-            self.header_cache.texture = texture;
-            self.header_cache.width = width;
-            self.header_cache.height = height;
-        }
-        if (self.header_cache.picture == null or !self.header_cache.picture.?.eql(&picture)) {
-            self.header_cache.picture = null;
-            if (!c.SDL_SetRenderTarget(self.renderer, self.header_cache.texture)) return error.SDL;
-            // zig-audit: acknowledge discard
-            // reason: On a failed chrome paint the window target must be restored best-effort before unwinding.
-            errdefer _ = c.SDL_SetRenderTarget(self.renderer, null);
-            if (!c.SDL_SetRenderScale(self.renderer, picture.scale, picture.scale) or
-                !c.SDL_SetRenderDrawColor(self.renderer, picture.colors.title.r, picture.colors.title.g, picture.colors.title.b, 255) or
-                !c.SDL_RenderClear(self.renderer)) return error.SDL;
-            try self.drawHeader(&picture);
-            if (!c.SDL_SetRenderTarget(self.renderer, null) or !c.SDL_SetRenderScale(self.renderer, picture.scale, picture.scale)) return error.SDL;
-            self.header_cache.picture = picture;
-        }
-        const destination: c.SDL_FRect = .{ .x = 0, .y = 0, .w = picture.width, .h = chrome.height };
-        if (!c.SDL_RenderTexture(self.renderer, self.header_cache.texture, null, &destination)) return error.SDL;
-    }
-    fn drawDivider(self: *App, divider: layout.Divider, color: c.SDL_Color) !void {
-        try drawing.divider(self.renderer, divider.rect, divider.axis, 2, color);
+    fn drawField(self: *App, sink: Chrome, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool) !void {
+        return self.drawFieldStyled(sink, rect, edit, bytes, placeholder, active, false);
     }
 
-    fn draw(self: *App) !void {
-        var width: c_int = 0;
-        var height: c_int = 0;
-        if (!c.SDL_GetWindowSize(self.window, &width, &height)) return error.SDL;
-        self.width = @floatFromInt(@max(1, width));
-        self.height = @floatFromInt(@max(1, height));
-        self.displayScale();
-        self.cursor_deadline = null;
-        if (self.hover_point) |point| try self.pointerHover(point.x, point.y);
+    fn drawFieldStyled(self: *App, sink: Chrome, rect: layout.Rect, edit: *widgets.Text, bytes: []const u8, placeholder: []const u8, active: bool, rounded: bool) !void {
+        self.field_used = true;
         const colors = try self.uiPalette();
-        if (!c.SDL_SetRenderScale(self.renderer, self.scale, self.scale) or !c.SDL_SetRenderDrawBlendMode(self.renderer, c.SDL_BLENDMODE_BLEND) or
-            !c.SDL_SetRenderDrawColor(self.renderer, colors.window.r, colors.window.g, colors.window.b, colors.window.a) or !c.SDL_RenderClear(self.renderer)) return error.SDL;
-        try self.drawRetainedHeader();
+        const inset: layout.Rect = .{ .x = rect.x + 1, .y = rect.y + 1, .width = @max(0, rect.width - 2), .height = @max(0, rect.height - 2) };
+        if (rounded) {
+            try sink.rounded(rect, if (active) colors.accent else colors.border, chrome.Geometry.chip_radius);
+            try sink.rounded(inset, colors.panel, chrome.Geometry.chip_radius - 1);
+        } else {
+            try sink.fill(rect, if (active) colors.accent else colors.border);
+            try sink.fill(inset, colors.panel);
+        }
+        const inner = innerField(rect);
+        const admitted = clip(inner, self.scale).intersect(sink.canvas.bounds) orelse return;
+        const child = try sink.canvas.child(admitted);
+        const visible = child.clip orelse return;
+        const w = try self.fieldWorkspace();
+        const anchor = w.paint(self.ui_painter, child, bytes, edit, if (active and self.focused) &self.preedit else null, placeholder, colors, self.scale, active, self.focused) catch |failure| {
+            if (!field_view.isPresentationRefusal(failure)) return failure;
+            // Refusal is visible and never silently changes source text.
+            try sink.label(@errorName(failure), inner, inner.x, colors.accent, self.scale);
+            return;
+        };
+        const caret: render.Rect = .{ .x = @intFromFloat(@floor(anchor.x)), .y = @intFromFloat(@floor(anchor.y)), .width = @intFromFloat(@ceil(anchor.width)), .height = @intFromFloat(@ceil(anchor.height)) };
+        if (active and self.focused and std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) self.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.context_cause);
+    }
+
+    // Terminal input is a worker occurrence, not an editor over echoed
+    // PTY output. Never offer history, prompt bytes or screen contents.
+    fn terminalImeOwner(self: *App) ?*terminal.Terminal {
+        if (!self.focused or !self.workspace.running or self.window.closed or self.workspace.tab_count == 0 or
+            self.overlay() or clipboard_ui.prompt(self) != null) return null;
+        const p = self.pane();
+        const owner = p.owner orelse return null;
+        const status = owner.snapshot();
+        if (status.closed or status.child_exit != null or status.failure != null or status.presentation_failure != null or p.graphics_failure != null) return null;
+        if (status.history_pending != 0 or status.history_offset != 0) return null;
+        const cut = p.canvas.frame() orelse return null;
+        if (cut.history_offset != 0 or cut.surface.width == 0 or cut.surface.height == 0) return null;
+        return owner;
+    }
+
+    fn paintTerminalIme(self: *App, sink: Chrome, p: *Pane, cut: @import("frame_info.zig").Info, status: terminal.Status, bounds: render.Rect) !void {
+        const owner = self.terminalImeOwner() orelse return;
+        if (p.owner != owner or bounds.width == 0 or bounds.height == 0 or cut.cell_size.width == 0 or cut.cell_size.height == 0) return;
+        // Visible cursor geometry belongs to the accepted cut, not its
+        // animated cursor effect. A hidden cursor may use copied canonical
+        // coordinates only when they identify the same accepted revision.
+        const cell: @import("howl_vt_output_commands").Rect = if (cut.cursor) |cursor| cursor.rect else blk: {
+            if (status.revision != cut.terminal_revision) return;
+            const x: u32 = @as(u32, status.cursor_col) * cut.cell_size.width;
+            const y: u32 = @as(u32, status.cursor_row) * cut.cell_size.height;
+            if (x >= cut.surface.width or y >= cut.surface.height) return;
+            break :blk .{ .x = @intCast(x), .y = @intCast(y), .width = @intCast(cut.cell_size.width), .height = @intCast(cut.cell_size.height) };
+        };
+        if (cell.x < 0 or cell.y < 0 or @as(u32, @intCast(cell.x)) >= bounds.width or @as(u32, @intCast(cell.y)) >= bounds.height) return;
+        const available: render.Rect = .{
+            .x = bounds.x + cell.x,
+            .y = bounds.y + cell.y,
+            .width = bounds.width - @as(u32, @intCast(cell.x)),
+            .height = @min(cut.cell_size.height, bounds.height - @as(u32, @intCast(cell.y))),
+        };
+        const visible = available.intersect(sink.canvas.bounds) orelse return;
+        var anchor: render.FractionalRect = .{
+            .x = @floatFromInt(visible.x),
+            .y = @floatFromInt(visible.y),
+            .width = @min(@as(f64, @floatFromInt(visible.width)), @max(1, self.scale)),
+            .height = @floatFromInt(visible.height),
+        };
+        if (self.preedit.len != 0) {
+            self.field_used = true;
+            const retained = try self.fieldWorkspace();
+            const colors = try self.uiPalette();
+            var view: widgets.Text = .{};
+            const content = retained.content(self.ui_painter, "", view, &self.preedit) catch |failure| {
+                if (!field_view.isPresentationRefusal(failure)) return failure;
+                // Refusal leaves the canonical grid unchanged; keep a
+                // bounded visible diagnostic instead of a hidden commit.
+                const child = try sink.canvas.child(visible);
+                try child.fill(rgb(colors.panel));
+                try self.ui_painter.draw(child, @errorName(failure), rgb(colors.accent), 0, 0);
+                self.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.context_cause);
+                return;
+            };
+            const width = self.ui_painter.logicalPosition(try content.line.width());
+            const extent: render.Rect = .{
+                .x = visible.x,
+                .y = visible.y,
+                .width = @min(visible.width, @as(u32, @intFromFloat(@max(1, @ceil(@min(width + @max(1, self.scale), @as(f32, @floatFromInt(visible.width)))))))),
+                .height = visible.height,
+            };
+            const child = try sink.canvas.child(extent);
+            try child.fill(rgb(colors.panel));
+            anchor = try retained.paint(self.ui_painter, child, "", &view, &self.preedit, "", colors, self.scale, true, true);
+        }
+        self.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.context_cause);
+    }
+
+    fn admitProviderEdit(self: *App, held: api.ime.Field, tx: *const api.ime.Transaction, edit: *widgets.Text, bytes: []u8, len: *usize) !?ime.Prepared {
+        if (!std.meta.eql(held, tx.field)) return null;
+        if (tx.batch.before != 0 or tx.batch.after != 0) {
+            const published = if (self.published_context) |*value| value else return error.NoImeSurroundingText;
+            try published.surrounding.guardDeletion(bytes[0..len.*], edit.*, &tx.batch);
+        }
+        return ime.applyEditor(held, tx, edit, bytes, len);
+    }
+
+    fn providerEvent(self: *App, event: *const api.ime.Event) !void {
+        switch (event.*) {
+            .enter => self.window.invalidate(),
+            .leave => |focus| {
+                if (self.ime_field) |held| if (std.meta.eql(held.field.focus, focus)) {
+                    self.ime_field = null;
+                    self.retireFieldPresentation();
+                    self.window.invalidate();
+                };
+            },
+            .transaction => |*tx| {
+                const held = self.ime_field orelse return;
+                if (held.epoch != self.field_epoch or !self.focused or !std.meta.eql(held.field, tx.field)) return;
+                var next = self.preedit;
+                if (held.worker) |worker| {
+                    const owner = self.terminalImeOwner() orelse return;
+                    if (owner.occurrenceIdentity() != worker) return;
+                    const admitted = (try ime.applyTerminal(held.field, tx, &self.keyboard, owner)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const changed = next.len != self.preedit.len or !std.mem.eql(u8, next.bytes[0..next.len], self.preedit.bytes[0..self.preedit.len]) or !std.meta.eql(next.cursor, self.preedit.cursor);
+                    self.preedit = next;
+                    if (changed or (admitted.commit != null and admitted.commit.?.len != 0)) {
+                        self.display.input.cancelActiveRepeat();
+                        self.context_cause = .input_method;
+                        self.painted_context = null;
+                        self.window.invalidate();
+                    }
+                    return;
+                }
+                if (!self.overlay()) return;
+                var changed = false;
+                if (self.rename_editor) |*editor| {
+                    var candidate = editor.*;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    changed = candidate.len != editor.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], editor.bytes[0..editor.len]) or !std.meta.eql(candidate.edit.editor, editor.edit.editor) or candidate.edit.affinity != editor.edit.affinity;
+                    editor.* = candidate;
+                } else if (self.chooser) |chooser| {
+                    if (chooser.button != null) return;
+                    var edit = chooser.edit;
+                    var query = chooser.query;
+                    var len = chooser.query_len;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &edit, query[0 .. query.len - 1], &len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const query_changed = len != chooser.query_len or !std.mem.eql(u8, query[0..len], chooser.query[0..chooser.query_len]);
+                    changed = query_changed or !std.meta.eql(edit.editor, chooser.edit.editor) or edit.affinity != chooser.edit.affinity;
+                    chooser.edit = edit;
+                    chooser.query = query;
+                    chooser.query_len = len;
+                    if (query_changed) {
+                        chooser.list = .{};
+                        chooser.refresh();
+                    }
+                } else if (self.settings_editor) |*editor| {
+                    var candidate = editor.*;
+                    switch (self.settingsFieldOwner()) {
+                        .none => return,
+                        .search => {
+                            const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.query_edit, &candidate.query, &candidate.query_len)) orelse return;
+                            try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                            const query_changed = candidate.query_len != editor.query_len or !std.mem.eql(u8, candidate.query[0..candidate.query_len], editor.query[0..editor.query_len]);
+                            changed = query_changed or !std.meta.eql(candidate.query_edit.editor, editor.query_edit.editor) or candidate.query_edit.affinity != editor.query_edit.affinity;
+                            if (query_changed) {
+                                candidate.list = .{};
+                                candidate.delete_pending = null;
+                            }
+                        },
+                        .edit => {
+                            const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, candidate.buffer[0 .. candidate.buffer.len - 1], &candidate.len)) orelse return;
+                            try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                            changed = candidate.len != editor.len or !std.mem.eql(u8, candidate.buffer[0..candidate.len], editor.buffer[0..editor.len]) or !std.meta.eql(candidate.edit.editor, editor.edit.editor) or candidate.edit.affinity != editor.edit.affinity;
+                        },
+                    }
+                    editor.* = candidate;
+                } else if (self.palette) |*value| {
+                    var candidate = value.*;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, &candidate.query, &candidate.len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const query_changed = candidate.len != value.len or !std.mem.eql(u8, candidate.query[0..candidate.len], value.query[0..value.len]);
+                    changed = query_changed or !std.meta.eql(candidate.edit.editor, value.edit.editor) or candidate.edit.affinity != value.edit.affinity;
+                    if (query_changed) candidate.reset();
+                    value.* = candidate;
+                } else {
+                    const p = self.pane();
+                    const prior = p.finder.?;
+                    var candidate = prior;
+                    const admitted = (try self.admitProviderEdit(held.field, tx, &candidate.edit, &candidate.bytes, &candidate.len)) orelse return;
+                    try next.set(admitted.preedit.bytes, admitted.preedit.cursor);
+                    const query_changed = candidate.len != prior.len or !std.mem.eql(u8, candidate.bytes[0..candidate.len], prior.bytes[0..prior.len]);
+                    changed = query_changed or !std.meta.eql(candidate.edit.editor, prior.edit.editor) or candidate.edit.affinity != prior.edit.affinity;
+                    if (query_changed) {
+                        try fields.findRequest(self, p, try find.Request.query(0, candidate.bytes[0..candidate.len]));
+                        candidate.serial = p.selection_serial;
+                    }
+                    p.finder = candidate;
+                }
+                const preedit_changed = next.len != self.preedit.len or !std.mem.eql(u8, next.bytes[0..next.len], self.preedit.bytes[0..self.preedit.len]) or !std.meta.eql(next.cursor, self.preedit.cursor);
+                self.preedit = next;
+                if (changed or preedit_changed) {
+                    self.keyboard.beginComposition();
+                    self.context_cause = .input_method;
+                    self.painted_context = null;
+                    self.window.invalidate();
+                }
+            },
+        }
+    }
+
+    fn imeTurn(self: *App) !void {
+        const focus = self.display.input.imeFocus();
+        const worker: ?u64 = if (self.terminalImeOwner()) |owner| owner.occurrenceIdentity() else null;
+        const eligible = self.focused and clipboard_ui.prompt(self) == null and (self.overlay() or worker != null);
+        if (self.ime_field) |held| {
+            if (focus == null or !std.meta.eql(held.field.focus, focus.?)) {
+                self.ime_field = null;
+                self.retireFieldPresentation();
+                self.window.invalidate();
+            } else if (held.epoch != self.field_epoch or !eligible or held.worker != worker) {
+                if (held.epoch == self.field_epoch) {
+                    self.retireFieldPresentation();
+                    self.window.invalidate();
+                }
+                self.display.disableIme(held.field) catch |failure| switch (failure) {
+                    error.ImeTransitionPending => return,
+                    else => return failure,
+                };
+                self.ime_field = null;
+                self.published_context = null;
+            }
+        }
+        if (focus == null or !eligible or self.display.input.imeTransitionPending() or self.window.dirty) return;
+        const context = self.painted_context orelse {
+            // No admitted visual geometry: retire provider authority
+            // rather than inventing a candidate anchor.
+            if (self.ime_field) |held| {
+                self.retireFieldPresentation();
+                self.display.disableIme(held.field) catch |failure| switch (failure) {
+                    error.ImeTransitionPending => return,
+                    else => return failure,
+                };
+                self.ime_field = null;
+                self.window.invalidate();
+            }
+            return;
+        };
+        if (context.epoch != self.field_epoch or context.worker != worker) return;
+        if (self.ime_field) |held| {
+            if (self.published_context) |*published| {
+                if (std.meta.eql(published.*, context)) return;
+                if (published.surrounding.available != context.surrounding.available) {
+                    self.retireFieldPresentation();
+                    self.window.invalidate();
+                    return;
+                }
+            }
+            if (!try self.display.updateIme(held.field, context.wire())) return;
+        } else {
+            const field = self.display.enableIme(focus.?, context.wire()) catch |failure| switch (failure) {
+                error.ImeTransitionPending => return,
+                else => return failure,
+            };
+            self.ime_field = .{ .field = field, .epoch = self.field_epoch, .worker = worker };
+        }
+        self.published_context = context;
+    }
+
+    fn finishModifier(self: *App) !void {
+        if (self.adapter.finishFence()) |fact| {
+            self.sync_covers_modifier = false;
+            // zig-audit: acknowledge discard
+            // reason: Modifier transitions never arm repeat.
+            _ = try self.route(&fact);
+        }
+    }
+    fn pointerHover(self: *App) !void {
+        self.hover_divider = null;
+        const focus = self.display.input.cursorFocus() orelse return;
+        const hover: gestures.Hover = if (self.window_grab or clipboard_ui.prompt(self) != null) .{} else try Gestures.hover(self);
+        self.hover_divider = hover.preview;
+        const shape: api.cursor.Shape = switch (hover.shape) {
+            .default => .default,
+            .text => .text,
+            .ew_resize => .ew_resize,
+            .ns_resize => .ns_resize,
+            .move => .move,
+        };
+        self.display.setCursor(focus, shape) catch |failure| switch (failure) {
+            // The SHM cursor is a single immutable arrow.
+            error.CursorShapeUnavailable => try self.display.setCursor(focus, .default),
+            else => return failure,
+        };
+    }
+
+    fn pointerFact(self: *App, event: api.input.Event) !void {
+        if (self.clipboardPointer(event)) return;
+        if (try self.axes.observe(event)) |batch| {
+            if (batch.samples.len != 0) {
+                if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
+            }
+            if (batch.reset_before) self.wheel.reset();
+            for (batch.samples) |scroll| {
+                if (self.rename_editor != null) self.wheel.reset() else if (self.chooser != null) font_chooser.chooserScroll(self, scroll.detents()) else if (self.settings_editor != null) try settings_input.settingsWheel(self, scroll) else if (self.palette != null) try picker.paletteScroll(self, scroll.detents()) else try Gestures.wheelTerminal(self, scroll);
+            }
+            if (batch.reset_after) self.wheel.reset();
+        }
+        const mods = key.modifiers(event.pointer_modifiers);
+        switch (event.value) {
+            .pointer_enter => |e| {
+                self.hover_point = .{ .x = mouse.logical(e.at.x), .y = mouse.logical(e.at.y) };
+                self.consume_left_release = false;
+            },
+            .pointer_leave => {
+                try Gestures.finishPointer(self);
+                Gestures.cancelPaneDrag(self);
+                self.wheel.reset();
+                self.hover_point = null;
+                self.settings_scroll_grab = null;
+                self.color_drag = null;
+                if (self.chooser) |chooser| chooser.list.hovered = null;
+                if (self.settings_editor) |*editor| editor.list.hovered = null;
+                if (self.palette) |*value| value.list.hovered = null;
+                self.chrome_pressed = .none;
+                self.window_grab = false;
+                self.consume_left_release = false;
+            },
+            .motion => |e| {
+                const x = mouse.logical(e.at.x);
+                const y = mouse.logical(e.at.y);
+                self.hover_point = .{ .x = x, .y = y };
+                if (self.window_grab or self.chrome_pressed != .none) return;
+                if (self.chooser != null) {
+                    font_chooser.chooserHover(self, x, y);
+                    return;
+                }
+                if (self.settings_editor != null) {
+                    if (self.settings_scroll_grab != null) settings_input.settingsScrollbarMove(self, y) else if (self.color_drag) |channel| {
+                        self.localFieldChange();
+                        try settings_input.colorPoint(self, channel, x);
+                    } else try settings_input.settingsHover(self, x, y);
+                    return;
+                }
+                if (self.palette != null) {
+                    try picker.paletteHover(self, x, y);
+                    return;
+                }
+                if (self.rename_editor == null and !try Gestures.moveGesture(self, x, y, mods)) try Gestures.terminalMotion(self, x, y, mods);
+            },
+            .button => |b| {
+                const button = mouse.button(b.code) orelse return;
+                const x = mouse.logical(b.at.x);
+                const y = mouse.logical(b.at.y);
+                if (self.window_grab) {
+                    if (!b.pressed and button == .left) self.window_grab = false;
+                    return;
+                }
+                if (b.pressed) {
+                    if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
+                    if (try self.fieldPointer(x, y, button, mods, b.clicks)) return;
+                    if (try Gestures.continueCapture(self, x, y, button, mods)) return;
+                    if (button == .left and self.drag == .none) {
+                        const hit = chrome.hit(x, y, self.width, self.height, workspace.headerTabs(self, self.width), .{ .maximized = self.window.toplevel_state.maximized, .fullscreen = self.window.toplevel_state.fullscreen }, self.headerHeight() != 0);
+                        if (hit != .normal) {
+                            self.window_grab = true;
+                            const trigger = event.toplevelTrigger() orelse return error.StaleToplevelTrigger;
+                            if (hit == .move) try self.window.requestMove(trigger) else try self.window.requestResize(trigger, switch (hit) {
+                                .top_left => .top_left,
+                                .top_right => .top_right,
+                                .bottom_left => .bottom_left,
+                                .bottom_right => .bottom_right,
+                                .top => .top,
+                                .bottom => .bottom,
+                                .left => .left,
+                                .right => .right,
+                                else => return error.UnexpectedHostAction,
+                            });
+                            return;
+                        }
+                        if (self.headerHeight() != 0) {
+                            self.chrome_pressed = chrome.buttonAt(x, y, self.width);
+                            if (self.chrome_pressed != .none) return;
+                        }
+                    }
+                    if (self.chrome_pressed == .none) try Gestures.pointerBodyDown(self, x, y, button, mods, b.clicks);
+                } else {
+                    if (self.chrome_pressed != .none) {
+                        if (button == .left) {
+                            const pressed = self.chrome_pressed;
+                            self.chrome_pressed = .none;
+                            if (chrome.buttonAt(x, y, self.width) == pressed) switch (pressed) {
+                                .minimize => try self.window.minimize(),
+                                .maximize => if (!self.window.toplevel_state.fullscreen) try self.window.setMaximized(!self.window.toplevel_state.maximized),
+                                .close => self.workspace.running = false,
+                                .none => {},
+                            };
+                        }
+                        return;
+                    }
+                    if (button == .left and self.settings_scroll_grab != null) {
+                        settings_input.settingsScrollbarMove(self, y);
+                        self.settings_scroll_grab = null;
+                    }
+                    if (button == .left and self.color_drag != null) {
+                        const channel = self.color_drag.?;
+                        self.color_drag = null;
+                        self.localFieldChange();
+                        try settings_input.colorPoint(self, channel, x);
+                    }
+                    try Gestures.pointerBodyUp(self, x, y, button, mods);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn drain(self: *App) !void {
+        self.observeClipboard();
+        if ((self.clipboard_displayed != null or self.clipboard_candidate != null) and !self.clipboardGeometryCurrent()) {
+            self.clipboard_displayed = null;
+            self.clipboard_press = null;
+            self.retireClipboardPresentation();
+        }
+        while (self.display.input.popDeliveryFor(self.window.surface)) |delivery| {
+            if (!self.workspace.running) return;
+            const event = switch (delivery) {
+                .ime => |provider| {
+                    if (provider == .transaction) {
+                        const batch = &provider.transaction.batch;
+                        if (batch.before != 0 or batch.after != 0 or batch.commit.length != 0 or batch.preedit.text.length != 0 or self.preedit.len != 0)
+                            self.cancelClipboardRead();
+                    }
+                    if (self.adapter.needsFence()) try self.finishModifier();
+                    self.providerEvent(&provider) catch |failure| self.report(failure);
+                    continue;
+                },
+                .input => |event| event,
+            };
+            // Non-owning pointer activity is not a keyboard fence.
+            if (self.adapter.needsFence()) switch (event.value) {
+                .key, .keyboard_enter, .keyboard_leave, .keyboard_map, .inherited_release, .button => try self.finishModifier(),
+                else => {},
+            };
+            self.clipboard_trigger = event.dataTrigger();
+            defer self.clipboard_trigger = null;
+            if (self.clipboard_approval != null and (self.clipboard_trigger != null or event.value == .keyboard_map or event.value == .pointer_leave))
+                self.clipboardSuperseded();
+            // Keep the delivered occurrence for asynchronous terminal output.
+            // Window owns the serial and consumes it once per selection.
+            if (self.broker) |broker| {
+                if (self.clipboard_trigger) |trigger| {
+                    self.osc52_trigger = trigger;
+                    broker.setWriteTicket(trigger.ticket);
+                } else if (event.value == .keyboard_map or event.value == .pointer_leave) {
+                    self.osc52_trigger = null;
+                    broker.setWriteTicket(0);
+                }
+            }
+            switch (event.value) {
+                .keyboard_enter => {
+                    self.focused = true;
+                    try self.gainKeyboard();
+                },
+                .keyboard_leave => {
+                    try self.loseKeyboard();
+                    try self.adapter.retireOccurrence(&self.keyboard);
+                    self.focused = false;
+                },
+                .keyboard_map => |map| {
+                    self.retireFieldPresentation();
+                    try self.adapter.replaceMap(&self.keyboard, map.modifiers);
+                },
+                .inherited_release => |m| {
+                    try self.adapter.inheritedRelease(m);
+                    self.keyboard.observeModifiers(self.adapter.modifierState());
+                },
+                .modifiers => |m| {
+                    if (try self.adapter.observe(m)) |fact| {
+                        self.sync_covers_modifier = false;
+                        // zig-audit: acknowledge discard
+                        // reason: Resolved modifiers are not repeat candidates.
+                        _ = try self.route(&fact);
+                    } else self.keyboard.observeModifiers(self.adapter.modifierState());
+                },
+                .key => |k| if (try self.adapter.key(&k)) |fact| {
+                    if (try self.route(&fact)) {
+                        // zig-audit: acknowledge discard
+                        // reason: False denotes an explicitly declined/stale repeat ticket.
+                        _ = try self.display.armRepeat(event, self.now, 60);
+                    }
+                },
+                else => self.pointerFact(event) catch |failure| self.report(failure),
+            }
+            self.window.invalidate();
+        }
+        if (self.pending_sync and self.display.sync == null) {
+            self.pending_sync = false;
+            if (self.sync_covers_modifier) try self.finishModifier();
+        }
+        if (self.adapter.needsFence() and !self.pending_sync) {
+            try self.display.barrier();
+            self.pending_sync = true;
+            self.sync_covers_modifier = true;
+        }
+        self.armClipboardConsent();
+    }
+    fn configure(self: *App) !void {
+        const logical = self.window.logical orelse return;
+        self.width = @floatFromInt(logical.width);
+        self.height = @floatFromInt(logical.height);
+        const next = @as(f32, @floatFromInt(self.window.scale)) / 120;
+        if (next == self.scale) return;
+        const replacement = try painter(self.renderer, self.fonts, next);
+        self.retireWorkspace();
+        self.painted_context = null;
+        self.ui_painter.deinit();
+        self.ui_painter = replacement;
+        self.scale = next;
+        self.header.deinit();
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |maybe| if (maybe) |p| {
+            const status = p.snapshot();
+            if (p.owner == null or status.failure != null or status.closed) continue;
+            workspace.configureFont(self, p, p.font_size, true) catch |failure| self.report(failure);
+        };
+    }
+    // The first bounded retention lane admits only a sole visible pane.
+    // Splits retain direct replay, so no optional cache can interfere
+    // with another visible pane's canonical texture admission.
+    fn retentionPane(self: *App) ?*Pane {
+        if (comptime !compute) return null;
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        return if (result.panes == 1 and self.pane().graphics_failure == null) self.pane() else null;
+    }
+
+    // Return hidden GPU residency before admission or output resize.
+    // The worker and immutable cut remain independently owned.
+    fn retainOnly(self: *App, keep: ?*Pane) !void {
+        if (comptime compute) {
+            var retired = false;
+            for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |t, index| for (t.?.panes, 0..) |maybe, slot| if (maybe) |p| {
+                if (!workspace.panePotentiallyVisible(self, index, slot)) {
+                    if (try p.canvas.releaseResidency()) retired = true;
+                } else if (p != keep) try p.canvas.releaseRetention();
+            };
+            if (retired) try self.renderer.flushUploads();
+        }
+    }
+
+    fn prepare(self: *App) !void {
+        try self.configure();
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
         for (places[0..result.panes]) |place| {
             const p = self.tab().panes[place.pane].?;
-            const active = place.pane == self.tab().tree.active;
-            try fill(self.renderer, place.rect, colors.panel);
-            const status = p.snapshot();
-            const outer = paneContent(place.rect);
-            const rect = terminalContent(place.rect, status.closed);
-            if (p.graphics_failure == null) {
-                if (p.owner) |owner| p.canvas.update(self.renderer, owner) catch |failure| {
-                    p.graphics_failure = failure;
-                };
+            if (p.owner) |owner| {
+                if (comptime compute) {
+                    switch (try p.canvas.prepareVisible(owner)) {
+                        .waiting => {},
+                        .ready => p.graphics_failure = null,
+                        .refused => |failure| {
+                            if (p.graphics_failure == null or p.graphics_failure.? != @as(workspace.GraphicsFailure, failure)) {
+                                self.retirePane(p);
+                                std.log.warn("GPU pane admission: {t}", .{failure});
+                            }
+                            p.graphics_failure = failure;
+                        },
+                    }
+                } else if (p.graphics_failure == null) {
+                    p.canvas.update(owner) catch |failure| {
+                        p.graphics_failure = failure;
+                    };
+                    if (p.graphics_failure == null) p.canvas.prepare() catch |failure| {
+                        p.graphics_failure = failure;
+                    };
+                }
             }
-            if (self.selecting) |dragging| if (dragging.pane == p and dragging.edge != 0)
-                try self.extendSelection(p, dragging.x, dragging.y);
+            if (self.selecting) |dragging| if (dragging.pane == p and dragging.edge != 0) try Gestures.extendSelection(self, p, dragging.x, dragging.y);
             if (p.owner) |owner| if (owner.takeInputActivity()) p.blink.reset();
-            if (active and status.selection_serial == p.selection_serial and status.selection_failure != null and p.selection_failure_reported != status.selection_serial) {
+            const status = p.snapshot();
+            if (place.pane == self.tab().tree.active and status.selection_serial == p.selection_serial and status.selection_failure != null and p.selection_failure_reported != status.selection_serial) {
                 p.selection_failure_reported = status.selection_serial;
                 self.report(status.selection_failure.?);
             }
-            if (p.canvas.frame()) |frame| {
-                try self.resizePane(p, .{ .x = rect.x, .y = rect.y, .width = rect.w, .height = rect.h }, frame, status);
-                const placed = terminalPlacement(rect, frame.surface, self.scale);
-                const cursor_focused = self.focused and active and !status.closed and p.graphics_failure == null and
-                    self.rename_editor == null and self.palette == null and self.settings_editor == null and self.chooser == null and p.finder == null and
-                    c.SDL_GetWindowFlags(self.window) & (c.SDL_WINDOW_HIDDEN | c.SDL_WINDOW_MINIMIZED) == 0;
-                const cursor_now = c.SDL_GetTicks();
-                const cursor_view = frame;
-                const show_cursor = p.blink.update(cursor_now, cursor_view, cursor_focused, .{ .policy = self.configuration.value.cursor_blink, .interval_ms = self.configuration.value.cursor_blink_interval_ms, .idle_ms = self.configuration.value.cursor_blink_idle_ms });
-                const cursor_display: canvas.CursorDisplay = if (!cursor_focused) .outline else if (show_cursor) .shown else .hidden;
-                const cursor_visual = p.motion.update(cursor_now, cursor_view, cursor_focused and show_cursor, .{ .enabled = self.configuration.value.cursor_motion, .duration_ms = self.configuration.value.cursor_motion_ms, .easing = self.configuration.value.cursor_easing, .effect = self.configuration.value.cursor_effect }, .{ placed.x, placed.y, placed.w, placed.h });
-                if (p.blink.deadline) |deadline| self.cursor_deadline = @min(self.cursor_deadline orelse deadline, deadline);
-                if (p.motion.deadline) |deadline| self.cursor_deadline = @min(self.cursor_deadline orelse deadline, deadline);
-                if (p.graphics_failure == null) p.canvas.draw(self.renderer, self.geometry, placed, self.scale, cursor_display, drawing.cursorStroke(@intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale)), self.configuration.value.cursor_outline_pixels), cursor_visual) catch |failure| {
-                    p.graphics_failure = failure;
-                };
-                if (p.graphics_failure == null) {
-                    clearClip(self.renderer);
-                    try self.drawScrollbar(p, placed, frame);
-                }
-            }
-            clearClip(self.renderer);
-            try self.drawFind(p, rect, status);
-            const failure: ?(CreationError || GraphicsFailure || terminal.Failure || terminal.PresentationFailure || terminal.ConfigureError) = if (p.creation_failure) |value| value else if (p.graphics_failure) |value| value else if (status.failure) |value| value else if (status.presentation_failure) |value| value else if (p.font_failure) |value| value else null;
-            if (failure != null or status.closed) {
-                const clip = drawing.clipBounds(outer);
-                if (!c.SDL_SetRenderClipRect(self.renderer, &clip)) return error.SDL;
-                defer clearClip(self.renderer);
-                if (failure) |value| {
-                    try fill(self.renderer, .{ .x = outer.x, .y = outer.y, .width = outer.w, .height = @min(28, outer.h) }, .{ .r = 96, .g = 35, .b = 43, .a = 255 });
-                    try self.drawText(@errorName(value), outer.x + 8, outer.y + 6);
-                } else {
-                    try self.drawText("Exited — Ctrl+Shift+R to restart", outer.x + 8, outer.y + 6);
-                }
-            }
+            if (p.canvas.frame()) |frame| try Gestures.resizePane(self, p, gestures.terminalContent(place.rect, status.closed), frame, status);
         }
-        if (result.panes > 1) for (places[0..result.panes]) |place| {
-            if (place.pane == self.tab().tree.active) try outline(self.renderer, place.rect, colors.border);
-        };
-        for (dividers[0..result.dividers]) |divider| try drawing.divider(self.renderer, divider.rect, divider.axis, 1, colors.border);
-        if (self.drag == .divider) {
-            for (dividers[0..result.dividers]) |divider|
-                if (self.drag.divider.contains(divider.node)) try self.drawDivider(divider, colors.accent);
-        } else if (self.hover_divider) |held| {
-            for (held.dividers[0..held.count]) |divider| try self.drawDivider(divider, colors.accent);
-        }
-        try self.drawToast(c.SDL_GetTicks());
-        if (self.palette != null) try self.drawPalette();
-        if (self.settings_editor != null) try self.drawSettings();
-        if (self.chooser != null) try self.drawChooser();
-        if (self.rename_editor) |*editor| try self.drawField(try self.renameField(), &editor.edit, editor.bytes[0..editor.len], "Automatic title", true);
-        try self.drawComposition();
-        const consent = try self.drawClipboardConsent();
-        if (!c.SDL_RenderPresent(self.renderer)) return error.SDL;
-        if (!std.meta.eql(self.clipboard_displayed, consent))
-            self.clipboard_displayed_ns = c.SDL_GetTicksNS();
-        self.clipboard_displayed = consent;
+        try self.header.prepare(self);
+    }
+    fn paint(self: *App, frame: W.Frame) !void {
+        const colors = try self.uiPalette();
+        const drawing = try self.renderer.begin(try target(std.mem.sliceAsBytes(frame.pixels), frame.layout.extent.width, frame.layout.extent.height, frame.layout.stride), null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact frame borrow ends at successful completion.
+        errdefer drawing.abort() catch unreachable;
+        try drawing.clear(rgb(colors.window));
+        try self.paintScene(try drawing.canvas(), colors);
+        try drawing.end();
+    }
+    fn paintScene(self: *App, root: DrawingCanvas, colors: Palette.Palette) !void {
+        const sink = Chrome{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
+        try self.header.draw(self, sink);
+        self.cursor_deadline = null;
+        self.painted_context = null;
+        self.field_used = false;
+        var places: [layout.pane_limit]layout.Placement = undefined;
+        var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
+        const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
         for (places[0..result.panes]) |place| {
             const p = self.tab().panes[place.pane].?;
-            if (p.graphics_failure == null) if (p.owner) |owner| owner.requestFrame();
+            const status = p.snapshot();
+            const rect = gestures.terminalContent(place.rect, status.closed);
+            try sink.fill(place.rect, colors.panel);
+            if (p.canvas.frame()) |cut| {
+                const placed = pointer.placement(rect, cut.surface, self.scale);
+                const focused = self.focused and place.pane == self.tab().tree.active and !self.overlay() and clipboard_ui.prompt(self) == null and !status.closed and p.graphics_failure == null;
+                const cfg = self.configuration.value;
+                const now = self.now / ms;
+                const composing = focused and self.preedit.len != 0;
+                const show = p.blink.update(now, cut, focused and !composing, .{ .policy = cfg.cursor_blink, .interval_ms = cfg.cursor_blink_interval_ms, .idle_ms = cfg.cursor_blink_idle_ms });
+                const mode: policy.CursorDisplay = if (!focused) .outline else if (show and !composing) .shown else .hidden;
+                const visual = p.motion.update(now, cut, focused and show and !composing, .{ .enabled = cfg.cursor_motion, .duration_ms = cfg.cursor_motion_ms, .easing = cfg.cursor_easing, .effect = cfg.cursor_effect }, .{ placed.x, placed.y, placed.width, placed.height });
+                if (p.blink.deadline) |d| self.cursor_deadline = @min(self.cursor_deadline orelse d, d);
+                if (p.motion.deadline) |d| self.cursor_deadline = @min(self.cursor_deadline orelse d, d);
+                const bounds = render.Rect{ .x = @intFromFloat(@round(placed.x * self.scale)), .y = @intFromFloat(@round(placed.y * self.scale)), .width = @intFromFloat(@floor(placed.width * self.scale)), .height = @intFromFloat(@floor(placed.height * self.scale)) };
+                if (p.graphics_failure == null and bounds.width != 0 and bounds.height != 0)
+                    p.canvas.draw(root, bounds, mode, workspace.cursorStroke(@intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale)), cfg.cursor_outline_pixels), visual) catch |failure| {
+                        if (comptime compute) return failure;
+                        p.graphics_failure = failure;
+                    };
+                if (p.graphics_failure == null) if (scrollbar.Bar.fromFrame(placed, cut, self.scale)) |bar| {
+                    const dragging = if (self.scrolling) |held| held.pane == p else false;
+                    try sink.fill(bar.track, if (dragging or self.isHovered(bar.track)) Palette.hover(colors.idle) else colors.idle);
+                    try sink.fill(bar.thumb, if (dragging or self.isHovered(bar.thumb)) Palette.hover(colors.border) else colors.border);
+                };
+                if (focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
+            }
+            if (p.finder) |*editor| {
+                const field = gestures.findField(rect);
+                try sink.fill(field, colors.active);
+                const active = place.pane == self.tab().tree.active and self.rename_editor == null and self.palette == null and self.settings_editor == null;
+                try self.drawField(sink, fields.findQuery(field), &editor.edit, editor.bytes[0..editor.len], "Find — type text", active);
+                var buffer: [128]u8 = undefined;
+                const info = fields.findInfo(field);
+                try sink.label(try fields.findLabel(status.search, editor.serial, &buffer), info, info.x, colors.text, self.scale);
+            }
+            const failure = if (p.creation_failure) |f| @errorName(f) else if (p.graphics_failure) |f| @errorName(f) else if (status.failure) |f| @errorName(f) else if (status.presentation_failure) |f| @errorName(f) else if (p.font_failure) |f| @errorName(f) else null;
+            if (failure != null or status.closed) {
+                const banner = layout.Rect{ .x = place.rect.x, .y = place.rect.y, .width = place.rect.width, .height = @min(28, place.rect.height) };
+                if (failure != null) try sink.fill(banner, .{ .r = 96, .g = 35, .b = 43, .a = 255 });
+                try sink.label(failure orelse "Exited - Ctrl+Shift+R to restart", banner, banner.x + 8, colors.text, self.scale);
+            }
+            if (result.panes > 1 and place.pane == self.tab().tree.active) try root.roundedRect(physical(place.rect, self.scale), .{ .radius = 0, .stroke = @as(f64, self.scale), .color = rgb(colors.border) });
         }
+        for (dividers[0..result.dividers]) |divider| {
+            const active = self.drag == .divider and self.drag.divider.contains(divider.node);
+            try sink.dividerStroke(divider, if (active) 2 else 1, if (active) colors.accent else colors.border);
+        }
+        if (self.hover_divider) |held| {
+            for (held.dividers[0..held.count]) |divider| try sink.dividerStroke(divider, 2, colors.accent);
+        }
+        if (workspace.toastState(self, self.now / ms)) |view| {
+            const width = try self.ui_painter.width(view.text()) / self.scale;
+            if (toast.geometry(self.width, self.height, self.headerHeight(), width, self.configuration.value.status_toast_position)) |rect| {
+                try sink.rounded(rect, colors.border, chrome.Geometry.chip_radius);
+                const inner = layout.Rect{ .x = rect.x + 1, .y = rect.y + 1, .width = @max(0, rect.width - 2), .height = @max(0, rect.height - 2) };
+                try sink.rounded(inner, colors.title, chrome.Geometry.chip_radius - 1);
+                try sink.label(view.text(), inner, inner.x + 12, colors.text, self.scale);
+            }
+        }
+        if (self.rename_editor) |*editor|
+            try self.drawField(sink, try fields.renameField(self), &editor.edit, editor.bytes[0..editor.len], "Automatic title", true);
+        if (self.palette != null) try picker.drawPalette(self, sink);
+        if (self.chooser != null) {
+            var chooser_sink = sink;
+            try font_chooser.drawChooser(self, &chooser_sink);
+        } else if (self.settings_editor != null) {
+            var settings_sink = sink;
+            try settings_paint.drawSettings(self, &settings_sink);
+        }
+        if (!self.field_used) self.retireWorkspace();
+        var consent_sink = sink;
+        self.clipboard_painted = try clipboard_ui.draw(self, &consent_sink);
+    }
+    fn presented(self: *App) void {
+        if (self.clipboard_painted) |consent| {
+            if (!std.meta.eql(self.clipboard_displayed, @as(?clipboard_ui.Consent, consent))) {
+                self.clipboard_displayed = null;
+                self.clipboard_press = null;
+                self.clipboard_candidate = consent;
+                self.clipboard_configures = self.window.configures;
+                self.clipboard_scale = self.window.scale;
+            }
+        } else {
+            self.clipboard_displayed = null;
+            self.clipboard_press = null;
+            self.clipboard_candidate = null;
+        }
+        for (self.tab().panes, 0..) |maybe, i| if (maybe) |p| {
+            // A GPU admission banner earns normal credit for subsequent
+            // canonical changes. The worker only publishes pending output.
+            if (workspace.panePotentiallyVisible(self, self.workspace.active, i) and (compute or p.graphics_failure == null)) if (p.owner) |owner| owner.requestFrame();
+        };
+    }
+    fn publishOsc52(self: *App, owner: *terminal.Terminal, sets: terminal.ClipboardSets) void {
+        const trigger = self.osc52_trigger orelse return;
+        const broker = self.broker orelse return;
+        if (broker.writeTicket(owner.occurrenceIdentity()) != trigger.ticket) return;
+        inline for (.{ sets.clipboard, sets.primary }, .{ &self.clipboard, &self.primary }) |pending, channel| {
+            if (pending) |set| {
+                if (set.ticket == trigger.ticket) {
+                    if (channel.*) |*selection| selection.publishOsc52(trigger, set.bytes) catch |failure| self.report(failure);
+                }
+            }
+        }
+    }
+
+    fn consequences(self: *App) !void {
+        try self.display.serviceActivation();
+        var attention = false;
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
+            const sets = owner.takeClipboardSets();
+            defer sets.deinit();
+            if (sets.clipboard != null or sets.primary != null) self.publishOsc52(owner, sets);
+            if (owner.takeAttention()) attention = true;
+        };
+        if (attention and !self.focused) {
+            // zig-audit: acknowledge discard
+            // reason: Window owns the exact pending/coalesced token receipt; no caller serial or focus grant.
+            _ = self.display.requestAttention(self.window.surface) catch |failure| {
+                self.report(failure);
+                return;
+            };
+        }
+    }
+    fn canPaint(self: *const App) bool {
+        if (comptime compute) return !self.window.closed and self.window.logical != null and self.window.callback == null;
+        return self.window.canDraw();
+    }
+    fn deadline(self: *const App) u64 {
+        var due = self.display.repeatDeadline() orelse std.math.maxInt(u64);
+        if (self.display.activationDeadline()) |d| due = @min(due, d);
+        // A dirty surface already requests the next available draw.
+        // Do not spin on an expired paint clock behind a frame callback.
+        if (!self.window.dirty or self.canPaint()) {
+            if (self.cursor_deadline) |d| due = @min(due, d * ms);
+            if (self.notice_len != 0) due = @min(due, self.notice_until * ms);
+            if (self.toast_done_until != 0) due = @min(due, self.toast_done_until * ms);
+            if (self.toast_animated) due = @min(due, (self.now / ms / toast.frame_ms + 1) * toast.frame_ms * ms);
+        }
+        if (self.selecting) |dragging| if (dragging.edge != 0) {
+            due = @min(due, self.selection_tick + 50 * ms);
+        };
+        return due;
+    }
+    fn deinit(self: *App) void {
+        self.setClipboardFocus(null);
+        if (self.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
+        self.clipboard = null;
+        if (self.primary) |*primary| primary.close() catch |failure| std.log.err("retire primary selection: {s}", .{@errorName(failure)});
+        self.primary = null;
+        if (self.chooser != null) font_chooser.releaseChooser(self);
+        settings_input.discardSettings(self);
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| workspace.destroyTab(self, value.?);
+        self.header.deinit();
+        self.retireWorkspace();
+        self.ui_painter.deinit();
+        if (comptime compute) for (&self.icon_textures) |*sizes| for (sizes) |texture| {
+            if (texture) |value| {
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Each cache slot owns exactly one live texture identity.
+                self.renderer.destroyTexture(value) catch unreachable;
+            }
+        };
     }
 };
 
-/// Owns SDL/application lifetime and graphical leases; terminal workers retain canonical authority.
+// Select one renderer and one presentation role for the process lifetime.
+// Wattle owns the Vulkan device, swapchain and exact foreign surface pin.
+const Presentation = struct {
+    renderer: *Renderer,
+    lease: if (compute) W.Surface.WsiLease else void = if (compute) undefined else {},
+
+    fn extent(surface: *W.Surface) !render.Extent {
+        const dimensions = (try surface.wsiLayout()).extent;
+        if (dimensions.width > 4096 or dimensions.height > 4096) return error.InvalidExtent;
+        return .{ .width = dimensions.width, .height = dimensions.height };
+    }
+
+    fn open(surface: *W.Surface) !Presentation {
+        if (comptime !compute) return .{ .renderer = try Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
+            .max_textures = 64 * 260 + 256,
+            .max_texture_bytes = 64 * 1024 * 1024,
+            .max_total_texture_bytes = 256 * 1024 * 1024,
+        } }) };
+        const size = try extent(surface);
+        const lease = try surface.acquireWsi();
+        errdefer surface.releaseWsi(lease) catch |failure| std.debug.panic("WSI pin retirement: {t}", .{failure});
+        const turn = try surface.beginWsiTurn(lease);
+        const constructed = Renderer.init(allocator, .{
+            .extent = size,
+            .max_targets = 2,
+            .sample_targets = true,
+            .max_textures = 510,
+            // Two descriptors are reserved for the window and optional
+            // active pane target. A texture is one image, not the entire retained VT inventory.
+            // Canonical images are bounded at 16 MiB; the admitted terminal
+            // and UI atlases are smaller. Keep the aggregate device budget.
+            .max_texture_bytes = VT.maximum_image_bytes,
+            .max_commands = 65536,
+            .mapping_coordinates = 2 * 1024 * 1024,
+            .max_allocation_bytes = 256 * 1024 * 1024,
+            .cold_upload_bytes = 4 * 1024 * 1024,
+            .rounded_geometry = true,
+            .composite = true,
+            .compute_tiles = true,
+            .wayland = .{
+                // zig-audit: acknowledge ptr_cast
+                // reason: Exact pinned wl_display ABI object.
+                .display = @ptrCast(lease.handles.display),
+                // zig-audit: acknowledge ptr_cast
+                // reason: Exact pinned wl_surface ABI object.
+                .surface = @ptrCast(lease.handles.surface),
+                .limits = .{ .max_images = 4, .max_live_payload_bytes = 256 * 1024 * 1024 },
+            },
+        });
+        const progress = surface.endWsiTurn(lease, turn);
+        const renderer = try constructed;
+        errdefer retireGpu(surface, lease, renderer);
+        switch (try progress) {
+            .idle, .transferred, .blocked, .interrupted => {},
+        }
+        return .{ .renderer = renderer, .lease = lease };
+    }
+
+    fn retireGpu(surface: *W.Surface, lease: W.Surface.WsiLease, renderer: *Renderer) void {
+        const turn = surface.beginWsiRetirement(lease) catch |failure| std.debug.panic("WSI retirement admission: {t}", .{failure});
+        // Never unpin live foreign resources after a failed GPU retirement.
+        renderer.deinit() catch |failure| std.debug.panic("GPU retirement: {t}", .{failure});
+        if (surface.endWsiTurn(lease, turn)) |progress| {
+            switch (progress) {
+                .idle, .transferred, .blocked, .interrupted => {},
+            }
+        } else |failure| switch (failure) {
+            error.ConnectionFailed, error.LibwaylandError => std.log.warn("WSI retirement transport: {t}", .{failure}),
+            else => std.debug.panic("WSI retirement: {t}", .{failure}),
+        }
+    }
+
+    fn deinit(self: Presentation, surface: *W.Surface) void {
+        if (comptime compute) {
+            retireGpu(surface, self.lease, self.renderer);
+            surface.releaseWsi(self.lease) catch |failure| std.debug.panic("WSI pin retirement: {t}", .{failure});
+        } else self.renderer.deinit();
+    }
+
+    // A deterministic scene refusal may occur during recording or the
+    // final tile/coordinate admission. This scope owns the abort before
+    // the caller releases any referenced resources.
+    fn recordScene(self: Presentation, app: *App) !void {
+        const drawing = try self.renderer.begin(null);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Exact recording lease until completion.
+        errdefer drawing.abort() catch unreachable;
+        const colors = try app.uiPalette();
+        try drawing.clear(rgb(colors.window));
+        try app.paintScene(try drawing.canvas(), colors);
+        try drawing.end();
+    }
+
+    // Preserve one prepared callback and foreign turn across a bounded
+    // retry. An already-enqueued present is recovered, never resubmitted.
+    // Only explicitly known Vulkan failures enter the recovery lane.
+    fn presentCompleted(self: Presentation) !gpu.PresentOutcome {
+        return self.renderer.presentWsi() catch |failure| switch (failure) {
+            error.SwapchainOutOfDate, error.GpuTimeout, error.HostMemoryExhausted, error.DeviceMemoryExhausted => blk: {
+                std.log.warn("WSI recover: {t}", .{failure});
+                if (try self.renderer.recoverWsi()) |receipt| break :blk receipt;
+                break :blk try self.renderer.presentWsi();
+            },
+            else => return failure,
+        };
+    }
+
+    fn draw(self: Presentation, app: *App) !void {
+        if (comptime !compute) {
+            if (try app.window.draw(app, App.paint) == .presented) app.presented();
+            return;
+        }
+        const size = try extent(app.window);
+        const retained_pane = app.retentionPane();
+        try app.retainOnly(retained_pane);
+        if (retained_pane) |pane| try pane.canvas.prepareRetention();
+        self.recordScene(app) catch |failure| switch (failure) {
+            error.CommandBudget, error.MappingBudget => {
+                // All scene commands are refused together. Do not guess
+                // which pane alone exceeded the shared capacity. Retire
+                // exact cuts (and their hit/IME authority), not workers.
+                std.log.warn("GPU scene admission: {t}", .{failure});
+                for (app.tab().panes, 0..) |maybe, slot| if (maybe) |p| {
+                    if (workspace.panePotentiallyVisible(app, app.workspace.active, slot) and p.canvas.frame() != null) {
+                        app.retirePane(p);
+                        try p.canvas.refuseCut();
+                        p.graphics_failure = if (failure == error.CommandBudget) error.CommandBudget else error.MappingBudget;
+                    }
+                };
+                // A single bounded diagnostic attempt uses the same UI
+                // and banner policy. No partial scene or silent fallback.
+                try self.recordScene(app);
+            },
+            else => return failure,
+        };
+        // Only a completed image may acquire the Window frame token.
+        // Exact recoverable refusals retry inside this same foreign turn;
+        // other failures are terminal and teardown retains the pin.
+        const frame = try app.window.prepareWsi(self.lease, .{ .width = size.width, .height = size.height });
+        const turn = try app.window.beginWsiTurn(self.lease);
+        const outcome = self.presentCompleted();
+        const progress = app.window.endWsiTurn(self.lease, turn);
+        switch (try progress) {
+            .idle, .transferred, .blocked, .interrupted => {},
+        }
+        switch (try outcome) {
+            .accepted => |receipt| if (!std.meta.eql(receipt.extent, size)) return error.PresentationExtent,
+            .rejected => |receipt| {
+                std.log.err("WSI present rejected: {t}", .{receipt.reason});
+                return error.PresentationRejected;
+            },
+        }
+        try app.window.presentedWsi(self.lease, frame);
+        app.presented();
+    }
+};
+
+const Wake = enum { transport, worker, timer, interrupted };
+// One exact connection interest plus the worker eventfd and live pipe jobs.
+fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard, primary: ?*selection_clipboard.Primary) !Wake {
+    if (try display.conn.dispatchPending() != 0) return .transport;
+    switch (try display.flushSome()) {
+        .idle, .transferred, .blocked, .interrupted => {},
+    }
+    var interest = display.interest() catch |failure| switch (failure) {
+        error.PendingEvents => return .transport,
+        else => return failure,
+    };
+    var admitted = true;
+    defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
+    var fds: [2 + 2 * selection_clipboard.interest_count]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    fds[0] = interest.poll;
+    fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+    var due = deadline;
+    if (clipboard) |value| try value.interests(fds[2..][0..selection_clipboard.interest_count], &due);
+    if (primary) |value| try value.interests(fds[2 + selection_clipboard.interest_count ..][0..selection_clipboard.interest_count], &due);
+    var result = try api.wait.until(&fds, due);
+    if (result == .timeout) result = try api.wait.readyNow(&fds);
+    switch (result) {
+        .timeout => return .timer,
+        .interrupted => return .interrupted,
+        .ready => {
+            interest.poll.revents = fds[0].revents;
+            admitted = false;
+            try display.advance(interest);
+            if (fds[1].revents != 0) {
+                if (try wake.drain(fd) != 0) return .worker;
+            }
+            return .transport;
+        },
+    }
+}
+fn repeatAllowed(k: api.input.Key) bool {
+    return k.pressed and !k.compose_consumed;
+}
+
+/// Selected Local executable entrypoint.
 pub fn main(initial: std.process.Init) !void {
     var init = initial;
     const args = init.minimal.args.vector;
     if (args.len == 2 and std.mem.eql(u8, std.mem.span(args[1]), "--version")) {
-        std.debug.print("Howl {s} (Zig SDL app)\n", .{version});
+        std.debug.print("Howl {s} (Zig Wattle app)\n", .{options.version});
         return;
     }
     if (args.len != 1) return error.InvalidArguments;
-    // Zig 0.17.0-dev.1980+e78ea8f2c retains the original POSIX environment length.
-    // SDL consumes Wayland activation tokens with unsetenv, invalidating that view.
-    // Own both child inheritance and I/O's environment before entering SDL.
-    const inherited = try profileEnvironment(allocator, init.environ_map, &.{});
+    const inherited = try workspace.profileEnvironment(allocator, init.environ_map, &.{});
     defer inherited.block.deinit(allocator);
     var threaded = std.Io.Threaded.init(allocator, .{ .environ = inherited });
     defer threaded.deinit();
-    var clipboard_provider = native_clipboard.Provider.init(allocator);
-    // SDL_Quit must retire callbacks before the provider address disappears.
-    defer clipboard_provider.deinitAfterQuit();
-    var broker = clipboard_broker.Broker.init(threaded.io());
-    defer broker.deinit();
     init.minimal.environ = inherited;
     init.io = threaded.io();
-    if (!c.SDL_SetAppMetadata("Howl", version, "io.github.laurenceguws.howl") or !c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
     var configuration = try config.Config.load(allocator, init.io, init.environ_map);
     defer configuration.deinit();
-    var fonts = try font_owner.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
+    var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
     defer fonts.deinit();
-    const window = c.SDL_CreateWindow("Howl", 1000, 650, c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    const scale = c.SDL_GetWindowDisplayScale(window);
-    if (!std.math.isFinite(scale) or scale <= 0 or scale > 8) return error.DisplayScale;
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(allocator, &fonts, 15 * scale);
-    defer ui_fonts.deinit();
-    const renderer = c.SDL_CreateRenderer(window, null) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try fonts.configureTextureLimit(c.SDL_GetNumberProperty(c.SDL_GetRendererProperties(renderer), c.SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0));
-    if (!c.SDL_SetRenderVSync(renderer, 1) or !c.SDL_StartTextInput(window)) return error.SDL;
-    const wake_event = c.SDL_RegisterEvents(1);
-    if (wake_event == std.math.maxInt(u32)) return error.SDL;
-    const geometry = try allocator.create(canvas.Geometry);
-    defer allocator.destroy(geometry);
-    geometry.* = .{};
-    var app: App = .{
-        .init = init,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = geometry,
-        .wake_event = wake_event,
-        .window_visibility = c.SDL_GetWindowFlags(window) & (c.SDL_WINDOW_HIDDEN | c.SDL_WINDOW_MINIMIZED),
-        .scale = scale,
-        .bindings = try keybindings.Bindings.fromOverrides(configuration.value.keybindings),
-        .focused = c.SDL_GetWindowFlags(window) & c.SDL_WINDOW_INPUT_FOCUS != 0,
-        // Select only the currently qualified Wayland provider. Other
-        // operating systems/drivers retain the existing refusal policy.
-        .clipboard_host = if (std.mem.eql(u8, std.mem.span(c.SDL_GetCurrentVideoDriver()), "wayland"))
-            .{ .broker = &broker, .provider = .{ .native = &clipboard_provider } }
-        else
-            null,
-    };
-    defer app.deinit();
-    if (!c.SDL_SetWindowHitTest(window, windowHitTest, &app) or !c.SDL_SetWindowBordered(window, false)) return error.SDL;
-    // zig-audit: acknowledge discard
-    // reason: Callback retirement is best-effort immediately before SDL destroys this owned window.
-    defer _ = c.SDL_SetWindowHitTest(window, null, null);
-    try app.createTab(try app.startup(), null);
-    var redraw = true;
-    while (app.workspace.running) {
-        // Process older copied legacy sets before admitting a new offer.
-        // Desktop service must not depend on a rendered frame.
-        try app.desktopHost();
-        app.clipboardTurn();
-        if (redraw) try app.draw();
-        redraw = false;
-        app.selectionTick() catch |failure| app.report(failure);
-        var event: c.SDL_Event = undefined;
-        if (app.waitTimeout(c.SDL_GetTicks())) |timeout| {
-            if (!c.SDL_WaitEventTimeout(&event, timeout)) {
-                redraw = true;
-                continue;
-            }
-        } else if (!c.SDL_WaitEvent(&event)) return error.SDL;
-        while (true) {
-            if (app.processEvent(event)) redraw = true;
-            if (!app.workspace.running or !c.SDL_PollEvent(&event)) break;
-        }
-        if (app.workspace.running) app.keyboard.flushPending() catch |failure| {
-            app.report(failure);
-            redraw = true;
-        };
+    const fd = try wake.open();
+    defer wake.close(fd);
+    var domain = api.Domain.init(1);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Display retirement releases the only connection in the domain.
+    defer domain.deinit() catch unreachable;
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
+    defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
+    const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
+    while (!display.ready()) {
+        if (try waitFor(display, fd, startup_deadline, null, null) == .timer) return error.DisplayTimeout;
     }
-}
-fn setClipboard(bytes: []const u8) !void {
-    const text = try allocator.dupeSentinel(u8, bytes, 0);
-    defer allocator.free(text);
-    if (!c.SDL_SetClipboardText(text)) return error.SDLClipboard;
-}
-
-const profileEnvironment = workspace.profileEnvironment;
-
-// zig-audit: acknowledge anyopaque
-// reason: SDL callback userdata is the stable application owner; never retained by a terminal worker.
-fn windowHitTest(window: ?*c.SDL_Window, point: [*c]const c.SDL_Point, data: ?*anyopaque) callconv(.c) c.SDL_HitTestResult {
-    // zig-audit: acknowledge ptr_cast
-    // reason: SDL returns the stable App address installed for this owned window.
-    // zig-audit: acknowledge align_cast
-    // reason: SDL returns the stable App address installed for this window; callback ends before App retirement.
-    const app: *App = @ptrCast(@alignCast(data.?));
-    if (app.drag != .none or app.chrome_pressed != .none or app.pointer_buttons != 0) return c.SDL_HITTEST_NORMAL;
-    var width: c_int = 0;
-    var height: c_int = 0;
-    if (!c.SDL_GetWindowSize(window, &width, &height)) return c.SDL_HITTEST_NORMAL;
-    const flags = c.SDL_GetWindowFlags(window);
-    return switch (chrome.hit(@floatFromInt(point.*.x), @floatFromInt(point.*.y), @floatFromInt(width), @floatFromInt(height), app.headerTabs(@floatFromInt(width)), .{
-        .maximized = flags & c.SDL_WINDOW_MAXIMIZED != 0,
-        .fullscreen = flags & c.SDL_WINDOW_FULLSCREEN != 0,
-    }, app.headerHeight() != 0)) {
-        .normal => c.SDL_HITTEST_NORMAL,
-        .move => c.SDL_HITTEST_DRAGGABLE,
-        .top_left => c.SDL_HITTEST_RESIZE_TOPLEFT,
-        .top_right => c.SDL_HITTEST_RESIZE_TOPRIGHT,
-        .bottom_left => c.SDL_HITTEST_RESIZE_BOTTOMLEFT,
-        .bottom_right => c.SDL_HITTEST_RESIZE_BOTTOMRIGHT,
-        .top => c.SDL_HITTEST_RESIZE_TOP,
-        .bottom => c.SDL_HITTEST_RESIZE_BOTTOM,
-        .left => c.SDL_HITTEST_RESIZE_LEFT,
-        .right => c.SDL_HITTEST_RESIZE_RIGHT,
+    const create = if (compute) W.Surface.createWsi else W.Surface.create;
+    const surface = try create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
+    defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
+    if (comptime compute) {
+        const configure_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
+        while (surface.logical == null and !surface.closed) {
+            if (try waitFor(display, fd, configure_deadline, null, null) == .timer) return error.ConfigureTimeout;
+        }
+        if (surface.closed) return;
+    }
+    const presentation = try Presentation.open(surface);
+    defer presentation.deinit(surface);
+    const renderer = presentation.renderer;
+    var broker = clipboard_broker.Broker.initFocusedWrites(init.io);
+    defer broker.deinit();
+    var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
+    defer app.deinit();
+    app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
+        error.ClipboardUnavailable, error.SeatRequired => null,
+        else => return failure,
     };
-}
-const outline = drawing.outline;
-const fill = drawing.fill;
-const setClip = drawing.setClip;
-const clearClip = drawing.clearClip;
-fn mouseButton(button: u8) ?vt.Terminal.MouseButton {
-    return switch (button) {
-        c.SDL_BUTTON_LEFT => .left,
-        c.SDL_BUTTON_MIDDLE => .middle,
-        c.SDL_BUTTON_RIGHT => .right,
-        else => null,
+    if (app.clipboard != null) app.broker = &broker;
+    app.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
+        error.PrimarySelectionUnavailable, error.SeatRequired => null,
+        else => return failure,
     };
-}
-fn paneContent(rect: layout.Rect) c.SDL_FRect {
-    return .{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height };
-}
-fn terminalContent(rect: layout.Rect, closed: bool) c.SDL_FRect {
-    return paneContent(@import("workspace_pointer.zig").terminalContent(rect, closed));
-}
-// Incumbent SDL rectangle vocabulary stops at this conversion.
-fn terminalPlacement(available: c.SDL_FRect, surface: commands.Size, scale: f32) c.SDL_FRect {
-    const placed = pointer.placement(.{ .x = available.x, .y = available.y, .width = available.w, .height = available.h }, surface, scale);
-    return .{ .x = placed.x, .y = placed.y, .w = placed.width, .h = placed.height };
-}
-const physicalSurface = workspace.physicalSurface;
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len > haystack.len) return false;
-    for (0..haystack.len - needle.len + 1) |i| if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
-    return false;
+    app.now = try api.wait.nowNs();
+    try workspace.createTab(&app, try workspace.startup(&app), null);
+    while (app.workspace.running and !surface.closed) {
+        app.now = try api.wait.nowNs();
+        try app.drain();
+        if (!app.workspace.running or surface.closed) break;
+        if (app.visibility_retry_pending) workspace.syncVisible(&app);
+        try app.consequences();
+        app.now = try api.wait.nowNs();
+        app.clipboardTurn();
+        try Gestures.selectionTick(&app);
+        const paint = app.canPaint() and surface.dirty;
+        if (paint) {
+            if (comptime compute) {
+                const size = try Presentation.extent(surface);
+                if (!std.meta.eql(renderer.extent(), size)) {
+                    try app.retainOnly(null);
+                    try renderer.resizeWithExecution(size);
+                } else {
+                    try app.retainOnly(app.retentionPane());
+                }
+            }
+            try app.prepare();
+        }
+        // Cursor requests need pointer focus, even while a frame is pending.
+        if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
+        if (paint) try presentation.draw(&app);
+        try app.imeTurn();
+        const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null);
+        app.now = try api.wait.nowNs();
+        if (reason == .worker or reason == .timer) surface.invalidate();
+        if (!display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {
+            if (try display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
+        }
+    }
 }
 
 test {
+    std.testing.refAllDecls(field_view);
     std.testing.refAllDecls(canvas);
+    std.testing.refAllDecls(key);
+    std.testing.refAllDecls(mouse);
     std.testing.refAllDecls(terminal);
-    std.testing.refAllDecls(font_owner);
+    std.testing.refAllDecls(fonts_module);
     std.testing.refAllDecls(layout);
-    std.testing.refAllDecls(keybindings);
-    std.testing.refAllDecls(input);
     std.testing.refAllDecls(pointer);
-    std.testing.refAllDecls(composition);
-    std.testing.refAllDecls(@import("config.zig"));
+    std.testing.refAllDecls(bindings_module);
+    std.testing.refAllDecls(config);
     std.testing.refAllDecls(settings);
-    std.testing.refAllDecls(discovery);
     std.testing.refAllDecls(picker);
-    std.testing.refAllDecls(appearance);
-    std.testing.refAllDecls(drawing);
-    std.testing.refAllDecls(color_config);
+    std.testing.refAllDecls(desktop);
+    std.testing.refAllDecls(selection_clipboard);
+    std.testing.refAllDecls(clipboard_broker);
+    std.testing.refAllDecls(Header);
+    std.testing.refAllDecls(Palette);
+    std.testing.refAllDecls(@import("selection.zig"));
+    std.testing.refAllDecls(@import("discovery.zig"));
     std.testing.refAllDecls(@import("settings_ui_test.zig"));
 }
 
-test "retained chrome identity ignores terminal work and detects every painted header input" {
-    var initial: HeaderPicture = .{
-        .width = 900,
-        .scale = 1,
-        .count = 2,
-        .active = 0,
-        .fitted = false,
-        .hovered = .none,
-        .dragging_tab = false,
-        .drag_x = 0,
-        .maximized = false,
-        .colors = try appearance.palette("howl_dark"),
-    };
-    initial.labels[0].set("shell");
-    initial.labels[1].set("editor");
-    var changed = initial;
-    try std.testing.expect(initial.eql(&changed));
-    changed.labels[1].set("build");
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.hovered = .{ .tab_close = 1 };
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.action_hover = .plus;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.dragging_tab = true;
-    changed.drag_x = 70;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.width = 901;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.scale = 1.25;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.colors.accent.r +%= 1;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.maximized = true;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.fitted = true;
-    try std.testing.expect(!initial.eql(&changed));
-    changed = initial;
-    changed.active = 1;
-    try std.testing.expect(!initial.eql(&changed));
-}
-
-test "retained and direct header pixels agree across hover, drag, fitted widths and scale" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
-    const a = std.testing.allocator;
-    const window = c.SDL_CreateWindow("header retention", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    const surface = c.SDL_CreateSurface(1050, 72, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var fonts = try testFonts(a);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
-    defer ui_fonts.deinit();
-    var configuration = config.Config.defaults(a);
-    defer configuration.deinit();
-    var first: Tab = .{ .recipe = undefined };
-    var second: Tab = .{ .recipe = undefined };
-    try first.title.set("Shell");
-    try second.title.set("Editor 界");
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .width = 1000,
-        .height = 650,
-        .bindings = try keybindings.Bindings.init(),
-        .workspace = .{ .tab_count = 2 },
-    };
-    app.workspace.tabs[0] = &first;
-    app.workspace.tabs[1] = &second;
-    defer app.header_cache.deinit();
-    const expected = try a.alloc(c.SDL_Color, 1050 * 72);
-    defer a.free(expected);
-
-    for (0..13) |step| {
-        app.hover_point = null;
-        app.drag = .none;
-        app.workspace.active = if (step >= 8) 1 else 0;
-        configuration.value.tab_width = if (step >= 9) .fit else .fixed;
-        configuration.value.app_theme = if (step >= 10) "slate" else "howl_dark";
-        app.width = if (step >= 11) 760 else 1000;
-        app.scale = if (step >= 11) 1.25 else 1;
-        const tabs = app.headerTabs(app.width);
-        const hovered: ?layout.Rect = switch (step) {
-            1 => tabs.body(0),
-            2 => tabs.close(1).?,
-            3, 7 => tabs.plus(),
-            4 => tabs.profiles(),
-            5 => chrome.settings(app.width),
-            6 => chrome.control(.close, app.width),
-            else => null,
-        };
-        if (hovered) |rect| app.hover_point = .{ .x = rect.x + rect.width / 2, .y = rect.y + rect.height / 2 };
-        if (step == 7) {
-            app.drag = .{ .tab = chrome.Drag.begin(tabs.tab(0), tabs.tab(0).x + 15) };
-            app.drag.tab.x += 70;
-        }
-        if (step == 12) try second.title.set("Renamed tab");
-        const picture = try app.headerPicture();
-        if (step == 7) {
-            try std.testing.expect(picture.hovered == .none);
-            try std.testing.expect(picture.action_hover == .plus);
-        }
-        const width: usize = @intFromFloat(@ceil(app.width * app.scale));
-        const height: usize = @intFromFloat(@ceil(chrome.height * app.scale));
-        try std.testing.expect(width <= 1050 and height <= 72);
-        if (!c.SDL_SetRenderTarget(renderer, null) or !c.SDL_SetRenderClipRect(renderer, null) or
-            !c.SDL_SetRenderScale(renderer, app.scale, app.scale) or
-            !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-        try app.drawHeader(&picture);
-        if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-        for (0..height) |y| {
-            for (0..width) |x| expected[y * width + x] = try testPixel(surface, @intCast(x), @intCast(y));
-        }
-
-        if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-        try app.drawRetainedHeader();
-        if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-        try std.testing.expect(app.header_cache.picture.?.eql(&picture));
-        if (app.scale != 1) {
-            // SDL target-texture resampling differs from direct primitive
-            // rasterization at fractional scale. Compare the actual retained
-            // path against a fresh rebuild instead of accepting a wide pixel
-            // tolerance against a different rendering path.
-            for (0..height) |y| {
-                for (0..width) |x| expected[y * width + x] = try testPixel(surface, @intCast(x), @intCast(y));
-            }
-            app.header_cache.deinit();
-        }
-        for (0..2) |pass| {
-            if (!c.SDL_SetRenderClipRect(renderer, null) or !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-            try app.drawRetainedHeader();
-            if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-            for (0..height) |y| for (0..width) |x| {
-                const actual = try testPixel(surface, @intCast(x), @intCast(y));
-                if (!std.meta.eql(expected[y * width + x], actual)) {
-                    std.debug.print("header mismatch step={d} pass={d} xy={d},{d} expected={any} actual={any}\n", .{ step, pass, x, y, expected[y * width + x], actual });
-                    return error.HeaderPixelMismatch;
-                }
-            };
-        }
-        const retained = app.header_cache.texture.?;
-        try app.drawRetainedHeader();
-        try std.testing.expectEqual(retained, app.header_cache.texture.?);
-    }
-
-    // A captured picture, including glyph colour and maximize shape, must not
-    // consult the current app state when it paints a previously accepted cut.
-    const frozen = try app.headerPicture();
-    const width: usize = @intFromFloat(@ceil(frozen.width * frozen.scale));
-    const height: usize = @intFromFloat(@ceil(chrome.height * frozen.scale));
-    if (!c.SDL_SetRenderTarget(renderer, null) or !c.SDL_SetRenderClipRect(renderer, null) or
-        !c.SDL_SetRenderScale(renderer, frozen.scale, frozen.scale) or
-        !c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-    try app.drawHeader(&frozen);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    for (0..height) |y| {
-        for (0..width) |x| expected[y * width + x] = try testPixel(surface, @intCast(x), @intCast(y));
-    }
-    app.hover_point = .{ .x = 15, .y = 15 };
-    app.workspace.active = 0;
+test "hover tracks stationary pointers, split junctions, grabs and modal fields" {
+    var cfg = config.Config.defaults(std.testing.allocator);
+    defer cfg.deinit();
+    cfg.value.hide_single_tab = true;
+    var tab: workspace.Tab = .{ .recipe = undefined };
+    var app: App = .{ .init = undefined, .configuration = &cfg, .fonts = undefined, .display = undefined, .window = undefined, .renderer = undefined, .wake_fd = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined, .workspace = .{ .tab_count = 1 } };
+    app.workspace.tabs[0] = &tab;
+    app.hover_point = .{ .x = 500, .y = 325 };
+    try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
+    try std.testing.expectEqual(1, try tab.tree.split(.horizontal));
+    const split = try Gestures.hover(&app);
+    try std.testing.expectEqual(.ew_resize, split.shape);
+    try std.testing.expectEqual(1, split.preview.?.count);
+    app.width = 1200;
+    try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
     app.width = 1000;
-    app.scale = 1;
-    configuration.value.tab_width = .fixed;
-    configuration.value.app_theme = "howl_dark";
-    if (!c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-    try app.drawHeader(&frozen);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    for (0..height) |y| for (0..width) |x| {
-        try std.testing.expectEqual(expected[y * width + x], try testPixel(surface, @intCast(x), @intCast(y)));
-    };
-
-    var maximized = frozen;
-    maximized.maximized = !frozen.maximized;
-    if (!c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) or !c.SDL_RenderClear(renderer)) return error.SDL;
-    try app.drawHeader(&maximized);
-    if (!c.SDL_RenderPresent(renderer)) return error.SDL;
-    const control = chrome.control(.maximize, frozen.width);
-    var changed: usize = 0;
-    const left: usize = @intFromFloat(@floor(control.x * frozen.scale));
-    const right: usize = @intFromFloat(@ceil((control.x + control.width) * frozen.scale));
-    const top: usize = @intFromFloat(@floor(control.y * frozen.scale));
-    const bottom: usize = @intFromFloat(@ceil((control.y + control.height) * frozen.scale));
-    for (top..bottom) |y| for (left..right) |x| {
-        if (!std.meta.eql(expected[y * width + x], try testPixel(surface, @intCast(x), @intCast(y)))) changed += 1;
-    };
-    try std.testing.expect(changed > 0);
+    try std.testing.expectEqual(2, try tab.tree.split(.vertical));
+    tab.tree.active = 0;
+    try std.testing.expectEqual(3, try tab.tree.split(.vertical));
+    const before = tab.tree;
+    const corner = try Gestures.hover(&app);
+    try std.testing.expectEqual(.move, corner.shape);
+    try std.testing.expectEqual(3, corner.preview.?.count);
+    app.hover_point = .{ .x = 500, .y = 100 };
+    const segment = try Gestures.hover(&app);
+    try std.testing.expectEqual(1, segment.preview.?.count);
+    try std.testing.expect(segment.preview.?.dividers[0].rect.height < app.height);
+    try std.testing.expectEqualDeep(before, tab.tree);
+    app.hover_point = .{ .x = 100, .y = 325 };
+    try std.testing.expectEqual(.ns_resize, (try Gestures.hover(&app)).shape);
+    app.drag = .{ .divider = tab.tree.grab(app.terminalBody(), 100, 325).? };
+    app.hover_point = .{ .x = 30, .y = 20 };
+    const held = try Gestures.hover(&app);
+    try std.testing.expectEqual(.ns_resize, held.shape);
+    try std.testing.expect(held.preview == null);
+    app.drag = .none;
+    app.rename_editor = .{ .tab = &tab };
+    try std.testing.expectEqual(.text, (try Gestures.hover(&app)).shape);
+    app.hover_point = .{ .x = 500, .y = 325 };
+    try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
+    app.rename_editor = null;
+    app.hover_point = null;
+    try std.testing.expectEqualDeep(gestures.Hover{}, try Gestures.hover(&app));
 }
 
-test "header pointer dispatch matches chrome targets and preserves close, drag and overlays" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    const window = c.SDL_CreateWindow("header click routing", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    var environment = std.process.Environ.Map.init(std.testing.allocator);
-    defer environment.deinit();
-    var configuration = config.Config.defaults(std.testing.allocator);
-    defer configuration.deinit();
-    // An empty font catalogue makes tab creation exercise the host's
-    // unavailable-pane path without launching a process or opening a font.
-    var fonts: font_owner.Fonts = .{ .allocator = allocator };
-    defer fonts.deinit();
-    for ([_]f32{ 600, 600, 1000, 1000 }, [_]bool{ false, true, false, true }) |width, fit| {
-        configuration.value.tab_width = if (fit) .fit else .fixed;
-        var app: App = .{
-            .init = .{
-                .minimal = .{ .environ = .empty, .args = undefined },
-                .arena = undefined,
-                .gpa = allocator,
-                .io = threaded.io(),
-                .environ_map = &environment,
-                .preopens = undefined,
-            },
-            .configuration = &configuration,
-            .fonts = &fonts,
-            .window = window,
-            .renderer = undefined,
-            .ui_fonts = undefined,
-            .geometry = undefined,
-            .wake_event = 0,
-            .scale = 1,
-            .width = width,
-            .height = 650,
-            .bindings = try keybindings.Bindings.init(),
-        };
-        defer app.deinit();
-        try app.createTab(try configuration.profile(0), null);
-        try app.createTab(try configuration.profile(0), null);
-        try std.testing.expect(app.workspace.tabs[0].?.panes[0].?.owner == null);
-        try std.testing.expect(app.workspace.tabs[1].?.panes[0].?.owner == null);
-        const survivor = app.workspace.tabs[1].?;
-        const tabs = app.headerTabs(app.width);
-        const close = tabs.close(0).?;
-        const close_x = close.x + close.width / 2;
-        const y = close.y + close.height / 2;
-        try std.testing.expectEqualDeep(chrome.HeaderTarget{ .tab_close = 0 }, chrome.headerAt(tabs, close_x, y));
-        try app.pointerDown(close_x, y, .left, .{}, 1);
-        try std.testing.expectEqual(@as(u8, 1), app.workspace.tab_count);
-        try std.testing.expectEqual(@as(u8, 0), app.workspace.active);
-        try std.testing.expectEqual(survivor, app.workspace.tabs[0].?);
-        try std.testing.expect(app.consume_left_release and app.workspace.running);
-        app.consume_left_release = false;
-
-        const plus = app.headerTabs(app.width).plus();
-        try app.pointerDown(plus.x + 10, plus.y + 15, .left, .{}, 1);
-        try std.testing.expectEqual(@as(u8, 2), app.workspace.tab_count);
-        try std.testing.expectEqual(@as(u8, 1), app.workspace.active);
-        try std.testing.expect(app.consume_left_release);
-        app.consume_left_release = false;
-
-        const body = app.headerTabs(app.width).body(0);
-        try app.pointerDown(body.x + 12, body.y + 12, .left, .{}, 1);
-        try std.testing.expectEqual(@as(u8, 0), app.workspace.active);
-        try std.testing.expect(app.drag == .tab);
-        try std.testing.expectEqual(app.headerTabs(app.width).tab(0).x, app.drag.tab.x);
-        app.cancelDrag();
-        app.consume_left_release = false;
-        try app.pointerDown(body.x + 12, body.y + 12, .left, .{}, 2);
-        try std.testing.expect(app.rename_editor != null and app.drag == .none);
-        try app.finishRename(false);
-
-        const menu = app.headerTabs(app.width).profiles();
-        try app.pointerDown(menu.x + 10, menu.y + 15, .left, .{}, 1);
-        try std.testing.expect(app.palette != null and app.palette.?.profile);
-        app.palette = null;
-        const settings_rect = chrome.settings(app.width);
-        try app.pointerDown(settings_rect.x + 10, settings_rect.y + 15, .left, .{}, 1);
-        try std.testing.expect(app.settings_editor != null);
-        try app.toggleSettings();
-        try std.testing.expect(app.settings_editor == null);
-
-        // Native caption actions intercept before tab dispatch, and a release
-        // outside the pressed control must never close the window.
-        const native = chrome.control(.close, app.width);
-        var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-        event_value.button = .{ .type = c.SDL_EVENT_MOUSE_BUTTON_DOWN, .button = c.SDL_BUTTON_LEFT, .x = native.x + 8, .y = native.y + 8 };
-        try app.event(event_value);
-        try std.testing.expectEqual(chrome.Button.close, app.chrome_pressed);
-        event_value.button.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
-        event_value.button.x = app.headerTabs(app.width).caption().x;
-        try app.event(event_value);
-        try std.testing.expectEqual(chrome.Button.none, app.chrome_pressed);
-        try std.testing.expect(app.workspace.running);
-        const caption = app.headerTabs(app.width).caption();
-        if (caption.width > 0) {
-            try std.testing.expectEqualDeep(chrome.HeaderTarget.caption, chrome.headerAt(app.headerTabs(app.width), caption.x + caption.width / 2, caption.y + 15));
-        }
-    }
+test "painted context keeps committed scalar offsets and clamps physical anchor to surface" {
+    const bytes = "e\xcc\x81";
+    const edit: widgets.Text = .{ .editor = try @import("wattle_ui_editor").Editor.init(bytes, 1, 0) };
+    const context = try FieldContext.capture(7, bytes, edit, .{ .x = 321, .y = 15, .width = 1.5, .height = 27 }, 1.5, 214, 30, .other);
+    const wire = context.wire();
+    try std.testing.expectEqualStrings(bytes, wire.surrounding.?.text);
+    try std.testing.expectEqual(@as(i32, 1), wire.surrounding.?.cursor);
+    try std.testing.expectEqual(@as(i32, 0), wire.surrounding.?.anchor);
+    try std.testing.expectEqual(api.ime.Rectangle{ .x = 213, .y = 10, .width = 1, .height = 18 }, wire.rectangle.?);
 }
 
-test "command palette exposes every mapping including directional multiplexing commands" {
-    var configuration = config.Config.defaults(std.testing.allocator);
-    defer configuration.deinit();
-    var p: Palette = .{};
-    var indices: [palette_limit]usize = undefined;
-    const count = try p.indices(&configuration, &indices);
-    try std.testing.expectEqual(keybindings.definitions.len, count);
-    const query = "FOCUS PANE";
-    @memcpy(p.query[0..query.len], query);
-    p.len = query.len;
-    try std.testing.expectEqual(@as(usize, 4), try p.indices(&configuration, &indices));
-    for (indices[0..4]) |index| try std.testing.expect(keybindings.definitions[index].target == .pane_focus);
-    p = .{ .profile = true };
-    try std.testing.expectEqual(@as(usize, 3), try p.indices(&configuration, &indices));
+test "terminal context exposes only the exact worker and bounded candidate geometry" {
+    const context = FieldContext.captureTerminal(9, 71, .{ .x = 321, .y = 15, .width = 1.5, .height = 27 }, 1.5, 214, 30, .other);
+    const wire = context.wire();
+    try std.testing.expectEqual(@as(?u64, 71), context.worker);
+    try std.testing.expectEqual(@as(u64, 9), context.epoch);
+    try std.testing.expect(wire.surrounding == null);
+    try std.testing.expectEqual(@as(u32, 13), @as(u32, @backingInt(wire.content.?.purpose)));
+    try std.testing.expectEqual(api.ime.Rectangle{ .x = 213, .y = 10, .width = 1, .height = 18 }, wire.rectangle.?);
+    try std.testing.expectError(error.NoImeSurroundingText, context.surrounding.guardDeletion("", .{}, &.{ .before = 1 }));
 }
 
-test "profile palette uses saved recipes and resolves its configured default" {
-    var configuration = try config.Config.parse(std.testing.allocator, std.testing.io,
-        \\{"schema":1,"terminal_font_pixels":15,"app_theme":"howl_dark","default_profile":"build","profiles":[{"id":"build","name":"Build shell","shell":"/bin/sh","command":"exec sh","font_pixels":19}]}
-    );
-    defer configuration.deinit();
-    var p: Palette = .{ .profile = true };
-    var indices: [palette_limit]usize = undefined;
-    try std.testing.expectEqual(@as(usize, 4), try p.indices(&configuration, &indices));
-    @memcpy(p.query[0..5], "BUILD");
-    p.len = 5;
-    try std.testing.expectEqual(@as(usize, 1), try p.indices(&configuration, &indices));
-    try std.testing.expectEqualStrings((try configuration.defaultProfile()).id, (try configuration.profile(@intCast(indices[0]))).id);
-    const recipe = try configuration.profile(@intCast(indices[0]));
-    try std.testing.expectEqualStrings("exec sh", recipe.command);
-    try std.testing.expectEqual(@as(i32, 19), recipe.font_pixels);
-}
-
-test "pane content uses its whole layout owner and has a bounded positive configuration surface" {
-    for ([_]f32{ 0.125, 1, 4, 6, 40 }) |width| {
-        const outer: layout.Rect = .{ .x = 10, .y = 20, .width = width, .height = 0.25 };
-        const content = paneContent(outer);
-        try std.testing.expectEqual(outer.x, content.x);
-        try std.testing.expectEqual(outer.y, content.y);
-        try std.testing.expectEqual(outer.width, content.w);
-        try std.testing.expectEqual(outer.height, content.h);
-        const surface = physicalSurface(outer, 1.7);
-        try std.testing.expect(surface.width >= 1 and surface.height >= 1);
-    }
-}
-
-test "exited pane reserves a restart band without shifting live terminal geometry" {
-    for ([_]f32{ 0.125, 1, 4, 40, 650 }) |height| {
-        const outer: layout.Rect = .{ .x = 10, .y = 42, .width = 1000, .height = height };
-        const live = terminalContent(outer, false);
-        const dead = terminalContent(outer, true);
-        try std.testing.expectEqualDeep(paneContent(outer), live);
-        try std.testing.expectEqual(outer.x, dead.x);
-        try std.testing.expectEqual(outer.width, dead.w);
-        try std.testing.expect(dead.y >= live.y and dead.y <= live.y + 28);
-        try std.testing.expect(dead.h > 0);
-        try std.testing.expectApproxEqAbs(live.y + live.h, dead.y + dead.h, 0.001);
-        if (height >= 29) try std.testing.expectEqual(@as(f32, 28), dead.y - live.y);
-    }
-}
-
-/// Construct disposable fonts for SDL host rendering tests.
-pub fn testFonts(a: std.mem.Allocator) !font_owner.Fonts {
-    var fonts: font_owner.Fonts = .{ .allocator = a };
-    errdefer fonts.deinit();
-    for (&fonts.paths) |*path| path.* = try a.dupe(u8, @import("test_fonts").primary_font);
-    return fonts;
-}
-
-test "SDL composition stays local, uses its caret area and clears before pane input ownership changes" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
-    const test_allocator = std.testing.allocator;
-    const window = c.SDL_CreateWindow("composition proof", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    try std.testing.expect(c.SDL_StartTextInput(window));
-    const surface = c.SDL_CreateSurface(1000, 650, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    const geometry = try test_allocator.create(canvas.Geometry);
-    defer test_allocator.destroy(geometry);
-    geometry.* = .{};
-    var fonts = try testFonts(test_allocator);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(test_allocator, &fonts, 15);
-    defer ui_fonts.deinit();
-    var threaded = std.Io.Threaded.init(test_allocator, .{});
-    defer threaded.deinit();
-    const owner = try terminal.Terminal.create(test_allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "printf '\\033[2;5H\\033]0;READY\\007'; read line; printf '\\033]0;%s\\007' \"$line\"; read step; stty raw -echo; printf '\\033[=31u\\033]0;IME-READY\\007'; value=$(dd bs=1 count=15 2>/dev/null | od -An -tx1 | tr -d ' \\n'); printf '\\033]0;%s\\007' \"$value\"; sleep 30",
-        .rows = 4,
-        .columns = 20,
-        .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
-    defer owner.destroy();
-    var configuration = config.Config.defaults(test_allocator);
-    defer configuration.deinit();
-    var p: Pane = .{ .owner = owner, .recipe = try config.Recipe.copy(test_allocator, try configuration.profile(0)), .canvas = canvas.Canvas.init(test_allocator) };
-    defer p.recipe.deinit();
-    defer p.canvas.deinit();
-    var t: Tab = .{ .recipe = try config.Recipe.copy(test_allocator, try configuration.profile(0)) };
-    defer t.recipe.deinit();
-    t.panes[0] = &p;
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = geometry,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .focused = true,
-        .workspace = .{ .tab_count = 1 },
-    };
-    app.workspace.tabs[0] = &t;
-    var attempts: u16 = 0;
-    while (p.canvas.frame() == null and attempts < 5000) : (attempts += 1) {
-        try p.canvas.update(renderer, owner);
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(p.canvas.frame() != null);
-    var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-    event_value.edit = .{ .type = c.SDL_EVENT_TEXT_EDITING, .reserved = 0, .timestamp = 100, .windowID = c.SDL_GetWindowID(window), .text = "aéz", .start = 2, .length = 1 };
-    const before = owner.snapshot().revision;
-    try std.testing.expect(app.processEvent(event_value));
-    try std.testing.expectEqualStrings("aéz", app.preedit.text());
-    try std.testing.expectEqual(before, owner.snapshot().revision);
-    try app.drawComposition();
-    var area: c.SDL_Rect = undefined;
-    var caret: c_int = 0;
-    try std.testing.expect(c.SDL_GetTextInputArea(window, &area, &caret));
-    try std.testing.expect(area.x > 9 and area.y > 43 and area.w > 0 and area.h > 0);
-    try std.testing.expect(caret > 0 and caret < area.w);
-    event_value.edit.text = "";
-    event_value.edit.timestamp = 101;
-    try std.testing.expect(app.processEvent(event_value));
-    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    try std.testing.expect(!app.processEvent(event_value));
-    try std.testing.expectEqual(before, owner.snapshot().revision);
-    const oversized: [1025:0]u8 = @splat('x');
-    event_value.edit.text = &oversized;
-    try std.testing.expect(app.processEvent(event_value));
-    try std.testing.expect(app.notice_len != 0);
-    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    event_value.edit.text = "";
-    try std.testing.expect(!app.processEvent(event_value));
-    event_value.common.timestamp = 200;
-    app.input_timestamp = 200;
-    try app.openPalette(false);
-    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 150, .windowID = c.SDL_GetWindowID(window), .text = "OLD-OWNER\n" };
-    try app.event(event_value);
-    try std.testing.expectEqual(@as(usize, 0), app.palette.?.len);
-    event_value.text.timestamp = 201;
-    event_value.text.text = "filter";
-    try app.event(event_value);
-    try std.testing.expectEqualStrings("filter", app.palette.?.query[0..app.palette.?.len]);
-    try app.drawComposition();
-    try app.openPalette(true);
-    try std.testing.expect(app.palette.?.profile);
-    try std.testing.expectEqual(@as(usize, 0), app.palette.?.len);
-    try app.openPalette(false);
-    try std.testing.expect(!app.palette.?.profile);
-    try app.palette.?.append("profile menu");
-    try app.paletteKey(c.SDLK_RETURN, 0);
-    try std.testing.expect(app.palette.?.profile);
-    try app.openPalette(true);
-    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    const profile_button = chrome.profiles(app.workspace.tab_count, app.width);
-    try app.pointerDown(profile_button.x + 16, profile_button.y + 15, .left, .{}, 1);
-    try std.testing.expect(app.palette.?.profile);
-    try app.openPalette(true);
-    try std.testing.expect(app.palette == null);
-    event_value.text.timestamp = 202;
-    event_value.text.text = "COMMITTED";
-    try app.event(event_value);
-    // The newline is an explicit key, not an IME text scalar.
-    try owner.submit(.{ .input = .{ .key = .{ .key = .{ .named = .enter } } } });
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "COMMITTED")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-    try app.toggleSettings();
-    app.settings_editor.?.search = true;
-    event_value.text.timestamp = 203;
-    event_value.text.text = "regular";
-    try app.event(event_value);
-    try std.testing.expectEqualStrings("regular", app.settings_editor.?.query[0..app.settings_editor.?.query_len]);
-    const field: settings.Row = .{ .page = .appearance, .label = "Regular font", .target = .{ .font = 0 } };
-    try app.settings_editor.?.begin(field, &configuration);
-    app.input_timestamp = 205;
-    app.cancelComposition();
-    event_value.text.timestamp = 204;
-    event_value.text.text = "/old-field";
-    try app.event(event_value);
-    try std.testing.expectEqual(@as(usize, 0), app.settings_editor.?.len);
-    const canonical_before_edit = owner.snapshot().revision;
-    event_value.edit = .{ .type = c.SDL_EVENT_TEXT_EDITING, .reserved = 0, .timestamp = 206, .windowID = c.SDL_GetWindowID(window), .text = "é", .start = 1, .length = 0 };
-    try app.event(event_value);
-    try app.drawComposition();
-    try std.testing.expect(c.SDL_GetTextInputArea(window, &area, &caret));
-    try std.testing.expect(@as(f32, @floatFromInt(area.x)) >= App.InputUI.settingsField(&app).x);
-    try std.testing.expectEqual(canonical_before_edit, owner.snapshot().revision);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 207, .windowID = c.SDL_GetWindowID(window), .text = "/owned-field" };
-    try app.event(event_value);
-    try std.testing.expectEqualStrings("/owned-field", app.settings_editor.?.buffer[0..app.settings_editor.?.len]);
-    try std.testing.expectEqual(canonical_before_edit, owner.snapshot().revision);
-    app.settings_editor.?.cancel();
-    app.chooser = try allocator.create(font_chooser.Chooser);
-    app.chooser.?.* = .{ .original = config.Config.defaults(allocator) };
-    defer if (app.chooser) |chooser| chooser.destroy(allocator);
-    app.input_timestamp = 209;
-    app.cancelComposition();
-    event_value.text.timestamp = 208;
-    event_value.text.text = "OLD-FIELD";
-    try app.event(event_value);
-    try std.testing.expectEqual(@as(usize, 0), app.chooser.?.query_len);
-    event_value.edit = .{ .type = c.SDL_EVENT_TEXT_EDITING, .reserved = 0, .timestamp = 210, .windowID = c.SDL_GetWindowID(window), .text = "é", .start = 1, .length = 0 };
-    try app.event(event_value);
-    try app.drawComposition();
-    try std.testing.expect(c.SDL_GetTextInputArea(window, &area, &caret));
-    try std.testing.expect(@as(f32, @floatFromInt(area.x)) >= app.chooserField().x);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 211, .windowID = c.SDL_GetWindowID(window), .text = "jbmono" };
-    try app.event(event_value);
-    try std.testing.expectEqualStrings("jbmono", app.chooser.?.query[0..app.chooser.?.query_len]);
-    try std.testing.expectEqual(canonical_before_edit, owner.snapshot().revision);
-    try app.chooserCancel();
-    try std.testing.expect(app.chooser == null);
-    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    try app.toggleSettings();
-    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
-    const point: pointer.Location = .{ .row = 1, .col = 2, .pixel_x = 20, .pixel_y = 20 };
-    try app.pointerPress(&p, point, .left, .{});
-    try std.testing.expect(app.capture.?.target == &p);
-    try app.pointerRelease(.right, 0, 0, .{});
-    try std.testing.expectEqual(@as(u8, 1), app.capture.?.buttons);
-    event_value.common = .{ .type = c.SDL_EVENT_WINDOW_FOCUS_LOST, .reserved = 0, .timestamp = 300 };
-    try app.event(event_value);
-    try std.testing.expect(app.capture == null);
-    event_value.button = .{ .type = c.SDL_EVENT_MOUSE_BUTTON_UP, .reserved = 0, .timestamp = 301, .windowID = c.SDL_GetWindowID(window), .which = 0, .button = c.SDL_BUTTON_LEFT, .down = false, .clicks = 1, .padding = 0, .x = 0, .y = 0 };
-    try app.event(event_value);
-    try std.testing.expect(app.capture == null);
-
-    // A text commit with no physical key must follow negotiated report-all,
-    // even when the worker receives it after a mode transition.
-    try owner.submit(.{ .input = .{ .bytes = "next\n" } });
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "IME-READY")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-    app.focused = true;
-    var key_event: c.SDL_KeyboardEvent = std.mem.zeroes(c.SDL_KeyboardEvent);
-    key_event.key = c.SDLK_A;
-    key_event.scancode = c.SDL_SCANCODE_A;
-    try std.testing.expect((try app.keyboard.route(sdl_input.transition(key_event, true), owner, null, false)) == .handled);
-    try std.testing.expect(app.keyboard.pending_text != null);
-    event_value.edit = .{ .type = c.SDL_EVENT_TEXT_EDITING, .reserved = 0, .timestamp = 302, .windowID = c.SDL_GetWindowID(window), .text = "é界", .start = 2, .length = 0 };
-    try app.event(event_value);
-    try std.testing.expect(app.keyboard.pending_text == null);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 303, .windowID = c.SDL_GetWindowID(window), .text = "é界" };
-    try app.event(event_value);
-    const expected = std.fmt.bytesToHex("\x1b[0;;233:30028u", .lower);
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (status.failure) |failure| return failure;
-        if (std.mem.eql(u8, status.title[0..status.title_len], &expected)) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-}
-
-test "failed settings save restores fonts without changing canonical history or held leases; acceptance preserves pane overrides" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
+test "shared configuration transaction stages the actual Wattle painter and workers before persistence" {
     const a = std.testing.allocator;
-    const window = c.SDL_CreateWindow("settings transaction proof", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    const surface = c.SDL_CreateSurface(1000, 650, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var fonts = try testFonts(a);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
-    defer ui_fonts.deinit();
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    var current = config.Config.defaults(a);
+    const io = threaded.io();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const primary = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_fonts").normal_ligature_font, a);
+    defer a.free(primary);
+    const replacement = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_fonts").primary_font, a);
+    defer a.free(replacement);
+    const font: config.Font = .{ .regular = primary, .fallback = replacement, .secondary_fallback = replacement };
+    var current = try config.Config.fromValue(a, io, .{ .schema = 1, .terminal_font_pixels = 15, .font = font });
     defer current.deinit();
+    var fonts = try fonts_module.Fonts.discover(a, &env, font.paths());
+    defer fonts.deinit();
+    const renderer = try render.Renderer.init(a, .{ .limits = .{ .max_textures = 1024, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 128 * 1024 * 1024 } });
+    defer renderer.deinit();
     var panes: [2]Pane = undefined;
     var count: usize = 0;
-    var proof_stage: []const u8 = "construction";
-
     defer for (panes[0..count]) |*p| {
         p.canvas.deinit();
         p.owner.?.destroy();
         p.recipe.deinit();
     };
-    errdefer if (count == 2) {
-        const status = panes[0].snapshot();
-        std.debug.print("settings proof stage={s} title={s} p0_history={d} p1_history={d}\n", .{
-            proof_stage,                                                     status.title[0..status.title_len],
-            if (panes[0].canvas.frame()) |frame| frame.history_count else 0, if (panes[1].canvas.frame()) |frame| frame.history_count else 0,
-        });
-    };
-    for (&panes, 0..) |*p, index| {
+    for (&panes, 0..) |*p, i| {
         var recipe = try config.Recipe.copy(a, try current.profile(0));
         errdefer recipe.deinit();
-        const size: u16 = if (index == 0) 15 else 17;
-        const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
+        const size: u16 = if (i == 0) 15 else 17;
+        const owner = try terminal.Terminal.create(a, io, std.testing.environ, .{
             .shell = "/bin/sh",
-            .command = "read start; i=0; while [ \"$i\" -lt 70 ]; do printf '%s\\n' \"$i\"; i=$((i+1)); done; printf '\\033[6 q\\033]0;READY\\007'; while read line; do size=$(stty size); printf '\\033]0;%s:%s\\007' \"$line\" \"$size\"; printf '%s\\n' \"$line\"; done",
+            .command = "read start; i=0; while [ \"$i\" -lt 40 ]; do printf '%s\\n' \"$i\"; i=$((i+1)); done; printf '\\033]0;READY\\007'; while read line; do size=$(stty size); printf '\\033]0;%s:%s\\007' \"$line\" \"$size\"; done",
             .rows = 4,
             .columns = 20,
             .history_rows = 64,
-        }, try fonts.config(threaded.io(), size), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
-        p.* = .{ .owner = owner, .recipe = recipe, .canvas = canvas.Canvas.init(a), .font_size = size, .font_overridden = index != 0, .rows = 4, .columns = 20 };
+        }, try fonts.config(io, size), null, true);
+        p.* = .{ .owner = owner, .recipe = recipe, .canvas = PaneCanvas.init(a, renderer, 16 * 1024 * 1024), .font_size = size, .font_overridden = i != 0, .rows = 4, .columns = 20 };
         count += 1;
     }
-    var t: Tab = .{ .recipe = try config.Recipe.copy(a, try current.profile(0)) };
-    defer t.recipe.deinit();
-    const second = try t.tree.split(.horizontal);
-    t.panes[0] = &panes[0];
-    t.panes[second] = &panes[1];
-    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .window = window, .renderer = renderer, .ui_fonts = &ui_fonts, .geometry = undefined, .wake_event = 0, .scale = 1, .bindings = try keybindings.Bindings.init(), .workspace = .{ .tab_count = 1 } };
-    app.init.io = threaded.io();
-    app.workspace.tabs[0] = &t;
-    proof_stage = "initial empty publication";
-    var attempts: u16 = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        for (&panes) |*p| try p.canvas.update(renderer, p.owner.?);
-        if (panes[0].canvas.frame() != null and panes[1].canvas.frame() != null) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
+    var tab_value: workspace.Tab = .{ .recipe = try config.Recipe.copy(a, try current.profile(0)) };
+    defer tab_value.recipe.deinit();
+    const second = try tab_value.tree.split(.horizontal);
+    tab_value.panes[0] = &panes[0];
+    tab_value.panes[second] = &panes[1];
+    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .display = undefined, .window = undefined, .renderer = renderer, .wake_fd = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = try painter(renderer, &fonts, 1), .workspace = .{ .tab_count = 1 } };
+    defer app.ui_painter.deinit();
+    app.init.io = io;
+    app.init.environ_map = &env;
+    app.workspace.tabs[0] = &tab_value;
     for (&panes) |*p| try p.submit(.{ .input = .{ .bytes = "START\n" } });
-    proof_stage = "initial publication";
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        for (&panes) |*p| try p.canvas.update(renderer, p.owner.?);
-        if (panes[0].canvas.frame() != null and panes[1].canvas.frame() != null and
-            panes[0].canvas.frame().?.history_count >= 60 and panes[1].canvas.frame().?.history_count >= 60) break;
-        // This observer must acknowledge early publications before waiting for later output.
+    var ready = false;
+    for (0..5000) |_| {
+        for (&panes) |*p| try p.canvas.update(p.owner.?);
+        if (panes[0].canvas.frame() != null and panes[1].canvas.frame() != null and panes[0].canvas.frame().?.history_count >= 30 and panes[1].canvas.frame().?.history_count >= 30) {
+            ready = true;
+            break;
+        }
         for (&panes) |*p| p.owner.?.requestFrame();
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
-    try std.testing.expect(attempts < 5000);
+    try std.testing.expect(ready);
     const held = panes[0].canvas.frame().?;
-    const generation = held.presentation_generation;
-    const history = held.history_count;
-    var candidate = try settings.change(&current, threaded.io(), .default_font, "23");
+    const old_painter = app.ui_painter;
+    var schema = current.value;
+    schema.terminal_font_pixels = 23;
+    schema.font.regular = replacement;
+    schema.cursor_stroke_pixels = 4;
+    var candidate = try config.Config.fromValue(a, io, schema);
     defer candidate.deinit();
-    candidate.value.cursor_stroke_pixels = 4;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
-    try temporary.dir.createDir(threaded.io(), "occupied", .default_dir);
-    proof_stage = "save rollback";
-    try std.testing.expectError(error.IsDir, app.applyConfigurationAt(&candidate, temporary.dir, "occupied"));
+    try temporary.dir.createDir(io, "occupied", .default_dir);
+    try std.testing.expectError(error.IsDir, workspace.applyConfigurationAt(&app, &candidate, temporary.dir, "occupied"));
     try std.testing.expectEqual(@as(i32, 15), current.value.terminal_font_pixels);
+    try std.testing.expectEqualStrings(primary, current.value.font.regular);
+    try std.testing.expect(app.ui_painter == old_painter);
     try std.testing.expectEqual(@as(u16, 15), panes[0].font_size);
     try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
-    try std.testing.expectEqual(generation, panes[0].canvas.frame().?.presentation_generation);
-    try std.testing.expectEqual(history, panes[0].canvas.frame().?.history_count);
-    try std.testing.expectEqual(@as(u8, 2), current.value.cursor_stroke_pixels);
-    proof_stage = "canonical continuity";
-    try panes[0].submit(.{ .input = .{ .bytes = "CHECK\n" } });
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = panes[0].snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "CHECK:4 20")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    try std.testing.expectEqual(held.presentation_generation, panes[0].canvas.frame().?.presentation_generation);
+    try std.testing.expectEqual(held.history_count, panes[0].canvas.frame().?.history_count);
+    for (&panes) |*p| {
+        try std.testing.expect(!p.font_repair_pending);
+        try std.testing.expectEqual(@as(u16, 4), p.rows);
+        try std.testing.expectEqual(@as(u16, 20), p.columns);
     }
-    try std.testing.expect(attempts < 5000);
-    proof_stage = "restored publication";
-    panes[0].owner.?.requestFrame();
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        try panes[0].canvas.update(renderer, panes[0].owner.?);
-        const frame = panes[0].canvas.frame().?;
-        if (frame.presentation_generation > generation and frame.history_count >= history and frame.terminal_revision == panes[0].snapshot().revision) break;
-        // A real observer acknowledges presentation before waiting for a later cut.
-        panes[0].owner.?.requestFrame();
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-    const restored = panes[0].canvas.frame().?;
-    const restored_direct = panes[0].canvas.lease.?.snapshot;
-    try std.testing.expectEqual(@as(u16, 2), restored_direct.cursor.?.solid.rect.width);
-    proof_stage = "accepted save";
-    try app.applyConfigurationAt(&candidate, temporary.dir, "app.json");
-    try std.testing.expectEqual(@as(i32, 23), current.value.terminal_font_pixels);
+
+    // Preview swaps the live candidate but must not persist it; restoring
+    // through the same transaction returns the previous configuration.
+    try workspace.updateConfiguration(&app, &candidate, temporary.dir, "preview.json", false);
+    try std.testing.expectEqualStrings(replacement, fonts.paths[0]);
+    try std.testing.expect(app.ui_painter != old_painter);
     try std.testing.expectEqual(@as(u16, 23), panes[0].font_size);
     try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
     try std.testing.expect(panes[1].font_overridden);
-    var reopened = try config.Config.loadAt(a, threaded.io(), temporary.dir, "app.json");
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "preview.json", .{}));
+    try workspace.updateConfiguration(&app, &candidate, temporary.dir, "preview.json", false);
+    try std.testing.expectEqualStrings(primary, fonts.paths[0]);
+    try std.testing.expectEqual(@as(u16, 15), panes[0].font_size);
+    try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "preview.json", .{}));
+
+    try workspace.applyConfigurationAt(&app, &candidate, temporary.dir, "app.json");
+    var reopened = try config.Config.loadAt(a, io, temporary.dir, "app.json");
     defer reopened.deinit();
     try std.testing.expectEqual(@as(i32, 23), reopened.value.terminal_font_pixels);
     try std.testing.expectEqual(@as(u8, 4), reopened.value.cursor_stroke_pixels);
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        try panes[0].canvas.update(renderer, panes[0].owner.?);
-        const frame = panes[0].canvas.frame().?;
-        if (frame.presentation_generation > restored.presentation_generation) {
-            const direct = panes[0].canvas.lease.?.snapshot;
-            try std.testing.expectEqual(@as(u16, 6), direct.cursor.?.solid.rect.width);
+    try std.testing.expectEqualStrings(replacement, reopened.value.font.regular);
+    try std.testing.expectEqual(@as(u16, 17), panes[1].font_size);
+    for (&panes) |*p| try p.submit(.{ .input = .{ .bytes = "CHECK\n" } });
+    ready = false;
+    for (0..5000) |_| {
+        for (&panes) |*p| try p.canvas.update(p.owner.?);
+        const first = panes[0].snapshot();
+        const other = panes[1].snapshot();
+        if (std.mem.eql(u8, first.title[0..first.title_len], "CHECK:4 20") and std.mem.eql(u8, other.title[0..other.title_len], "CHECK:4 20") and panes[0].canvas.frame().?.terminal_revision >= first.revision) {
+            ready = true;
             break;
         }
-        panes[0].owner.?.requestFrame();
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+        for (&panes) |*p| p.owner.?.requestFrame();
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
-    try std.testing.expect(attempts < 5000);
-    // The same live pane follows font/display changes without fixed-pixel bars.
-    for ([_]u16{ 6, 9, 15, 23, 30, 15 }, [_]f32{ 1, 1, 1.25, 1.5, 1.7, 2 }, [_]u16{ 2, 2, 5, 9, 14, 8 }) |logical, factor, expected| {
-        const before_generation = panes[0].canvas.frame().?.presentation_generation;
-        app.scale = factor;
-        try app.configureFont(&panes[0], logical, false);
-        attempts = 0;
-        while (attempts < 5000) : (attempts += 1) {
-            try panes[0].canvas.update(renderer, panes[0].owner.?);
-            const frame = panes[0].canvas.frame().?;
-            if (frame.presentation_generation > before_generation) {
-                try std.testing.expectEqual(.bar, frame.cursor.?.shape);
-                const direct = panes[0].canvas.lease.?.snapshot;
-                try std.testing.expectEqual(@min(expected, frame.cursor.?.rect.width), direct.cursor.?.solid.rect.width);
-                break;
-            }
-            panes[0].owner.?.requestFrame();
-            try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-        }
-        try std.testing.expect(attempts < 5000);
-    }
-
-    // Simulate a staged A font commit followed by a rejected B transaction and
-    // rejected A rollback. The old saved recipe must not make GUI geometry lie.
-    proof_stage = "rejected rollback and later reconciliation";
-    app.scale = 1;
-    try app.configureFont(&panes[0], 23, false);
-    const saved_cell = panes[0].cell_size.?;
-    const staged = try panes[0].owner.?.reconfigure(try app.presentationConfig(&fonts, 27, current.value.cursor_stroke_pixels), null);
-    try std.testing.expect(!std.meta.eql(saved_cell, staged.cell_size));
-    App.Work.preserveStagedFont(.{ .pane = &panes[0], .size = 23, .overridden = false, .geometry = staged }, error.InputBackpressured);
-    try std.testing.expect(panes[0].font_repair_pending);
-    try std.testing.expectEqual(@as(?terminal.ConfigureError, error.InputBackpressured), panes[0].font_failure);
-    try std.testing.expectEqualDeep(staged.cell_size, panes[0].cell_size.?);
-    try std.testing.expectEqual(staged.rows, panes[0].rows);
-    try std.testing.expectEqual(staged.columns, panes[0].columns);
-    try std.testing.expectEqual(@as(i32, 23), current.value.terminal_font_pixels);
-
-    var retry = try settings.change(&current, threaded.io(), .default_font, "23");
-    defer retry.deinit();
-    try app.updateConfiguration(&retry, temporary.dir, "unchanged.json", false);
-    try std.testing.expect(!panes[0].font_repair_pending);
-    try std.testing.expectEqual(@as(?terminal.ConfigureError, null), panes[0].font_failure);
-    try std.testing.expectEqual(@as(u16, 23), panes[0].font_size);
-    try std.testing.expectEqualDeep(saved_cell, panes[0].cell_size.?);
-    // The saved configuration did not change; the retry corrected the worker.
-    try std.testing.expectEqual(@as(i32, 23), current.value.terminal_font_pixels);
+    try std.testing.expect(ready);
+    try std.testing.expect(panes[0].canvas.frame().?.history_count >= held.history_count);
+    try std.testing.expect(panes[0].canvas.frame().?.presentation_generation > held.presentation_generation);
 }
 
-test {
-    // zig-audit: acknowledge discard
-    // reason: Loads the independent selection module behavior proofs without a runtime operation or result.
-    _ = selection;
+/// Test fixture for application state without a compositor connection.
+pub fn testApp(display: *W.Display, window: *W.Surface, cfg: *config.Config) !App {
+    display.input = .{};
+    window.closed = false;
+    window.dirty = false;
+    var app: App = .{ .init = undefined, .configuration = cfg, .fonts = undefined, .display = display, .window = window, .renderer = undefined, .wake_fd = -1, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined };
+    app.init.io = std.testing.io;
+    return app;
 }
-
-test "SDL drop events keep modal input owners isolated and copy event bytes before retirement" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    const a = std.testing.allocator;
-    const window = c.SDL_CreateWindow("drop proof", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    var fonts = try testFonts(a);
-    defer fonts.deinit();
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "stty -echo; printf '\\033]0;READY\\007'; read line; printf '\\033]0;%s\\007' \"$line\"; sleep 30",
-        .rows = 4,
-        .columns = 20,
-    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
-    defer owner.destroy();
-    var configuration = config.Config.defaults(a);
-    defer configuration.deinit();
-    var p: Pane = .{ .owner = owner, .recipe = try config.Recipe.copy(a, try configuration.profile(0)), .canvas = canvas.Canvas.init(a) };
-    defer p.recipe.deinit();
-    defer p.canvas.deinit();
-    var t: Tab = .{ .recipe = try config.Recipe.copy(a, try configuration.profile(0)) };
-    defer t.recipe.deinit();
-    t.panes[0] = &p;
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = undefined,
-        .ui_fonts = undefined,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .focused = true,
-        .workspace = .{ .tab_count = 1 },
-    };
-    app.workspace.tabs[0] = &t;
-    var attempts: u16 = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "READY")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-    var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-    event_value.drop.type = c.SDL_EVENT_DROP_TEXT;
-    event_value.drop.windowID = c.SDL_GetWindowID(window);
-    event_value.drop.data = "wrong-owner\\n";
-    app.palette = .{};
-    try app.event(event_value);
-    app.palette = null;
-    app.settings_editor = .{};
-    try app.event(event_value);
-    app.settings_editor = null;
-    p.finder = .{};
-    try app.event(event_value);
-    p.finder = null;
-    event_value.drop.windowID += 1;
-    try app.event(event_value);
-    event_value.drop.windowID = c.SDL_GetWindowID(window);
-    event_value.drop.data = null;
-    try app.event(event_value);
-    var text: [4:0]u8 = .{ 'y', 'e', 's', '\n' };
-    event_value.drop.data = &text;
-    try app.event(event_value);
-    @memset(&text, '?');
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (status.failure) |failure| return failure;
-        if (std.mem.eql(u8, status.title[0..status.title_len], "yes")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-}
-
-fn environmentAllocationProof(gpa: std.mem.Allocator, parent: *const std.process.Environ.Map) !void {
-    const value = try profileEnvironment(gpa, parent, &.{
-        .{ .name = "HOWL_OVERRIDE", .value = "界 south" },
-        .{ .name = "HOWL_EMPTY", .value = "" },
-    });
-    defer value.block.deinit(gpa);
-    try std.testing.expectEqualStrings("north", std.process.Environ.getPosix(value, "HOWL_BASE").?);
-    try std.testing.expectEqualStrings("界 south", std.process.Environ.getPosix(value, "HOWL_OVERRIDE").?);
-    try std.testing.expectEqualStrings("", std.process.Environ.getPosix(value, "HOWL_EMPTY").?);
-}
-test "profile environment owns inherited replacements and empty Unicode values across allocation failure" {
-    var parent = std.process.Environ.Map.init(std.testing.allocator);
-    defer parent.deinit();
-    try parent.put("HOWL_BASE", "north");
-    try parent.put("HOWL_OVERRIDE", "original");
-    try parent.put("HOWL_EMPTY", "nonempty");
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, environmentAllocationProof, .{&parent});
-    try std.testing.expectEqualStrings("original", parent.get("HOWL_OVERRIDE").?);
-    try std.testing.expectEqualStrings("nonempty", parent.get("HOWL_EMPTY").?);
-}
-
-test "startup environment snapshot survives activation removal and parent retirement" {
-    const a = std.testing.allocator;
-    const owned = snapshot: {
-        var parent = std.process.Environ.Map.init(a);
-        defer parent.deinit();
-        try parent.put("XDG_ACTIVATION_TOKEN", "one-use");
-        try parent.put("HOWL_BASE", "retained");
-        const value = try profileEnvironment(a, &parent, &.{});
-        errdefer value.block.deinit(a);
-        try std.testing.expect(parent.orderedRemove("XDG_ACTIVATION_TOKEN"));
-        break :snapshot value;
-    };
-    defer owned.block.deinit(a);
-    try std.testing.expectEqualStrings("retained", std.process.Environ.getPosix(owned, "HOWL_BASE").?);
-    try std.testing.expectEqualStrings("one-use", std.process.Environ.getPosix(owned, "XDG_ACTIVATION_TOKEN").?);
+/// Test-owned deterministic fonts for host and settings proofs.
+pub fn testFonts(a: std.mem.Allocator) !fonts_module.Fonts {
+    var fonts: fonts_module.Fonts = .{ .allocator = a };
+    errdefer fonts.deinit();
+    for (&fonts.paths) |*path| path.* = try a.dupe(u8, @import("test_fonts").primary_font);
+    return fonts;
 }
 test "Local child keeps copied profile environment after caller retirement and terminal identity stays canonical" {
-    if (!c.SDL_Init(c.SDL_INIT_EVENTS)) return error.SDL;
-    defer c.SDL_Quit();
     const a = std.testing.allocator;
     var parent = try std.process.Environ.createMap(std.testing.environ, a);
     defer parent.deinit();
     try parent.put("HOWL_BASE", "inherited");
-    var provided = try profileEnvironment(a, &parent, &.{
+    var provided = try workspace.profileEnvironment(a, &parent, &.{
         .{ .name = "HOWL_BASE", .value = "overridden" },
         .{ .name = "HOWL_OVERRIDE", .value = "界 south" },
         .{ .name = "HOWL_EMPTY", .value = "" },
@@ -2747,7 +2493,7 @@ test "Local child keeps copied profile environment after caller retirement and t
         .command = "stty -echo; read line; printf '\\033]0;%s|%s|%s|%s\\007' \"$HOWL_BASE\" \"$HOWL_OVERRIDE\" \"$HOWL_EMPTY\" \"$TERM\"; sleep 30",
         .rows = 4,
         .columns = 20,
-    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), false);
+    }, try fonts.config(threaded.io(), 15), null, false);
     defer owner.destroy();
     provided.block.deinit(a);
     provided_live = false;
@@ -2764,204 +2510,6 @@ test "Local child keeps copied profile environment after caller retirement and t
     try std.testing.expectEqualStrings("changed-after-launch", parent.get("HOWL_BASE").?);
 }
 
-test "centred terminal lattice shares slack, clips stale frames and maps input at fractional scale" {
-    const available: c.SDL_FRect = .{ .x = 9, .y = 55, .w = 983, .h = 527 };
-    const cell: commands.Size = .{ .width = 17, .height = 41 };
-    for ([_]f32{ 1, 1.7, 2 }) |scale| {
-        const surface: commands.Size = .{ .width = 850, .height = 492 };
-        const placed = terminalPlacement(available, surface, scale);
-        try std.testing.expect(placed.x >= available.x and placed.y >= available.y);
-        try std.testing.expect(placed.x + placed.w <= available.x + available.w);
-        try std.testing.expect(placed.y + placed.h <= available.y + available.h);
-        try std.testing.expectApproxEqAbs(@round(placed.x * scale), placed.x * scale, 0.001);
-        try std.testing.expectApproxEqAbs(@round(placed.y * scale), placed.y * scale, 0.001);
-        const left = placed.x - available.x;
-        const right = available.x + available.w - placed.x - placed.w;
-        const top = placed.y - available.y;
-        const bottom = available.y + available.h - placed.y - placed.h;
-        try std.testing.expect(@abs(left - right) <= 1 / scale + 0.001);
-        try std.testing.expect(@abs(top - bottom) <= 1 / scale + 0.001);
-        const rect: layout.Rect = .{ .x = placed.x, .y = placed.y, .width = placed.w, .height = placed.h };
-        const hit = pointer.locate(rect, scale, cell, surface, placed.x + 18 / scale, placed.y + 42 / scale, false).?;
-        try std.testing.expectEqual(@as(u16, 1), hit.col);
-        try std.testing.expectEqual(@as(i32, 1), hit.row);
-        try std.testing.expect(pointer.locate(rect, scale, cell, surface, available.x, available.y, false) == null);
-    }
-    const oversized = terminalPlacement(available, .{ .width = 2000, .height = 2000 }, 1);
-    try std.testing.expectEqualDeep(available, oversized);
-    const tiny: c.SDL_FRect = .{ .x = 10, .y = 20, .w = 0.125, .h = 0.25 };
-    try std.testing.expectEqualDeep(tiny, terminalPlacement(tiny, .{ .width = 1, .height = 1 }, 1.7));
-}
-
-test "top-right toast paints only a compact corner and reuses the notice surface" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
-    const a = std.testing.allocator;
-    const window = c.SDL_CreateWindow("top-right toast pixels", 320, 110, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    const surface = c.SDL_CreateSurface(320, 110, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    try std.testing.expect(c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND));
-    var fonts = try testFonts(a);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
-    defer ui_fonts.deinit();
-    var configuration = config.Config.defaults(a);
-    defer configuration.deinit();
-    configuration.value.hide_single_tab = true;
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .width = 320,
-        .height = 110,
-    };
-    const message = "Settings saved";
-    @memcpy(app.notice[0..message.len], message);
-    app.notice_len = message.len;
-    app.notice_until = 5000;
-    const sentinel: c.SDL_Color = .{ .r = 7, .g = 33, .b = 91, .a = 255 };
-    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, sentinel.r, sentinel.g, sentinel.b, sentinel.a));
-    try std.testing.expect(c.SDL_RenderClear(renderer));
-    try app.drawToast(100);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    const right = status_toast.geometry(320, 110, 0, try app.textWidth(message), .top_right).?;
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 8, 18));
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 160, 96));
-    try std.testing.expect(!std.meta.eql(sentinel, try testPixel(
-        surface,
-        @intFromFloat(right.x + 8),
-        @intFromFloat(right.y + 15),
-    )));
-    // At x+5,y+1 a 4px chrome corner is filled. The old 12px pill
-    // would leave this pixel at the untouched sentinel background.
-    try std.testing.expect(!std.meta.eql(sentinel, try testPixel(
-        surface,
-        @intFromFloat(right.x + 5),
-        @intFromFloat(right.y + 1),
-    )));
-    configuration.value.status_toast_position = .top_left;
-    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, sentinel.r, sentinel.g, sentinel.b, sentinel.a));
-    try std.testing.expect(c.SDL_RenderClear(renderer));
-    try app.drawToast(101);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    try std.testing.expectEqual(sentinel, try testPixel(
-        surface,
-        @intFromFloat(right.x + 8),
-        @intFromFloat(right.y + 15),
-    ));
-    try std.testing.expect(!std.meta.eql(sentinel, try testPixel(surface, 20, 23)));
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 160, 96));
-}
-
-test "toast spinner and completion share bounded deadlines without idle polling" {
-    var app: App = .{
-        .init = undefined,
-        .configuration = undefined,
-        .fonts = undefined,
-        .window = undefined,
-        .renderer = undefined,
-        .ui_fonts = undefined,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-    };
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(0));
-    app.toast_animated = true;
-    try std.testing.expectEqual(@as(?c_int, 120), app.waitTimeout(0));
-    try std.testing.expectEqual(@as(?c_int, 1), app.waitTimeout(119));
-    app.toast_done_until = 300;
-    try std.testing.expectEqual(@as(?c_int, 60), app.waitTimeout(240));
-    app.toast_animated = false;
-    try std.testing.expectEqual(@as(?c_int, 60), app.waitTimeout(240));
-    app.toast_done_until = 0;
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(240));
-}
-
-test "notice expiry wakes a quiet window once and preserves bounded selection scrolling" {
-    var app: App = .{ .init = undefined, .configuration = undefined, .fonts = undefined, .window = undefined, .renderer = undefined, .ui_fonts = undefined, .geometry = undefined, .wake_event = 0, .scale = 1, .bindings = try keybindings.Bindings.init() };
-    app.notice_len = 5;
-    app.notice_until = 5000;
-    try std.testing.expectEqual(@as(?c_int, 5000), app.waitTimeout(0));
-    try std.testing.expectEqual(@as(?c_int, 1), app.waitTimeout(4999));
-    // Crossing the deadline after draw still earns a repaint before indefinite wait.
-    try std.testing.expectEqual(@as(?c_int, 1), app.waitTimeout(5000));
-    try std.testing.expectEqual(@as(usize, 5), app.notice_len);
-    app.expireNotice(5000);
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(5000));
-    try std.testing.expectEqual(@as(usize, 0), app.notice_len);
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(9000));
-    app.selecting = .{ .pane = undefined, .x = 0, .y = 0, .edge = 1 };
-    app.notice_len = 5;
-    app.notice_until = 10000;
-    try std.testing.expectEqual(@as(?c_int, 50), app.waitTimeout(9000));
-    try std.testing.expectEqual(@as(?c_int, 1), app.waitTimeout(9999));
-    try std.testing.expectEqual(@as(?c_int, 1), app.waitTimeout(10000));
-    app.expireNotice(10000);
-    try std.testing.expectEqual(@as(?c_int, 50), app.waitTimeout(10000));
-    app.selecting = null;
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(10000));
-}
-
-test "single-tab header gives all space and former caption hits back to the terminal" {
-    var configuration = config.Config.defaults(std.testing.allocator);
-    defer configuration.deinit();
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = undefined,
-        .window = undefined,
-        .renderer = undefined,
-        .ui_fonts = undefined,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .workspace = .{ .tab_count = 1 },
-    };
-    const shown = app.terminalBody();
-    try std.testing.expectEqual(chrome.height, shown.y);
-    configuration.value.hide_single_tab = true;
-    try std.testing.expectEqual(@as(f32, 0), app.terminalBody().y);
-    try std.testing.expectEqual(app.height, app.terminalBody().height);
-    var event_value: c.SDL_Event = undefined;
-    event_value.button = .{
-        .type = c.SDL_EVENT_MOUSE_BUTTON_DOWN,
-        .reserved = 0,
-        .timestamp = 0,
-        .windowID = 0,
-        .which = 0,
-        .button = c.SDL_BUTTON_LEFT,
-        .down = true,
-        .clicks = 1,
-        .padding = 0,
-        .x = app.width - 20,
-        .y = 16,
-    };
-    try std.testing.expect(!try app.chromeEvent(event_value));
-    try std.testing.expectEqual(chrome.Button.none, app.chrome_pressed);
-    try std.testing.expect(app.workspace.running);
-    app.workspace.tab_count = 2;
-    try std.testing.expectEqualDeep(shown, app.terminalBody());
-    app.workspace.tab_count = 1;
-    try std.testing.expectEqual(@as(f32, 0), app.terminalBody().y);
-    app.palette = .{ .profile = true };
-    try std.testing.expectEqual(@as(f32, 0), app.paletteRect().y);
-}
-
 test "large discovered menus filter and page independently of saved settings" {
     var configuration = config.Config.defaults(std.testing.allocator);
     defer configuration.deinit();
@@ -2974,544 +2522,118 @@ test "large discovered menus filter and page independently of saved settings" {
         .shell = "/usr/bin/ssh",
         .arguments = &.{ "-t", "--", "literal-alias" },
     } };
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = undefined,
-        .window = undefined,
-        .renderer = undefined,
-        .ui_fonts = undefined,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .workspace = .{ .tab_count = 1 },
-        .palette = .{ .profile = true },
-    };
-    var indices: [palette_limit]usize = undefined;
+    var display: W.Display = undefined;
+    var window: W.Surface = undefined;
+    var app = try testApp(&display, &window, &configuration);
+    app.palette = .{ .profile = true };
+    var indices: [picker.limit]usize = undefined;
     configuration.value.scanned_profiles = &.{};
-    try std.testing.expectEqual(@as(usize, 3), app.paletteRows());
+    try std.testing.expectEqual(@as(usize, 3), picker.paletteRows(&app));
     configuration.value.scanned_profiles = &cached;
     const count = try app.palette.?.indices(&configuration, &indices);
     try std.testing.expectEqual(@as(usize, 103), count);
-    try app.paletteKey(c.SDLK_END, c.SDL_KMOD_CTRL);
+    try std.testing.expect(try picker.paletteNavigate(&app, .end, .{ .control = true }));
     try std.testing.expectEqual(count - 1, app.palette.?.list.selected);
-    try std.testing.expect(app.paletteStart(count) + app.paletteRows() <= count);
-    try app.paletteKey(c.SDLK_PAGEUP, 0);
-    try std.testing.expectEqual(count - 1 - app.paletteRows(), app.palette.?.list.selected);
+    try std.testing.expect(picker.paletteStart(&app, count) + picker.paletteRows(&app) <= count);
+    try std.testing.expect(try picker.paletteNavigate(&app, .page_up, .{}));
+    try std.testing.expectEqual(count - 1 - picker.paletteRows(&app), app.palette.?.list.selected);
     const query = "HOST-099";
     @memcpy(app.palette.?.query[0..query.len], query);
     app.palette.?.len = query.len;
     try std.testing.expectEqual(@as(usize, 1), try app.palette.?.indices(&configuration, &indices));
-    try std.testing.expectEqualStrings("host-099", (try app.menuProfile(indices[0])).name);
+    try std.testing.expectEqualStrings("host-099", (try picker.menuProfile(&app, indices[0])).name);
     try std.testing.expectEqual(@as(u8, 1), configuration.profileCount());
     try app.palette.?.erase(true);
     app.palette.?.list.selected = 2;
-    const hovered = app.paletteRow(4);
-    try app.paletteHover(hovered.x + 10, hovered.y + 10);
+    const hovered = picker.paletteRow(&app, 4);
+    try picker.paletteHover(&app, hovered.x + 10, hovered.y + 10);
     try std.testing.expectEqual(@as(usize, 2), app.palette.?.list.selected);
     try std.testing.expectEqual(@as(?usize, 4), app.palette.?.list.hovered);
-    const remote = app.paletteFilterRect(@backingInt(picker.Filter.remote));
-    try app.pointerDown(remote.x + 10, remote.y + 10, .left, .{}, 1);
+    const remote = picker.paletteFilterRect(&app, @backingInt(picker.Filter.remote));
+    try picker.paletteClick(&app, remote.x + 10, remote.y + 10);
     try std.testing.expectEqual(picker.Filter.remote, app.palette.?.filter);
-    try app.paletteKey(c.SDLK_TAB, c.SDL_KMOD_SHIFT);
+    try std.testing.expect(try picker.paletteNavigate(&app, .tab, .{ .shift = true }));
     try std.testing.expectEqual(picker.Filter.repl, app.palette.?.filter);
     try std.testing.expectEqual(@as(usize, 0), try app.palette.?.indices(&configuration, &indices));
     // Refused actions cannot launch an unrelated recipe or close the menu.
-    try std.testing.expectError(error.InvalidPickerIndex, app.choosePalette(app.menuProfileCount() + 2));
+    try std.testing.expectError(error.InvalidPickerIndex, picker.choosePalette(&app, picker.menuProfileCount(&app) + 2));
     cached[0].enabled = false;
-    try std.testing.expectError(error.InactiveScannedProfile, app.choosePalette(1));
+    try std.testing.expectError(error.InactiveScannedProfile, picker.choosePalette(&app, 1));
     try std.testing.expect(app.palette != null);
     app.palette = .{};
-    try std.testing.expectError(error.InvalidPickerIndex, app.choosePalette(keybindings.definitions.len));
+    try std.testing.expectError(error.InvalidPickerIndex, picker.choosePalette(&app, bindings_module.definitions.len));
     try std.testing.expect(app.palette != null);
-}
-
-/// Read one exact software-rendered pixel for paint assertions.
-pub fn testPixel(surface: *c.SDL_Surface, x: c_int, y: c_int) !c.SDL_Color {
-    var result: c.SDL_Color = undefined;
-    if (!c.SDL_ReadSurfacePixel(surface, x, y, &result.r, &result.g, &result.b, &result.a)) return error.SDL;
-    return result;
-}
-test "Gruvbox selected text stays inside even a short scrolled text field" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
-    const a = std.testing.allocator;
-    const window = c.SDL_CreateWindow("field clipping proof", 240, 100, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    const surface = c.SDL_CreateSurface(240, 100, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    var fonts = try testFonts(a);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
-    defer ui_fonts.deinit();
-    var configuration = config.Config.defaults(a);
-    defer configuration.deinit();
-    configuration.value.app_theme = "gruvbox_dark";
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .focused = true,
-    };
-    const colors = try app.uiPalette();
-    const sentinel: c.SDL_Color = .{ .r = 235, .g = 1, .b = 201, .a = 255 };
-    try std.testing.expect(c.SDL_SetRenderDrawColor(renderer, sentinel.r, sentinel.g, sentinel.b, sentinel.a));
-    try std.testing.expect(c.SDL_RenderClear(renderer));
-    const text = "a long field that scrolls well beyond its content box";
-    var edit: widgets.Text = .{};
-    try edit.editor.selectAll(text);
-    try app.drawField(.{ .x = 10, .y = 10, .width = 80, .height = 28 }, &edit, text, "", true);
-    try std.testing.expect(c.SDL_RenderPresent(renderer));
-    try std.testing.expect(edit.scroll > 0);
-    try std.testing.expectEqual(appearance.selection(colors).background, try testPixel(surface, 18, 14));
-    try std.testing.expectEqual(colors.panel, try testPixel(surface, 88, 18));
-    try std.testing.expectEqual(colors.panel, try testPixel(surface, 18, 36));
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 9, 20));
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 90, 20));
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 18, 9));
-    try std.testing.expectEqual(sentinel, try testPixel(surface, 18, 38));
-    const viewport: layout.Rect = .{ .x = 30, .y = 52, .width = 55, .height = 28 };
-    try setClip(renderer, viewport);
-    try app.clippedTextColor("nested form field", .{ .x = 10, .y = 50, .width = 110, .height = 30 }, 10, colors.text);
-    try std.testing.expect(c.SDL_RenderClipEnabled(renderer));
-    var restored: c.SDL_Rect = undefined;
-    try std.testing.expect(c.SDL_GetRenderClipRect(renderer, &restored));
-    try std.testing.expectEqual(c.SDL_Rect{ .x = 30, .y = 52, .w = 55, .h = 28 }, restored);
-    clearClip(renderer);
-}
-
-test "split reversal clips an oversized stale frame at fractional pane origins" {
-    // Captain's core: (855.000061 + 1537) - 1537 rounds down to 855.
-    // A clamp over absolute coordinates therefore inverted its bounds.
-    const available: c.SDL_FRect = .{ .x = 855.000061, .y = 34, .w = 1537, .h = 1308 };
-    const placed = terminalPlacement(available, .{ .width = 2670, .height = 2072 }, 1.6);
-    try std.testing.expectEqual(available.x, placed.x);
-    try std.testing.expectEqual(available.w, placed.w);
-    for ([_]f32{ 1, 1.25, 1.6, 1.7, 2 }) |scale| {
-        for (0..10000) |i| {
-            const ratio = @as(f32, @floatFromInt(1000 + i % 8001)) / 10000;
-            const first = @as(f32, 2392) * ratio;
-            // Exercise both sides, horizontal/vertical, and frames both older
-            // (oversized) and newer (smaller) than the current pane geometry.
-            for ([_]c.SDL_FRect{
-                .{ .x = 0, .y = 34, .w = first, .h = 1308 },
-                .{ .x = first, .y = 34, .w = 2392 - first, .h = 1308 },
-                .{ .x = 0, .y = first, .w = 2392, .h = 2392 - first },
-            }) |pane| {
-                for ([_]commands.Size{
-                    .{ .width = 4000, .height = 4000 },
-                    .{ .width = 17, .height = 41 },
-                    .{ .width = 2670, .height = 2072 },
-                }) |surface| {
-                    const rect = terminalPlacement(pane, surface, scale);
-                    try std.testing.expect(rect.x >= pane.x and rect.y >= pane.y);
-                    try std.testing.expect(rect.w <= pane.w and rect.h <= pane.h);
-                    try std.testing.expect(rect.x + rect.w <= pane.x + pane.w + 0.001);
-                    try std.testing.expect(rect.y + rect.h <= pane.y + pane.h + 0.001);
-                    if (rect.w == pane.w) try std.testing.expectEqual(pane.x, rect.x);
-                    if (rect.h == pane.h) try std.testing.expectEqual(pane.y, rect.y);
-                }
-            }
-        }
-    }
-}
-
-test "cursor deadline shares notice and selection waits and retires without polling" {
-    var app: App = .{ .init = undefined, .configuration = undefined, .fonts = undefined, .window = undefined, .renderer = undefined, .ui_fonts = undefined, .geometry = undefined, .wake_event = 0, .scale = 1, .bindings = try keybindings.Bindings.init() };
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(0));
-    app.cursor_deadline = 500;
-    try std.testing.expectEqual(@as(?c_int, 500), app.waitTimeout(0));
-    app.notice_len = 1;
-    app.notice_until = 200;
-    try std.testing.expectEqual(@as(?c_int, 200), app.waitTimeout(0));
-    app.selecting = .{ .pane = undefined, .x = 0, .y = 0, .edge = 1 };
-    try std.testing.expectEqual(@as(?c_int, 50), app.waitTimeout(0));
-    app.selecting = null;
-    app.notice_len = 0;
-    try std.testing.expectEqual(@as(?c_int, 1), app.waitTimeout(500));
-    app.cursor_deadline = null;
-    try std.testing.expectEqual(@as(?c_int, null), app.waitTimeout(500));
-}
-
-test "tab rename owns text, follows its tab, resets and never leaks a commit to the shell" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
-    const a = std.testing.allocator;
-    const window = c.SDL_CreateWindow("tab rename proof", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    try std.testing.expect(c.SDL_StartTextInput(window));
-    const surface = c.SDL_CreateSurface(1000, 650, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    const geometry = try a.create(canvas.Geometry);
-    defer a.destroy(geometry);
-    geometry.* = .{};
-    var fonts = try testFonts(a);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
-    defer ui_fonts.deinit();
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const owner = try terminal.Terminal.create(a, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "printf '\\033]0;AUTO\\007'; read line; printf '\\033]0;%s\\007' \"$line\"; sleep 30",
-        .rows = 4,
-        .columns = 20,
-        .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
-    defer owner.destroy();
-    var configuration = config.Config.defaults(a);
-    defer configuration.deinit();
-    var pane_a: Pane = .{ .owner = owner, .recipe = try config.Recipe.copy(a, try configuration.profile(0)), .canvas = canvas.Canvas.init(a) };
-    defer pane_a.recipe.deinit();
-    defer pane_a.canvas.deinit();
-    var pane_b: Pane = .{ .recipe = try config.Recipe.copy(a, try configuration.profile(0)), .canvas = canvas.Canvas.init(a) };
-    defer pane_b.recipe.deinit();
-    defer pane_b.canvas.deinit();
-    var tab_a: Tab = .{ .recipe = try config.Recipe.copy(a, try configuration.profile(0)) };
-    defer tab_a.recipe.deinit();
-    var tab_b: Tab = .{ .recipe = try config.Recipe.copy(a, try configuration.profile(0)) };
-    defer tab_b.recipe.deinit();
-    tab_a.panes[0] = &pane_a;
-    tab_b.panes[0] = &pane_b;
-    try tab_b.title.set("Second");
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = geometry,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .focused = true,
-        .workspace = .{ .tab_count = 2 },
-        .input_timestamp = 100,
-    };
-    app.workspace.tabs[0] = &tab_a;
-    app.workspace.tabs[1] = &tab_b;
-    var attempts: u16 = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "AUTO")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-    attempts = 0;
-    while (pane_a.canvas.frame() == null and attempts < 5000) : (attempts += 1) {
-        try pane_a.canvas.update(renderer, owner);
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(pane_a.canvas.frame() != null);
-    configuration.value.cursor_blink = .always;
-    try app.draw();
-    try std.testing.expect(app.cursor_deadline != null);
-    const body = app.headerTabs(app.width).body(0);
-    try app.pointerDown(body.x + 12, body.y + 12, .left, .{}, 2);
-    try std.testing.expect(app.rename_editor != null);
-    try std.testing.expect(app.drag == .none);
-    try app.draw();
-    try std.testing.expect(app.cursor_deadline == null);
-    try std.testing.expect(pane_a.blink.deadline == null);
-    var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 108, .windowID = c.SDL_GetWindowID(window), .text = "Hannes 👩🏽‍💻" };
-    try app.event(event_value);
-    var backspace: c.SDL_KeyboardEvent = std.mem.zeroes(c.SDL_KeyboardEvent);
-    backspace.type = c.SDL_EVENT_KEY_DOWN;
-    backspace.timestamp = 109;
-    backspace.key = c.SDLK_BACKSPACE;
-    backspace.scancode = c.SDL_SCANCODE_BACKSPACE;
-    try app.renameKey(backspace);
-    try std.testing.expectEqualStrings("Hannes ", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 110, .windowID = c.SDL_GetWindowID(window), .text = "界" };
-    try app.event(event_value);
-    try std.testing.expectEqualStrings("Hannes 界", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
-    try std.testing.expectEqual(@as(usize, 0), tab_a.title.len);
-    try app.drawField(try app.renameField(), &app.rename_editor.?.edit, app.rename_editor.?.bytes[0..app.rename_editor.?.len], "Automatic title", true);
-    try app.drawComposition();
-    event_value.key = std.mem.zeroes(c.SDL_KeyboardEvent);
-    event_value.key.type = c.SDL_EVENT_KEY_DOWN;
-    event_value.key.timestamp = 120;
-    event_value.key.key = c.SDLK_RETURN;
-    event_value.key.scancode = c.SDL_SCANCODE_RETURN;
-    try app.event(event_value);
-    try std.testing.expect(app.rename_editor == null);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_len);
-    try std.testing.expectEqualStrings("Hannes 界", tab_a.title.resolve("changed by shell"));
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 121, .windowID = c.SDL_GetWindowID(window), .text = "ENTER-LEAK\n" };
-    try app.event(event_value);
-    try app.beginRename();
-    try app.rename_editor.?.edit.insert(&app.rename_editor.?.bytes, &app.rename_editor.?.len, "discard");
-    try app.finishRename(false);
-    try std.testing.expectEqualStrings("Hannes 界", tab_a.title.resolve("automatic"));
-    try app.beginRename();
-    try app.rename_editor.?.edit.insert(&app.rename_editor.?.bytes, &app.rename_editor.?.len, "Moved");
-    app.moveTab(1);
-    try std.testing.expect(app.rename_editor.?.tab == app.tab());
-    try app.finishRename(true);
-    try std.testing.expectEqualStrings("Moved", tab_a.title.resolve("automatic"));
-    try std.testing.expectEqualStrings("Second", tab_b.title.resolve("automatic"));
-    try app.dispatch(.{ .action = .reset_tab_title });
-    try std.testing.expectEqualStrings("new automatic", tab_a.title.resolve("new automatic"));
-    app.moveTab(0);
-    app.workspace.tab_count = 1;
-    app.workspace.tabs[1] = null;
-    configuration.value.hide_single_tab = true;
-    const terminal_body = app.terminalBody();
-    try app.beginRename();
-    try std.testing.expectEqualDeep(terminal_body, app.terminalBody());
-    try std.testing.expectEqual(@as(f32, 0), app.headerHeight());
-    try std.testing.expect((try app.renameField()).height > 0);
-    try app.finishRename(false);
-    event_value.key = std.mem.zeroes(c.SDL_KeyboardEvent);
-    event_value.key.type = c.SDL_EVENT_KEY_DOWN;
-    event_value.key.timestamp = 200;
-    event_value.key.key = c.SDLK_S;
-    event_value.key.scancode = c.SDL_SCANCODE_S;
-    try app.event(event_value);
-    event_value.text = .{ .type = c.SDL_EVENT_TEXT_INPUT, .reserved = 0, .timestamp = 201, .windowID = c.SDL_GetWindowID(window), .text = "sentinel" };
-    try app.event(event_value);
-    try owner.submit(.{ .input = .{ .key = .{ .key = .{ .named = .enter } } } });
-    attempts = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "sentinel")) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-}
-
-test "retiring a tab clears its rename target before freeing it" {
-    var configuration = config.Config.defaults(std.testing.allocator);
-    defer configuration.deinit();
-    var owned: ?*Tab = try allocator.create(Tab);
-    defer if (owned) |value| allocator.destroy(value);
-    const value = owned.?;
-    value.* = .{ .recipe = try config.Recipe.copy(allocator, try configuration.profile(0)) };
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = undefined,
-        .window = undefined,
-        .renderer = undefined,
-        .ui_fonts = undefined,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = undefined,
-        .rename_editor = .{ .tab = value },
-    };
-    app.destroyTab(value);
-    owned = null;
-    try std.testing.expect(app.rename_editor == null);
-    try std.testing.expect(app.keyboard.suppress_text);
-}
-
-test "SDL single double and triple clicks retain selection through motion and release" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
-    const test_allocator = std.testing.allocator;
-    const window = c.SDL_CreateWindow("selection drag proof", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    try std.testing.expect(c.SDL_StartTextInput(window));
-    const surface = c.SDL_CreateSurface(1000, 650, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    const geometry = try test_allocator.create(canvas.Geometry);
-    defer test_allocator.destroy(geometry);
-    geometry.* = .{};
-    var fonts = try testFonts(test_allocator);
-    defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(test_allocator, &fonts, 15);
-    defer ui_fonts.deinit();
-    var threaded = std.Io.Threaded.init(test_allocator, .{});
-    defer threaded.deinit();
-    const owner = try terminal.Terminal.create(test_allocator, threaded.io(), std.testing.environ, .{
-        .shell = "/bin/sh",
-        .command = "printf 'one two three\\r\\nfour five\\r\\nsix seven\\033]0;READY\\007'; sleep 30",
-        .rows = 4,
-        .columns = 20,
-        .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(c.SDL_RegisterEvents(1)), true);
-    defer owner.destroy();
-    var configuration = config.Config.defaults(test_allocator);
-    defer configuration.deinit();
-    var p: Pane = .{ .owner = owner, .recipe = try config.Recipe.copy(test_allocator, try configuration.profile(0)), .canvas = canvas.Canvas.init(test_allocator) };
-    defer p.recipe.deinit();
-    defer p.canvas.deinit();
-    var t: Tab = .{ .recipe = try config.Recipe.copy(test_allocator, try configuration.profile(0)) };
-    defer t.recipe.deinit();
-    t.panes[0] = &p;
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = geometry,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .focused = true,
-        .workspace = .{ .tab_count = 1 },
-    };
-    app.workspace.tabs[0] = &t;
-    var attempts: u16 = 0;
-    while (attempts < 5000) : (attempts += 1) {
-        try p.canvas.update(renderer, owner);
-        const status = owner.snapshot();
-        if (std.mem.eql(u8, status.title[0..status.title_len], "READY") and p.canvas.frame() != null) break;
-        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(attempts < 5000);
-
-    const frame = p.canvas.frame().?;
-    const rect = terminalPlacement(paneContent(app.terminalBody()), frame.surface, app.scale);
-    const cw: f32 = @floatFromInt(frame.cell_size.width);
-    const ch: f32 = @floatFromInt(frame.cell_size.height);
-    for ([_]u8{ 1, 2, 3 }) |clicks| {
-        for ([_]bool{ false, true }) |drag| {
-            var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-            event_value.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-            event_value.button.button = c.SDL_BUTTON_LEFT;
-            event_value.button.clicks = clicks;
-            event_value.button.x = rect.x + 5.5 * cw;
-            event_value.button.y = rect.y + 0.5 * ch;
-            try app.event(event_value);
-            try std.testing.expect(app.selecting != null);
-            if (drag) {
-                event_value = std.mem.zeroes(c.SDL_Event);
-                event_value.motion.type = c.SDL_EVENT_MOUSE_MOTION;
-                event_value.motion.x = rect.x + 10.5 * cw;
-                event_value.motion.y = rect.y + (if (clicks == 3) @as(f32, 1.5) else 0.5) * ch;
-                try app.event(event_value);
-                try std.testing.expectEqual(event_value.motion.x, app.selecting.?.x);
-            }
-            const held = app.selecting.?;
-            event_value = std.mem.zeroes(c.SDL_Event);
-            event_value.button.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
-            event_value.button.button = c.SDL_BUTTON_LEFT;
-            event_value.button.x = held.x;
-            event_value.button.y = held.y;
-            try app.event(event_value);
-            try std.testing.expect(app.selecting == null);
-            const text = try owner.copySelection(test_allocator, 128);
-            defer test_allocator.free(text);
-            const expected: []const u8 = switch (clicks) {
-                1 => if (drag) "wo thr" else "w",
-                2 => if (drag) "two three" else "two",
-                else => if (drag) "one two three\nfour five" else "one two three",
-            };
-            try std.testing.expectEqualStrings(expected, text);
-        }
-    }
 }
 
 test "session visibility follows tab zoom and explicit window state not focus" {
-    var first: Tab = .{ .recipe = undefined };
-    var second: Tab = .{ .recipe = undefined };
+    var first: workspace.Tab = .{ .recipe = undefined };
+    var second: workspace.Tab = .{ .recipe = undefined };
     const split_slot = try first.tree.split(.horizontal);
-    var app: App = .{
-        .init = undefined,
-        .configuration = undefined,
-        .fonts = undefined,
-        .window = undefined,
-        .renderer = undefined,
-        .ui_fonts = undefined,
-        .geometry = undefined,
-        .wake_event = 0,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .workspace = .{ .tab_count = 2 },
-    };
+    var cfg = config.Config.defaults(std.testing.allocator);
+    defer cfg.deinit();
+    var display: W.Display = undefined;
+    var window: W.Surface = undefined;
+    var app = try testApp(&display, &window, &cfg);
+    app.workspace.tab_count = 2;
     app.workspace.tabs[0] = &first;
     app.workspace.tabs[1] = &second;
-    try std.testing.expect(app.panePotentiallyVisible(0, 0));
-    try std.testing.expect(app.panePotentiallyVisible(0, split_slot));
-    try std.testing.expect(!app.panePotentiallyVisible(1, 0));
+    try std.testing.expect(workspace.panePotentiallyVisible(&app, 0, 0));
+    try std.testing.expect(workspace.panePotentiallyVisible(&app, 0, split_slot));
+    try std.testing.expect(!workspace.panePotentiallyVisible(&app, 1, 0));
     app.focused = false;
-    try std.testing.expect(app.panePotentiallyVisible(0, 0));
+    try std.testing.expect(workspace.panePotentiallyVisible(&app, 0, 0));
     first.tree.zoomed = true;
     first.tree.active = split_slot;
-    try std.testing.expect(!app.panePotentiallyVisible(0, 0));
-    try std.testing.expect(app.panePotentiallyVisible(0, split_slot));
+    try std.testing.expect(!workspace.panePotentiallyVisible(&app, 0, 0));
+    try std.testing.expect(workspace.panePotentiallyVisible(&app, 0, split_slot));
     app.workspace.active = 1;
-    try std.testing.expect(!app.panePotentiallyVisible(0, split_slot));
-    try std.testing.expect(app.panePotentiallyVisible(1, 0));
-    const Check = struct {
-        fn event(a: *App, kind: u32) !void {
-            var value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-            value.type = kind;
-            try a.event(value);
-        }
-    };
-    try Check.event(&app, c.SDL_EVENT_WINDOW_HIDDEN);
-    try Check.event(&app, c.SDL_EVENT_WINDOW_MINIMIZED);
-    try Check.event(&app, c.SDL_EVENT_WINDOW_SHOWN);
-    try std.testing.expect(!app.panePotentiallyVisible(1, 0));
-    try Check.event(&app, c.SDL_EVENT_WINDOW_RESTORED);
-    try std.testing.expect(app.panePotentiallyVisible(1, 0));
-    // SDL occlusion/exposure alone is not the local authority for invisibility.
-    try Check.event(&app, c.SDL_EVENT_WINDOW_OCCLUDED);
-    try std.testing.expect(app.panePotentiallyVisible(1, 0));
-    try Check.event(&app, c.SDL_EVENT_WINDOW_HIDDEN);
-    try Check.event(&app, c.SDL_EVENT_WINDOW_MAXIMIZED);
-    try std.testing.expect(!app.panePotentiallyVisible(1, 0));
-    try Check.event(&app, c.SDL_EVENT_WINDOW_SHOWN);
-    try std.testing.expect(app.panePotentiallyVisible(1, 0));
+    try std.testing.expect(!workspace.panePotentiallyVisible(&app, 0, split_slot));
+    try std.testing.expect(workspace.panePotentiallyVisible(&app, 1, 0));
+    window.closed = true;
+    try std.testing.expect(!workspace.panePotentiallyVisible(&app, 1, 0));
 }
 
-test "selected clipboard main consent drives a real worker and synthetic provider without clipboard I/O" {
-    try std.testing.expect(c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "dummy"));
-    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SDL;
-    defer c.SDL_Quit();
-    if (!c.TTF_Init()) return error.TTF;
-    defer c.TTF_Quit();
+test "rename and preedit retire with the exact tab while notices expire once" {
+    var cfg = config.Config.defaults(std.testing.allocator);
+    defer cfg.deinit();
+    var display: W.Display = undefined;
+    var window: W.Surface = undefined;
+    var app = try testApp(&display, &window, &cfg);
+    var first: workspace.Tab = .{ .recipe = undefined };
+    var second: workspace.Tab = .{ .recipe = undefined };
+    app.workspace.tab_count = 2;
+    app.workspace.tabs[0] = &first;
+    app.workspace.tabs[1] = &second;
+    app.rename_editor = .{ .tab = &first };
+    try app.preedit.set("界", null);
+    try app.fieldKey(null, null, .{}, "dev");
+    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
+    app.workspace.active = 1;
+    try app.fieldKey(.enter, null, .{}, null);
+    try std.testing.expectEqualStrings("dev", first.title.resolve("shell"));
+    try std.testing.expectEqualStrings("shell", second.title.resolve("shell"));
+    try std.testing.expect(app.rename_editor == null);
+    app.rename_editor = .{ .tab = &second };
+    try app.fieldKey(.escape, null, .{}, null);
+    try std.testing.expect(app.rename_editor == null);
+    app.now = 17 * ms;
+    app.setNotice("ready");
+    app.expireNotice(5016);
+    try std.testing.expectEqualStrings("ready", app.notice[0..app.notice_len]);
+    app.expireNotice(5017);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_len);
+}
+
+test "clipboard worker preserves ordered replies and revokes consent on focus loss" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    var broker = clipboard_broker.Broker.init(threaded.io());
+    var broker = clipboard_broker.Broker.initFocusedWrites(threaded.io());
     defer broker.deinit();
-    const window = c.SDL_CreateWindow("clipboard consent proof", 1000, 650, 0) orelse return error.SDL;
-    defer c.SDL_DestroyWindow(window);
-    try std.testing.expect(c.SDL_StartTextInput(window));
-    const surface = c.SDL_CreateSurface(1000, 650, c.SDL_PIXELFORMAT_RGBA32) orelse return error.SDL;
-    defer c.SDL_DestroySurface(surface);
-    const renderer = c.SDL_CreateSoftwareRenderer(surface) orelse return error.SDL;
-    defer c.SDL_DestroyRenderer(renderer);
-    const geometry = try a.create(canvas.Geometry);
-    defer a.destroy(geometry);
-    geometry.* = .{};
+    const fd = try wake.open();
+    defer wake.close(fd);
     var fonts = try testFonts(a);
     defer fonts.deinit();
-    var ui_fonts = try @import("sdl_fonts.zig").TextFonts.open(a, &fonts, 15);
-    defer ui_fonts.deinit();
-    const wake_event = c.SDL_RegisterEvents(1);
-    try std.testing.expect(wake_event != std.math.maxInt(u32));
     const child = "stty raw -echo; printf '\\033]0;READY\\007'; IFS= read -r go; " ++
         "printf '\\033]5522;type=write:id=route\\007\\033]5522;type=wdata:mime=dGV4dC9wbGFpbg==;AAEC/w==\\007\\033]5522;type=walias:mime=dGV4dC9wbGFpbg==;dGV4dC9odG1s\\007\\033]5522;type=wdata\\007\\033[5n'; " ++
         "actual=$(dd bs=1 count=44 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'); " ++
@@ -3525,46 +2647,24 @@ test "selected clipboard main consent drives a real worker and synthetic provide
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, try fonts.config(threaded.io(), 15), sdl_wake.notification(wake_event), false, &broker);
+    }, try fonts.config(threaded.io(), 15), fd, false, &broker);
     defer owner.destroy();
-    var configuration = config.Config.defaults(a);
-    defer configuration.deinit();
-    var pane_value: Pane = .{ .owner = owner, .recipe = try config.Recipe.copy(a, try configuration.profile(0)), .canvas = canvas.Canvas.init(a) };
-    defer pane_value.recipe.deinit();
-    defer pane_value.canvas.deinit();
-    var tab_value: Tab = .{ .recipe = try config.Recipe.copy(a, try configuration.profile(0)) };
-    defer tab_value.recipe.deinit();
-    tab_value.panes[0] = &pane_value;
-    const Synthetic = struct {
-        fn publish(data: *vt.Terminal.KittyWriteData) vt.Terminal.KittyWriteStatus {
-            const view = data.view();
-            if (view.location != .clipboard or view.count() != 2) return .EIO;
-            const plain = view.get("text/plain") orelse return .EIO;
-            const alias = view.get("text/html") orelse return .EIO;
-            if (plain.ptr != alias.ptr or !std.mem.eql(u8, plain, &.{ 0, 1, 2, 255 })) return .EIO;
-            return .DONE;
-        }
-    };
-    var app: App = .{
-        .init = undefined,
-        .configuration = &configuration,
-        .fonts = &fonts,
-        .window = window,
-        .renderer = renderer,
-        .ui_fonts = &ui_fonts,
-        .geometry = geometry,
-        .wake_event = wake_event,
-        .scale = 1,
-        .bindings = try keybindings.Bindings.init(),
-        .focused = true,
-        .workspace = .{ .tab_count = 1 },
-        .clipboard_host = .{ .broker = &broker, .provider = .{ .synthetic = Synthetic.publish } },
-    };
+
+    var cfg = config.Config.defaults(a);
+    defer cfg.deinit();
+    var display: W.Display = undefined;
+    var window: W.Surface = undefined;
+    var app = try testApp(&display, &window, &cfg);
     app.init.io = threaded.io();
-    app.workspace.tabs[0] = &tab_value;
-    defer app.header_cache.deinit();
-    app.syncClipboardFocus();
-    // The hidden projection owns no frame credit requirement for the prompt.
+    app.broker = &broker;
+    app.clipboard_known = true;
+    app.focused = true;
+    var pane: Pane = .{ .owner = owner, .recipe = undefined, .canvas = undefined };
+    var tab: workspace.Tab = .{ .recipe = undefined };
+    tab.panes[0] = &pane;
+    app.workspace.tabs[0] = &tab;
+    app.workspace.tab_count = 1;
+    clipboard_ui.syncClipboardFocus(&app);
     const Helper = struct {
         fn waitTitle(worker: *terminal.Terminal, io: std.Io, expected: []const u8) !void {
             for (0..5000) |_| {
@@ -3576,86 +2676,60 @@ test "selected clipboard main consent drives a real worker and synthetic provide
             }
             return error.Timeout;
         }
-        fn awaitNotice(b: *clipboard_broker.Broker, worker: *terminal.Terminal, event_type: u32, wanted: std.meta.Tag(clipboard_broker.Notice)) !clipboard_broker.Notice {
-            // Actual SDL worker wake event, not a frame-driven polling loop.
+
+        fn awaitNotice(b: *clipboard_broker.Broker, worker: *terminal.Terminal, event_fd: std.posix.fd_t, wanted: std.meta.Tag(clipboard_broker.Notice)) !clipboard_broker.Notice {
+            var fds = [_]std.posix.pollfd{.{ .fd = event_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             for (0..100) |_| {
-                const status = worker.snapshot();
-                if (status.failure) |failure| return failure;
-                var event_value: c.SDL_Event = undefined;
-                if (!c.SDL_WaitEventTimeout(&event_value, 50)) continue;
-                if (event_value.type != event_type) continue;
+                if (try std.posix.poll(&fds, 50) == 0) continue;
+                if (try wake.drain(event_fd) == 0) continue;
+                if (worker.snapshot().failure) |failure| return failure;
                 const notice = b.noticeFor(worker.occurrenceIdentity()) orelse continue;
                 if (std.meta.activeTag(notice) == wanted) return notice;
             }
             return error.Timeout;
         }
-        fn click(app_value: *App, rect: layout.Rect, timestamp: u64, window_id: u32) !void {
-            var event_value: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-            event_value.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-            event_value.button.windowID = window_id;
-            event_value.button.button = c.SDL_BUTTON_LEFT;
-            event_value.button.timestamp = timestamp;
-            event_value.button.x = rect.x + rect.width / 2;
-            event_value.button.y = rect.y + rect.height / 2;
-            try std.testing.expect(app_value.clipboardEvent(event_value));
-            event_value.button.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
-            try std.testing.expect(app_value.clipboardEvent(event_value));
-        }
     };
     try Helper.waitTitle(owner, threaded.io(), "READY");
-    // Retire startup events before awaiting the actual prompt wake.
-    c.SDL_FlushEvent(wake_event);
     try owner.submit(.{ .input = .{ .bytes = "go\n" } });
-    const first = (try Helper.awaitNotice(&broker, owner, wake_event, .prompt)).prompt;
+    const first = (try Helper.awaitNotice(&broker, owner, fd, .prompt)).prompt;
     try std.testing.expectEqual(owner.occurrenceIdentity(), first.ticket.owner);
-    const buttons = App.clipboardButtons(app.clipboardBox());
-    // An unseen prompt and a click timestamped before display never grant.
-    try Helper.click(&app, buttons.allow, c.SDL_GetTicksNS(), c.SDL_GetWindowID(window));
-    try std.testing.expect(broker.prompt(app.clipboardNow()) != null);
-    app.clipboardTurn();
-    try app.draw();
-    const shown = app.clipboard_displayed orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualDeep(first.ticket, shown.ticket);
-    try Helper.click(&app, shown.buttons.allow, app.clipboard_displayed_ns -| 1, c.SDL_GetWindowID(window));
-    try std.testing.expect(broker.prompt(app.clipboardNow()) != null);
-    try Helper.click(&app, shown.buttons.allow, c.SDL_GetTicksNS(), c.SDL_GetWindowID(window) + 1);
-    try std.testing.expect(broker.prompt(app.clipboardNow()) != null);
-    try Helper.click(&app, shown.buttons.allow, c.SDL_GetTicksNS(), c.SDL_GetWindowID(window));
-    const ready = (try Helper.awaitNotice(&broker, owner, wake_event, .prepared)).prepared;
+    clipboard_ui.turn(&app);
+    const buttons = clipboard_ui.clipboardButtons(clipboard_ui.clipboardBox(&app));
+    const x = buttons.allow.x + 5;
+    const y = buttons.allow.y + 5;
+    try std.testing.expect(clipboard_ui.press(&app, x, y, true));
+    try std.testing.expect(app.clipboard_press == null);
+    try std.testing.expect(clipboard_ui.release(&app, x, y, true));
+    app.clipboard_displayed = .{ .ticket = first.ticket, .buttons = buttons };
+    try std.testing.expect(clipboard_ui.press(&app, x, y, false));
+    try std.testing.expect(app.clipboard_press == null);
+    try std.testing.expect(clipboard_ui.release(&app, x, y, true));
+    try std.testing.expect(!app.admitClipboardApproval(first.ticket));
+
+    // Exercise the worker handshake without fabricating a Wayland input serial.
+    try std.testing.expect(broker.decide(first.ticket, true, app.clipboardNow()));
+    owner.wakeClipboard();
+    const ready = (try Helper.awaitNotice(&broker, owner, fd, .prepared)).prepared;
     try std.testing.expectEqualDeep(first.ticket, ready);
-    // Service provider without a frame draw; child receives exact ordered
-    // DONE and later DSR, not merely a copied snapshot of VT replies.
-    app.clipboardTurn();
+    var publication = broker.takePublication(ready, app.clipboardNow()) orelse return error.MissingPublication;
+    defer publication.data.deinit();
+    const view = publication.data.view();
+    const payload = view.get("text/plain").?;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, payload);
+    try std.testing.expect(payload.ptr == view.get("text/html").?.ptr);
+    try std.testing.expect(broker.recordOutcome(publication.completion, .DONE));
+    owner.wakeClipboard();
     try Helper.waitTitle(owner, threaded.io(), "ACK");
-    try std.testing.expect(broker.noticeFor(owner.occurrenceIdentity()) == null);
-    c.SDL_FlushEvent(wake_event);
     try owner.submit(.{ .input = .{ .bytes = "go\n" } });
-    const second = (try Helper.awaitNotice(&broker, owner, wake_event, .prompt)).prompt;
-    try std.testing.expect(second.ticket.start != first.ticket.start);
+    const second = (try Helper.awaitNotice(&broker, owner, fd, .prompt)).prompt;
     try std.testing.expect(!broker.decide(first.ticket, true, app.clipboardNow()));
-    app.clipboardTurn();
-    try app.draw();
-    const second_shown = app.clipboard_displayed orelse return error.TestUnexpectedResult;
-    var press: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-    press.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-    press.button.windowID = c.SDL_GetWindowID(window);
-    press.button.button = c.SDL_BUTTON_LEFT;
-    press.button.timestamp = c.SDL_GetTicksNS();
-    press.button.x = second_shown.buttons.allow.x + 5;
-    press.button.y = second_shown.buttons.allow.y + 5;
-    try app.event(press);
+    clipboard_ui.turn(&app);
+    app.clipboard_displayed = .{ .ticket = second.ticket, .buttons = buttons };
+    try std.testing.expect(clipboard_ui.press(&app, x, y, true));
     try std.testing.expect(app.clipboard_press != null);
-    // Focus loss between a real press and release revokes the grant.
-    var lost: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
-    lost.window.type = c.SDL_EVENT_WINDOW_FOCUS_LOST;
-    lost.window.windowID = c.SDL_GetWindowID(window);
-    lost.window.timestamp = c.SDL_GetTicksNS();
-    try app.event(lost);
-    try std.testing.expect(!app.focused);
-    press.button.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
-    press.button.timestamp = c.SDL_GetTicksNS();
-    try app.event(press);
-    try std.testing.expect(broker.prompt(app.clipboardNow()) == null);
+    app.focused = false;
+    clipboard_ui.syncClipboardFocus(&app);
+    try std.testing.expect(app.clipboard_press == null);
+    try std.testing.expect(!broker.decide(second.ticket, true, app.clipboardNow()));
     try Helper.waitTitle(owner, threaded.io(), "DENIED");
-    try std.testing.expect(broker.takePublication(second.ticket, app.clipboardNow()) == null);
 }

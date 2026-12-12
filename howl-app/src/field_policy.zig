@@ -1,5 +1,6 @@
 //! Shared application field lifecycle and logical key policy.
 const std = @import("std");
+const workspace = @import("workspace.zig");
 const vt = @import("howl_vt").Terminal;
 const bindings = @import("keybindings.zig");
 const widgets = @import("widgets.zig");
@@ -67,108 +68,94 @@ pub fn findLabel(progress: find.Status, serial: u64, buffer: []u8) ![]const u8 {
     };
 }
 
-/// Select host storage without copying the application's editor policy.
-pub fn ForHost(comptime Host: type, comptime Types: type) type {
-    return struct {
-        const RenameEditor = Types.RenameEditor;
-        const Pane = Types.Pane;
+const Host = @import("main.zig").App;
+const RenameEditor = workspace.RenameEditor;
+const Pane = workspace.Pane;
 
-        /// Open the shared tab-title editor.
-        pub fn beginRename(self: *Host) !void {
-            if (self.rename_editor != null) return;
-            var editor: RenameEditor = .{ .tab = self.tab() };
-            const status = self.pane().snapshot();
-            const current = self.tab().title.resolve(status.title[0..status.title_len]);
-            // An oversized or malformed application title must not prevent a manual name.
-            if (current.len <= editor.bytes.len and tab_title.valid(current))
-                try editor.edit.insert(&editor.bytes, &editor.len, current);
-            try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
-            try self.loseKeyboard();
-            self.keyboard.retireOverlay();
-            try self.closeOtherEditors();
-            self.rename_editor = editor;
-            self.setNotice("Rename tab: Enter saves · Esc cancels · empty restores automatic title");
-        }
+/// Open the shared tab-title editor.
+pub fn beginRename(self: *Host) !void {
+    if (self.rename_editor != null) return;
+    var editor: RenameEditor = .{ .tab = self.tab() };
+    const status = self.pane().snapshot();
+    const current = self.tab().title.resolve(status.title[0..status.title_len]);
+    // An oversized or malformed application title must not prevent a manual name.
+    if (current.len <= editor.bytes.len and tab_title.valid(current))
+        try editor.edit.insert(&editor.bytes, &editor.len, current);
+    try editor.edit.editor.selectAll(editor.bytes[0..editor.len]);
+    try self.loseKeyboard();
+    self.keyboard.retireOverlay();
+    try self.closeOtherEditors();
+    self.rename_editor = editor;
+    self.setNotice("Rename tab: Enter saves · Esc cancels · empty restores automatic title");
+}
 
-        /// Retire the shared title editor.
-        pub fn clearRename(self: *Host) void {
-            if (self.rename_editor == null) return;
-            self.retireFieldPresentation();
-            self.rename_editor = null;
-            self.keyboard.retireOverlay();
-            self.keyboard.suppress_text = true;
-            self.notice_len = 0;
-        }
+/// Retire the shared title editor.
+pub fn clearRename(self: *Host) void {
+    if (self.rename_editor == null) return;
+    self.retireFieldPresentation();
+    self.rename_editor = null;
+    self.keyboard.retireOverlay();
+    self.keyboard.suppress_text = true;
+    self.notice_len = 0;
+}
 
-        /// Commit or cancel the exact live tab-title draft.
-        pub fn finishRename(self: *Host, commit: bool) !void {
-            const editor = self.rename_editor orelse return;
-            if (commit) {
-                var owned = false;
-                for (self.workspace.tabs[0..self.workspace.tab_count]) |value| if (value == editor.tab) {
-                    owned = true;
-                    break;
-                };
-                if (!owned) return error.TabClosed;
-                try editor.tab.title.set(editor.bytes[0..editor.len]);
-            }
-            self.clearRename();
-            try self.gainKeyboard();
-        }
+/// Commit or cancel the exact live tab-title draft.
+pub fn finishRename(self: *Host, commit: bool) !void {
+    const editor = self.rename_editor orelse return;
+    if (commit) {
+        var owned = false;
+        for (self.workspace.tabs[0..self.workspace.tab_count]) |value| if (value == editor.tab) {
+            owned = true;
+            break;
+        };
+        if (!owned) return error.TabClosed;
+        try editor.tab.title.set(editor.bytes[0..editor.len]);
+    }
+    clearRename(self);
+    try self.gainKeyboard();
+}
 
-        /// Resolve shared title editor geometry.
-        pub fn renameField(self: *const Host) !layout.Rect {
-            const editor = self.rename_editor orelse return error.TabClosed;
-            for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |value, index| if (value == editor.tab) {
-                // A hidden one-tab header stays hidden: editing floats above the pane
-                // rather than resizing the canonical terminal for a transient field.
-                if (self.headerHeight() == 0) return .{
-                    .x = 8,
-                    .y = 8,
-                    .width = @max(1, @min(400, self.width - 16)),
-                    .height = 30,
-                };
-                const rect = self.headerTabs(self.width).body(@intCast(index));
-                return .{ .x = rect.x + 3, .y = rect.y + 2, .width = @max(1, rect.width - 6), .height = @max(1, rect.height - 4) };
-            };
-            return error.TabClosed;
-        }
-
-        /// Admit a canonical worker Find request.
-        pub fn findRequest(self: *Host, p: *Pane, request: find.Request) !void {
-            if (p.selection_serial == std.math.maxInt(u64)) return error.SelectionSerialLimit;
-            var admitted = request;
-            admitted.serial = p.selection_serial + 1;
-            try p.submit(.{ .find = admitted });
-            p.selection_serial = admitted.serial;
-            if (p.finder) |*editor| editor.serial = admitted.serial;
-            p.selection_hit = null;
-            self.notice_len = 0;
-            self.cancelComposition();
-        }
-
-        /// Toggle the shared pane Find owner.
-        pub fn toggleFind(self: *Host) !void {
-            const p = self.pane();
-            try self.loseKeyboard();
-            if (p.finder != null) {
-                try self.findRequest(p, .{ .serial = 0, .kind = .close });
-                p.finder = null;
-            } else {
-                try self.findRequest(p, try find.Request.query(0, ""));
-                p.finder = .{ .serial = p.selection_serial };
-            }
-            try self.gainKeyboard();
-        }
-
-        /// Commit a checked Find query edit.
-        pub fn findAppend(self: *Host, text: []const u8) !void {
-            const p = self.pane();
-            var editor = p.finder.?;
-            try editor.edit.insert(&editor.bytes, &editor.len, text);
-            try self.findRequest(p, try find.Request.query(0, editor.bytes[0..editor.len]));
-            editor.serial = p.selection_serial;
-            p.finder = editor;
-        }
+/// Resolve shared title editor geometry.
+pub fn renameField(self: *const Host) !layout.Rect {
+    const editor = self.rename_editor orelse return error.TabClosed;
+    for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |value, index| if (value == editor.tab) {
+        // A hidden one-tab header stays hidden: editing floats above the pane
+        // rather than resizing the canonical terminal for a transient field.
+        if (self.headerHeight() == 0) return .{
+            .x = 8,
+            .y = 8,
+            .width = @max(1, @min(400, self.width - 16)),
+            .height = 30,
+        };
+        const rect = workspace.headerTabs(self, self.width).body(@intCast(index));
+        return .{ .x = rect.x + 3, .y = rect.y + 2, .width = @max(1, rect.width - 6), .height = @max(1, rect.height - 4) };
     };
+    return error.TabClosed;
+}
+
+/// Admit a canonical worker Find request.
+pub fn findRequest(self: *Host, p: *Pane, request: find.Request) !void {
+    if (p.selection_serial == std.math.maxInt(u64)) return error.SelectionSerialLimit;
+    var admitted = request;
+    admitted.serial = p.selection_serial + 1;
+    try p.submit(.{ .find = admitted });
+    p.selection_serial = admitted.serial;
+    if (p.finder) |*editor| editor.serial = admitted.serial;
+    p.selection_hit = null;
+    self.notice_len = 0;
+    self.cancelComposition();
+}
+
+/// Toggle the shared pane Find owner.
+pub fn toggleFind(self: *Host) !void {
+    const p = self.pane();
+    try self.loseKeyboard();
+    if (p.finder != null) {
+        try findRequest(self, p, .{ .serial = 0, .kind = .close });
+        p.finder = null;
+    } else {
+        try findRequest(self, p, try find.Request.query(0, ""));
+        p.finder = .{ .serial = p.selection_serial };
+    }
+    try self.gainKeyboard();
 }

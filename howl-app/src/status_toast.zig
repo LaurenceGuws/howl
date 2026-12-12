@@ -10,7 +10,7 @@ pub const Position = enum { top_right, top_left };
 /// The palette role used for one active toast, independent of VT colors.
 pub const Kind = enum { notice, running, blocked, done, failed };
 const frames = [_][]const u8{ "⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷" };
-/// One bounded spinner cadence shared by formatting and the SDL wake timer.
+/// One bounded spinner cadence shared by formatting and the display wake timer.
 pub const frame_ms: u64 = 120;
 /// One bounded copied paint instruction, with no retained typography objects.
 pub const View = struct {

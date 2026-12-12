@@ -1,5 +1,5 @@
 //! Independent terminal ownership tests: one PTY/VT, borrowed Text output,
-//! and immutable leases, with no SDL window or redundant canonical owner.
+//! and immutable leases, with no window or redundant canonical owner.
 const std = @import("std");
 const vt = @import("howl_vt");
 const pty = @import("howl_pty");

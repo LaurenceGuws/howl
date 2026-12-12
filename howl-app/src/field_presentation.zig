@@ -10,7 +10,7 @@ const compose = @import("wattle_ui_composition");
 const grapheme = @import("wattle_ui_grapheme_editor");
 const widgets = @import("widgets.zig");
 const Color = @import("howl_vt_output_commands").Color;
-const Palette = @import("app_palette.zig").ForColor(Color);
+const Palette = @import("app_palette.zig");
 
 /// Maximum committed Settings value plus the existing 1024-byte preedit.
 pub const max_field_bytes = 5120;

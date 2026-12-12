@@ -1,9 +1,9 @@
 # howl-app
 
-Local-only Zig desktop terminal beside Odin. SDL3 remains the default host; an opt-in Wattle host composes the shared Local application with CPU or Vulkan compute drawing. Each pane owns one canonical
-PTY/VT runtime and borrowed VT/Text output on an exclusive terminal worker.
-SDL consumes checked immutable direct-output cuts; presentation delay cannot
-throttle canonical PTY/VT progress. The app has no
+Howl is a local Zig terminal built on Wattle Window, Render, Text and UI.
+Each pane owns one PTY and canonical VT on a dedicated worker. The window
+borrows immutable drawing commands. A stalled presentation cannot stall
+canonical terminal progress. The application has no
 client transport, Server/Session identity, endpoint, attachment, detach operation
 or internal C ABI. Application allocations use Zig's SMP allocator.
 
@@ -48,11 +48,10 @@ and Fit available space, persisted as tab_width="fixed" or "fit". Fit divides th
 available tab area equally: two tabs each get half, three each get a third.
 The header buttons keep their reserved space; paint, close,
 reorder and native caption hits use the same rectangles. Ctrl+T, Ctrl+Shift+Space and Ctrl+, remain available
-when the bar is hidden. SDL
-client chrome owns caption controls, native drag/resize regions and the wider
+when the bar is hidden. Client chrome owns caption controls, native drag/resize regions and the wider
 pointer-following tab chips without an idle timer. Physical key ownership fences
 repeats/releases across focus changes. Programs requesting Kitty report-all get
-plain-letter press/repeat/release with owned SDL committed text; ordinary shell
+plain-letter press/repeat/release with committed text; ordinary shell
 and IME text keep their text-input path.
 
 Pointer capture retains the original pane through a physical button
@@ -62,33 +61,23 @@ used when geometry disappears. Unclaimed releases do not enter a
 terminal. Focus retirement releases held buttons. The shared wheel
 owner accumulates normalized 120-unit detents (at most 16 whole steps
 per admission), dropping residue when target or routing policy changes.
-The incumbent normalizes flipped wheel direction once for both UI and
-terminal routes. Wattle's independently qualified adapter prefers
+Wattle reports vertical axes in frames. Howl prefers
 value120, then discrete, then continuous axis facts within a completed
-vertical frame; continuous uses 10 logical units per detent, matching
-the incumbent Wayland conversion. Source changes, vertical stop and
+vertical frame; continuous uses 10 logical units per detent. Source changes, vertical stop and
 pointer occurrence retirement reset wheel residue. Axis dispatch occurs
 at frame end using reception-time position and modifiers. Horizontal
 scroll and extra mouse buttons remain outside the existing semantic
-vocabulary. The bounded private two-pane witness is not the complete
-replacement host or qualification of arbitrary mixed gesture frames.
+vocabulary. Arbitrary mixed gesture frames still need qualification.
 
-The shared pane paint policy owns the exact immutable depth order, row
-damage, text blink repair, selected ink and cursor composition. The
-incumbent SDL canvas and both selected Wattle pane executions use it.
-The default Wattle host keeps its damage-retained CPU path. The opt-in
-Vulkan compute pane proof specializes the same resource and command sink,
-can replay the original immutable VT cut directly or repair a retained
-GPU target using the same damage policy. The retained path is sampled
-directly into the window scene. Neither allocates a CPU-rasterized pane.
-GPU proof capture is explicit and never a presentation source. Run `zig build test:wattle-pane -Dgpu-pane-proof=true`
-from this package (or root `zig build check test -Dapp-gpu-pane-proof=true`).
-Hardware proof admission is separate from ordinary CPU builds. The same compute specialization is selected by the opt-in GPU window
-host below; its bounded command/resource envelope is narrower than the
-full canonical VT projection.
-`zig build test:wattle-pane` qualifies the CPU path without importing
-SDL, over actual VT cuts and the real terminal worker. Each CPU Wattle
-pane owns its immutable cut, exact atlas/image residency and bounded
+The pane painter owns damage, blink repair, selection, cursor composition
+and command order. CPU and Vulkan use the same immutable VT cuts. Run
+`zig build test` in this package to check the CPU pixels and worker.
+Add `-Dgpu-pane-proof=true` here or `-Dapp-gpu-pane-proof=true` at the
+root to compare real Vulkan output against the CPU reference. These
+tests require a working Vulkan device. The application never uses their
+readback path for presentation.
+
+Each CPU pane owns its immutable cut, exact atlas/image residency and bounded
 retained XRGB content. Preparation completes before the caller starts
 the window frame. Cursor and selection-only draws do not repair
 retained content. Invalidated pixels can be reconstructed from the
@@ -187,8 +176,7 @@ select results. Selecting Profile Menu from Command Palette switches overlays.
 Find bounds queries to 255 UTF-8 bytes, retains 512 stable matches and scans four
 rows per service turn. Reflow/eviction/bank changes remain explicit failures.
 
-Canvas draws canonical physical-pixel commands at SDL scale one, then restores
-the UI scale. The centred origin splits sub-cell slack above/below and left/right
+Canvas draws canonical commands in physical pixels. The centred origin splits sub-cell slack above/below and left/right
 while aligning to the physical grid; generated blocks
 and box rules retain their raster coverage at fractional desktop scales.
 
@@ -212,9 +200,7 @@ requires a fixed footer. Global Search retains a separate temporary results
 list and reveals matching fields in the continuous document.
 Settings policy remains in settings.zig; settings_pages.zig owns the document
 anchors and card geometry, settings_input.zig owns routing and scroll interactions, and
-settings_paint.zig owns Settings drawing. The SDL host calls both modules
-through explicit typed functions, without re-exporting their methods onto
-`App` or introducing a second controller or configuration state.
+settings_paint.zig owns Settings drawing. The input and paint modules use the same draft and document geometry.
 Settings-specific document, interaction and pixel proofs live in settings_ui_test.zig.
 The same UTF-8 caret editor also serves terminal Find; Ctrl+A selects the field,
 Ctrl+V pastes, Home/End and Left/Right move the caret, and Delete/Backspace edit
@@ -307,16 +293,8 @@ cells resolve through that palette; explicit RGB cells retain their colour.
 Application-only changes leave terminal state untouched. Color-preference
 queries/opt-in notifications follow the configured terminal background.
 
-The worker applies bounded FIFO desktop replies and copied attention without
-stealing focus. Canonical OSC8 Ctrl-click copies owned HTTP(S) URIs. File drops
-use bounded POSIX quoting and text events use exact semantic paste. SDL Wayland
-splits multiline drop text before delivery, matching the existing platform path.
-
-Bounded SDL IME preedit remains UI-local, follows the copied caret/frame lattice
-and clears on ownership changes. Its event/render/commit path is proved; an
-external native input-method control remains unqualified. Startup high DPI and
-live font/display-scale changes are supported. Odin remains daily until Local
-qualification and a daily-driver trial complete.
+The worker queues bounded desktop replies. The application owns clipboard,
+drop, hyperlink, attention and input-method effects as described below.
 
 The desktop artifact and its proofs use LLVM code generation with the selfhost
 linker. On Zig 0.17.0-dev.1980+e78ea8f2c, matched live btop work reproduced similar
@@ -330,26 +308,18 @@ zig build install check test -Doptimize=ReleaseSafe
 This is a qualification mode, not Home's accepted interactive dogfood mode.
 See the Home dogfood rule under desktop installation below.
 
-## Opt-in Wattle application
+## Rendering
 
-From the repository root, build with:
-
-```sh
-zig build install -Dapp-host=wattle -Doptimize=ReleaseSafe
-```
-
-From this package use `-Dhost=wattle`. The default remains SDL. The
-selected artifact is `zig-out/bin/howl-app`; the option does not install
-a system binary or change Home's dogfood selection.
-
-Select the actual Vulkan compute window instead with:
+From the repository root, stage the CPU or Vulkan compute executable.
+Both commands write `zig-out/bin/howl-app`. Neither registers a desktop entry.
 
 ```sh
-zig build install -Dapp-host=wattle -Dapp-renderer=compute -Doptimize=ReleaseFast
+zig build install -Doptimize=ReleaseSafe
+zig build install -Dapp-renderer=compute -Doptimize=ReleaseFast
 ```
 
-The child spelling is `-Dhost=wattle -Drenderer=compute`. CPU remains
-the default Wattle renderer. Compute selects Wattle's existing Vulkan
+Inside howl-app the option is `-Drenderer=compute`. CPU is the default.
+Compute selects Wattle's Vulkan
 recorder and its libwayland WSI role for the process lifetime;
 no implicit renderer fallback or runtime switch. Terminal content,
 chrome, rounded controls, icons and the path-backed UI painter share
@@ -379,10 +349,10 @@ describe total VRAM or driver memory. The optional cache shares the
 aggregate allocation budget. Damage predicts canonical command visits
 from the same repair policy, requiring two consecutive favorable
 observations before allocating (at least one-quarter of full command
-visits avoided and one avoided visit per 256 content pixels). This
-initial conservative model derives from the R54/R56 measurements,
-not a device-independent guarantee. Expensive/dense repair returns to
-direct replay. Geometry/font changes, visibility and target readiness
+visits avoided and one avoided visit per 256 content pixels). Comparison starts before allocation when the last frame had enough
+total work to qualify. A resident target only needs the total-work
+floor and the quarter-saving rule, which prevents allocation churn
+near the initial savings threshold. Geometry/font changes, visibility and target readiness
 invalidate the witness; no hidden-tab target is retained. Optional
 allocation refusal keeps direct replay without retrying on every draw.
 A pre-submission pane texture MemoryBudget refusal returns the
@@ -413,21 +383,17 @@ rematch are not yet qualified.
 
 The Wattle executable uses libwayland, the selected renderer,
 the shared workspace lifecycle and actions, existing saved profiles,
-Fontconfig discovery, the actual VT/PTy worker, and eventfd readiness.
+Fontconfig discovery, the actual VT/PTY worker, and eventfd readiness.
 The app build composes one Text, Editor and Render identity; the Wattle
 host selects bounded 5120-scalar visual layout over VT's existing
-Unicode owner. The default SDL executable still imports only low-level
-Text and pure editing. Labels and fields use the exact same Wattle
-path-backed retained glyph painter and selected icons. It supports the common
-tab/pane/focus/resize/scroll/selection actions and actual toplevel
-controls. This is a migration target, not a complete daily-driver
-replacement. Rename and Find use the existing shared editor and worker search.
+Unicode owner. Labels and fields share the retained path-backed painter.
+Rename and Find use the existing shared editor and worker search.
 The active field has retained visual geometry, grapheme-safe hit
 positions, source-preserving missing-glyph display, selection ink and
 composed preedit. Editable-field text-input-v3 uses exact field
 occurrences, complete ordered provider transactions, committed source
 byte offsets and the painted caret anchor; the previous field retires
-before a new one is enabled. Command and profile menus share the incumbent
+before a new one is enabled. Command and profile menus share the existing
 picker model, ranked search, geometry, navigation, painting and exact
 recipe/action dispatch. Their search
 fields use the same retained Wattle editor and provider occurrence; category
@@ -451,10 +417,10 @@ font sizing remain separate qualification scope.
 The shared configuration transaction stages the selected host painter and
 worker geometry before atomic persistence, with preview and rollback
 through the same owner. Wattle's transaction has actual worker/painter
-proofs. Both hosts now compose the same Settings document, input,
+proofs. Settings has one document, input,
 search, controls and Save/Cancel owner. Live Wattle qualification covers
 font-size staging, atomic Save, Cancel and the worker's resized lattice,
-plus long-field provider editing. Both hosts share installed-font family/face
+plus long-field provider editing. The chooser handles installed-font family/face
 browsing, exact selected-face samples and staged Preview/Choose/Cancel.
 Temporary preview changes only selected live font paths and preserves the
 canonical PTY grid; global Save remains the only persistent Settings commit.
@@ -473,8 +439,7 @@ selection/focus and local destination identity; new edits or input-owner
 retirement cancel a pending paste. Field copy/cut/paste shares checked
 editor policy; terminal paste uses canonical VT framing. Non-text,
 malformed UTF-8, embedded NUL and excess bytes refuse without partial
-delivery. The existing Kitty clipboard broker and rounded consent
-dialog are shared by both hosts. Wattle arms a successfully submitted
+delivery. The Kitty clipboard broker owns consent requests. Wattle arms a successfully submitted
 prompt after its frame callback and earlier input drain. A matching
 fresh press/release authorizes only that broker ticket; publication uses
 the release's exact one-use selection authority, retired on newer input,
@@ -483,8 +448,10 @@ opaque MIME bundles or clear the ordinary selection; aliases share a
 captured blob. The provider retains at most 4 MiB across four sources,
 and acknowledges local queue admission, not peer receipt. Focused
 metadata-only queries copy MIME names without fetching payloads.
-Terminal-originated payload reads, primary-channel Kitty writes and
-legacy OSC 52 writes in Wattle remain refused. The opt-in Wattle host
+Terminal payload reads and primary-channel Kitty writes remain refused.
+Legacy OSC 52 text writes require a focused worker and a live input ticket.
+The empty selector, c and s target the clipboard. The p selector targets
+primary. A refused write cannot wait for another input event. Howl
 also attaches an independent optional primary-selection lease on the
 same selected seat and connection. A completed nonempty terminal
 highlight publishes captured text on primary only, using the release's
@@ -494,8 +461,7 @@ Middle-button paste uses the same bounded EOF/UTF-8 and destination
 admission policy as ordinary paste, but never falls back to the
 ordinary clipboard. Terminal mouse reporting retains its existing
 priority, with Shift selecting local gestures; editable fields do not
-admit middle-button primary paste. The incumbent SDL host retains its
-previous explicit clipboard policy. Incoming copy-only drops share the ordinary clipboard's existing
+admit middle-button primary paste. Incoming copy-only drops share the ordinary clipboard's existing
 receive lane. The exact entered surface and hovered live terminal pane
 are rechecked at drop and during transfer. URI-list references take
 priority over plain text: only local absolute file paths are decoded,
@@ -507,10 +473,9 @@ local worker admission. Modal/editor/header targets and retired
 destinations refuse. Ctrl-click OSC 8 uses the shared canonical worker
 and accepted-frame context, refusing subsequent non-cursor semantic
 mutations rather than substituting a newer link. HTTP(S)-only bounded
-URIs dispatch through the selected desktop handler (SDL_OpenURL or
-xdg-open with one literal URI argv). A successful launch is process
+URIs are passed to xdg-open as one literal argument. Successful launch is process
 admission, not proof of browser navigation. New Window reexecutes
-/proc/self/exe on both hosts; each child owns its independent workspace.
+/proc/self/exe; each child owns its independent workspace.
 The shared launcher bounds outstanding reaped children to sixteen per
 parent process and retains no borrowed app or I/O state. Background BEL
 and other retained attention facts coalesce per host turn and use the
@@ -528,15 +493,12 @@ the worker, drains canonical output while minimized, and resumes
 painting when the compositor resumes callbacks. Snowman's current
 capability policy does not offer minimization. Full GPU parity remains
 to be qualified.
-Unsupported dispatched effects report explicit notices. No synthetic
-SDL events or alternate terminal worker are used.
+Unsupported dispatched effects report explicit notices.
 
-The incumbent SDL host shares its keyboard and shortcut owner with the
-independently qualified Wattle adapter. Run `zig build test:wattle-input`
-to exercise the exact Window input facts and provider edit admission
-without SDL. The adapter uses XKB named keys and explicit PC-101
+keyboard.zig translates Window input into the held-key router in input.zig.
+The application test suite covers XKB named keys and the explicit PC-101
 alternate/shortcut policy; French number-row inversion and non-ASCII
-scalars on standard letter positions follow the selected incumbent
+scalars on standard letter positions follow the application
 shortcut convention, separately from actual layout identity and text.
 No general arbitrary custom-keymap normalization equivalence is claimed.
 Pending physical modifier transitions require an ordered mask update
@@ -562,31 +524,14 @@ scalar byte edits excluding selection, and commits use existing field
 constraints. Preedit remains separate, bounded to the current 1024-byte
 app capacity. A terminal has no editable surrounding buffer: provider
 deletion refuses rather than synthesizing Backspace. The accepted
-commit uses the canonical text-only event. The opt-in Wattle application now composes this admission for
-rename and Find fields, including actual provider focus, committed
-surrounding text and painted cursor rectangle. No terminal provider
-IME or full application cutover is claimed.
+commit uses the canonical text-only event. Rename and Find publish the committed
+surrounding text and the painted caret rectangle. Terminal input exposes
+only the focused worker and candidate geometry.
 
-For a native Linux build with pinned, statically linked SDL3 (3.4.20),
-SDL3_ttf (3.2.2), and the Wattle Text-owned FreeType/HarfBuzz engines:
-
-    zig build test -Dstatic-gui=true -Doptimize=ReleaseFast
-    zig build install -Dstatic-gui=true -Doptimize=ReleaseFast --prefix /path/to/disposable/staging
-
-This optional path needs CMake, Ninja, a C compiler, and FreeType/HarfBuzz
-development headers **at build time**. Zig fetches pinned SDL source revisions;
-the default build remains system-linked and does not need these tools.
-The static build still uses system libc and Fontconfig (including Fontconfig's
-transitive native libraries). Linux Wayland/X11, input and graphics drivers
-remain OS-provided; this is not a fully-static or cross-OS executable.
-SDL3_ttf's optional SVG-colour backend is disabled, matching the current
-Arch package; Howl's terminal glyph and colour-emoji coverage remains owned
-by Wattle Text. Cross-target builds need a separate platform SDK/toolchain path.
-
-Hand-drawn UI fills, outlines and split indicators align to whole physical pixels.
-App-shell search, close, plus, chevron, ellipsis and minimize strokes use a
-small Lucide 0.456.0 subset with retained ISC/Feather attribution in
-assets/lucide; there is no runtime icon-font or SVG-parser dependency.
+From this package, `-Dtext-bundled=true` selects Wattle Text's pinned
+FreeType and HarfBuzz. Fontconfig, Wayland and graphics drivers remain
+system dependencies. Wattle Icons supplies the Lucide subset used by
+the application. There is no runtime icon-font or SVG-parser dependency.
 Pane outlines compose after terminal content; split boundaries remain visible when
 not hovered. Cursor reference widths scale with physical font size (including the
 display scale), rounded and bounded to 1–16 physical pixels. Block cursors continue
@@ -606,7 +551,7 @@ ReleaseSafe executable as the normal Home dogfood candidate.
 From `howl-app/`, qualify and stage the actual candidate in its intended mode:
 
 ```sh
-zig build install check test -Doptimize=ReleaseFast --prefix /absolute/staging
+zig build install check test -Drenderer=compute -Dgpu-pane-proof=true -Doptimize=ReleaseFast --prefix /absolute/staging
 ```
 
 Also run the maintained root check/test/audit and protocol gates as required.

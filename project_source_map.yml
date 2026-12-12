@@ -50,78 +50,65 @@ experimental:
     RIS share one raw transition
     and each advances canonical identity exactly once.
   howl-app: >-
-    Local-only Zig daily-shell with an incumbent SDL3 host and opt-in Wattle CPU host. Each
-    pane owns one app-local PTY and canonical VT on an exclusive terminal worker;
-    The terminal worker is GUI-independent: host_wake.zig owns
-    nonblocking eventfd primitives and the selected notification contract.
-    The incumbent SDL host selects sdl_wake.zig; wattle_main.zig selects
-    an app-owned eventfd without an SDL import or relay thread.
-    input.zig owns backend-independent held-key routing and text
-    association; keybindings.zig owns the persisted typed shortcut
-    vocabulary. sdl_input.zig translates the incumbent's reported facts
-    and retains its integration witnesses. Retired terminal/overlay holds
-    remain consumed until physical release, without retaining a worker
-    pointer. wattle_input.zig translates selected Window XKB facts into
-    this same owner, with explicit ordered mask/fence reconciliation
-    and caller-owned routing. wattle_ime.zig admits exact field-bound
-    provider transactions through the existing editor or terminal.
-    Neither adapter constructs synthetic SDL events or a second router.
-    The Wattle adapter feeds the opt-in actual Local host. Separate
+    Local Zig desktop terminal. main.zig owns one Wattle Window and
+    borrows immutable VT/Text output from one PTY/VT worker per pane.
+    host_wake.zig owns nonblocking eventfd operations. The main loop
+    keeps the display descriptor alive until all workers join.
+    input.zig owns held keys and text association, keybindings.zig the
+    persisted shortcuts. Retired holds consume release without retaining
+    a worker pointer. keyboard.zig reconciles Window XKB events with
+    ordered masks and sync fences. ime.zig checks provider edits against
+    the current field or worker occurrence. Separate
     modifier components, inherited release and map/keyboard-leave
     retirement are qualified in private composition. Arbitrary
     depressed-source attribution remains an explicit input limitation.
     pointer.zig owns shared capture, wheel units/policy and immutable
-    lattice placement; SDL application press/motion/release and wheel
-    dispatch use those mechanisms. wattle_pointer.zig normalizes
+    lattice placement. axis.zig normalizes
     vertical framed axes with copied reception coordinates/modifiers.
     workspace_pointer.zig owns common app gesture routing, including
     pane/selection/scrollbar/caption actions and accepted-lattice resize.
     workspace.zig owns pane/tab lifecycle, profiles, configuration/font
-    transactions, visibility and common actions. Both graphical hosts
-    select concrete staged UI painters; worker reconfiguration, atomic
-    persistence and rollback share the same policy.
-    header_paint.zig and app_palette.zig share chrome ordering and palette.
-    picker.zig owns shared menu model, geometry, interaction, dispatch and
-    paint policy; SDL and Wattle select concrete sinks. Both hosts compose
-    shared Settings input, document paint and transaction lifecycle.
+    transactions, visibility and actions. It stages worker and painter
+    changes before persistence. header_paint.zig and app_palette.zig
+    own header painting and colours. picker.zig handles menu layout,
+    input, rendering and dispatch.
     font_chooser.zig owns the common catalogue, preview/restore, staged
     choice, input and rounded presentation. Only selected-face sample
     rendering and clipboard/text effects remain concrete host hooks.
     pane_paint.zig owns shared content damage decisions, immutable
-    command ordering and selection/cursor composition. The incumbent
-    canvas.zig uses this policy with SDL residency and submission;
-    wattle_canvas.zig provides one selected pane backend: retained CPU
+    command ordering and selection/cursor composition.
+    canvas.zig implements retained CPU
     content and opt-in Vulkan compute replay/conditional target repair
     use the same immutable cut, atlas/image residency and ordered paint
     sink. Both executions enforce resource and content budgets.
     Compute may retain one sole visible pane target; damage admission,
     optional pressure retirement and output resize are explicit.
-    wattle_main.zig selects the CPU or Vulkan Window role and renderer
+    main.zig selects the CPU or Vulkan Window role and renderer
     for the same Local app, shared chrome and retained field painter.
     Compute records pane content and chrome directly, owns retained icon
     masks, and composes Wattle's exact WSI pin/foreign turns
     and frame receipt. No CPU raster upload or hidden fallback; the
     narrower GPU resource envelope remains open; Window owns negotiated
     fractional geometry and the exact physical-extent admission.
-    Root app-host/child host default SDL; app-renderer/renderer default
-    CPU. Wattle is opt-in and not yet installed. Rename and Find use the shared field_policy.zig lifecycle and logical
+    Root app-renderer and child renderer default to CPU.
+    Rename and Find use the field_policy.zig lifecycle and logical
     key policy. field_presentation.zig borrows the exact Wattle path-backed
     painter, retaining visual lines, source mapping, selection/preedit
     geometry and exact click hits; one lazy workspace retires with its
-    fields. wattle_main.zig owns actual editable-field provider focus,
+    fields. main.zig owns actual editable-field provider focus,
     ordered transactions, painted context and disable fences. Terminal
     IME binds the exact focused live worker to that same provider
     occurrence and publishes only accepted-lattice candidate geometry.
     Preedit is clipped UI-local ink through field_presentation.zig;
-    wattle_ime.zig rejects terminal deletion and admits complete text
+    ime.zig rejects terminal deletion and admits complete text
     through the canonical committed_text lane, never an editable PTY
-    surrounding buffer. wattle_clipboard.zig composes
+    surrounding buffer. clipboard.zig composes
     the exact selected Wattle Platform ordinary clipboard lease, bounded
     text payload, destination occurrence and reactor pipe interests.
-    wattle_main.zig admits real copy gestures and delivers complete paste
+    main.zig admits real copy gestures and delivers complete paste
     into the existing canonical worker or checked field. clipboard_ui.zig
-    shares broker focus, service turns, prompt paint and exact press/release
-    admission with SDL. Wattle retains a real release ticket for opaque
+    owns focus, service turns, prompt painting and consent gestures.
+    Wattle retains a real release ticket for opaque
     Kitty MIME publication; its selection observation revokes older
     uncommitted consent. clipboard_broker.zig remains the sole transaction
     owner. Primary selection specializes the same Wattle transfer owner
@@ -139,8 +126,8 @@ experimental:
     Terminal payload reads and primary-channel Kitty MIME writes remain
     refused. Incoming copy drops share the ordinary
     receive owner, with exact hover/drop/pane occurrence and geometry
-    checked by wattle_main.zig; desktop.zig owns local URI-list decoding
-    and the incumbent path quoting/text admission. Finish follows copied
+    checked by main.zig; desktop.zig owns local URI-list decoding
+    and path quoting/text admission. Finish follows copied
     worker admission; invalid data or retired destination discards.
     workspace_pointer.zig resolves Ctrl-click OSC 8 from the accepted
     lattice through terminal.zig's exact revision-bound canonical copy.
@@ -151,7 +138,7 @@ experimental:
     no authorized activation fallback or visible urgency claim.
     Outgoing drags remain unadmitted;
     no complete daily-driver parity claim.
-    Both hosts consume immutable VT-owned direct-output leases and copied facts,
+    Both renderers consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,
     HWLS, Server/Session, endpoint, attachment/detach lane, listener, internal
@@ -170,19 +157,17 @@ experimental:
     anchors and card geometry live in settings_pages.zig;
     settings_input.zig owns modal state transitions, draft lifecycle, input
     and transaction dispatch; settings_paint.zig composes the same document
-    over concrete SDL and Wattle sinks. settings.zig owns validated changes.
-    Installed-font browsing uses the same transaction owner on both hosts;
+    through the application chrome painter. settings.zig owns validated changes.
+    Installed-font browsing uses the same transaction owner for preview and save;
     temporary preview preserves the canonical PTY grid.
     Settings document and pixel acceptance tests live in settings_ui_test.zig.
     Field mutation and logical grapheme navigation use Wattle UI's pure
     editor over the exact VT-selected Unicode module; widgets retains
-    field syntax, caret affinity and scroll policy. SDL field painting
-    remains incumbent. The Wattle host shares field lifecycle and
-    logical keys with SDL, using a 5120-scalar retained visual selection
-    over the exact existing Text and Unicode owners.
+    field syntax, caret affinity and scroll policy. The retained visual
+    editor uses a 5120-scalar bound and the same Text and Unicode owners.
     Local child-only environment overlays preserve parent state and canonical
     terminal identity. Frame stalls and projection failures cannot stop canonical
-    service. SDL preedit/caret/commit is proved; independent Wattle
+    service. Wattle
     provider transaction admission is qualified. Actual Wattle rename
     and Find compose editable-field provider context from painted
     geometry and exact source offsets. Actual terminal provider IME

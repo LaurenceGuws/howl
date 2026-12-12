@@ -1,5 +1,5 @@
 //! Terminal-originated requests and replies. The sole terminal worker drains
-//! these consequences without granting the SDL window mutable VT access.
+//! these consequences without granting the window mutable VT access.
 const std = @import("std");
 const vt = @import("howl_vt");
 const pty_vt = @import("pty_vt.zig");

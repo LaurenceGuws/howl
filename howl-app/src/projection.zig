@@ -1,5 +1,5 @@
 //! Checked lease handoff of VT-owned borrowed output. The terminal worker
-//! serializes prepare/replace/release; SDL only receives immutable cuts.
+//! serializes prepare/replace/release; the window only receives immutable cuts.
 const std = @import("std");
 const vt = @import("howl_vt");
 const output = @import("howl_vt_output");

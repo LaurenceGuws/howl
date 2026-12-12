@@ -12,7 +12,7 @@ const status = vt.Terminal.ProgramStatus;
 /// Choose the minimum supported capacity; evict the least recently updated.
 pub const max_records: usize = 64;
 
-/// The only status facts copied from the PTY worker to the SDL header.
+/// The only status facts copied from the PTY worker to the header.
 pub const Summary = struct {
     state: ?status.State = null,
     kind: ?status.Kind = null,

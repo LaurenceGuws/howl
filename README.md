@@ -46,7 +46,7 @@ The terminal layers are deliberately narrow:
 | `howl-vt` | terminal parsing, semantic state, history, images, input encoding, replies, consequences |
 | `howl-pty` | platform process-terminal transport and child lifecycle: Linux PTY or Windows ConPTY |
 | `wattle-text` (external) | font metrics, fallback, shaping, source clusters, glyph lookup, bounded alpha rasterization |
-| `howl-app` | local SDL shell, one PTY/VT per pane, direct VT/Text output, host scheduling and presentation |
+| `howl-app` | local Wattle terminal, one PTY/VT per pane, direct VT/Text output, host scheduling and presentation |
 
 A host owns its terminal's PTY lifetime, mutable VT, geometry and consequences.
 VT owns canonical semantic state and an optional direct-output factory that borrows
@@ -59,7 +59,7 @@ Howl's VT and PTY, and Wattle Text, can be embedded without a Session, Server, s
 observation serialization. Optional Server/Session orchestration is a separate
 product in howl-sessions and never changes this local composition.
 
-Local howl-app uses a Zig/SDL frontend with app-owned PTY, canonical VT and
+Local howl-app uses Wattle Window and Render with app-owned PTY, canonical VT and
 Text, borrowing VT's direct output for checked immutable drawing cuts.
 
 Server-facing native clients, CLI, browser and Odin ownership now live in

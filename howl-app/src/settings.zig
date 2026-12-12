@@ -4,7 +4,7 @@ const std = @import("std");
 pub const FontChooserMode = union(enum) { family, face: u2 };
 const widgets = @import("widgets.zig");
 const vt = @import("howl_vt");
-const appearance = @import("app_palette.zig").ForColor(@import("howl_vt_output_commands").Color);
+const appearance = @import("app_palette.zig");
 const config = @import("config.zig");
 const colors = @import("colors.zig");
 const themes = @import("themes.zig");
@@ -550,7 +550,7 @@ pub const Editor = struct {
         }
         return count;
     }
-    /// Copies one editable value, initially selected, before SDL text events can change it.
+    /// Copies one editable value, initially selected, before text events can change it.
     pub fn begin(self: *Editor, row: Row, current: *const config.Config) !void {
         if (!row.editable()) return error.ReadOnlySetting;
         var scratch: [4096]u8 = undefined;

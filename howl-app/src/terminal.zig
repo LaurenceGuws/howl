@@ -127,19 +127,20 @@ pub const Status = struct {
     history_pending: u8 = 0,
 };
 
-/// Typed ownership boundary. SDL cannot obtain the app-owned canonical Core.
+/// Typed ownership boundary. The UI cannot obtain the app-owned canonical Core.
 /// This is ordinary Zig composition; no C ABI, exported symbols or catalogue.
 // zig-audit: acknowledge opaque_type
 // reason: The terminal worker's canonical PTY/VT and queue ownership must be inaccessible to the graphical consumer.
 pub const Terminal = opaque {
-    /// Constructs one PTY/VT owner with final draw commands; rolls back on failure.
+    /// Borrow the optional nonblocking display eventfd through worker shutdown.
+    /// Roll back partial PTY, VT and presentation construction on failure.
     pub fn create(
         allocator: std.mem.Allocator,
         io: std.Io,
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        notification: ?host_wake.Notification,
+        notification: ?std.posix.fd_t,
         initially_visible: bool,
     ) !*Terminal {
         return createSelected(allocator, io, environ, launch, presentation, notification, initially_visible, null);
@@ -153,7 +154,7 @@ pub const Terminal = opaque {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        notification: ?host_wake.Notification,
+        notification: ?std.posix.fd_t,
         initially_visible: bool,
         broker: ?*clipboard_broker.Broker,
     ) !*Terminal {
@@ -370,7 +371,7 @@ const State = struct {
     projection: *projection.Projection,
     history_capacity: u16,
     wake_fd: posix.fd_t,
-    notification: ?host_wake.Notification,
+    notification: ?std.posix.fd_t,
     thread: ?std.Thread = null,
     mutex: std.Io.Mutex = .init,
     request_completed: std.Io.Condition = .init,
@@ -434,7 +435,7 @@ const State = struct {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        notification: ?host_wake.Notification,
+        notification: ?std.posix.fd_t,
         initially_visible: bool,
         broker: ?*clipboard_broker.Broker,
     ) !*State {
@@ -840,7 +841,7 @@ const State = struct {
         self.wake();
     }
 
-    /// Called only after successful SDL presentation, or an explicit reveal.
+    /// Called only after successful presentation, or an explicit reveal.
     fn requestFrame(self: *State) void {
         if (!self.credit.swap(true, .acq_rel)) self.wake();
     }
@@ -1283,7 +1284,7 @@ const State = struct {
 
     fn notify(self: *State) void {
         const notification = self.notification orelse return;
-        if (!notification.signal()) {
+        if (!host_wake.signal(notification)) {
             self.mutex.lockUncancelable(self.io);
             if (self.status.presentation_failure == null) self.status.presentation_failure = error.HostNotification;
             self.mutex.unlock(self.io);
@@ -3243,7 +3244,7 @@ test "visibility FIFO rejects overflow explicitly and resumes the latest rejecte
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
-        .notification = host_wake.Notification.eventFd(host_fd),
+        .notification = host_fd,
     };
     defer state.program_status_index.deinit();
     defer state.cancelPending();
@@ -3619,7 +3620,7 @@ test "real eventfd host wakes consume copied facts and canonical service survive
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), host_wake.Notification.eventFd(fd), true);
+    }, testPresentation(), fd, true);
     defer owner.destroy();
     const Wait = struct {
         fn title(t: *Terminal, descriptor: posix.fd_t, expected: []const u8) !void {
@@ -3659,11 +3660,7 @@ test "real eventfd host wakes consume copied facts and canonical service survive
 }
 
 test "host notification refusal does not terminate canonical PTY service" {
-    const Reject = struct {
-        fn send(_: u32) bool {
-            return false;
-        }
-    };
+    // EBADF on a descriptor that can never alias another worker.
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
@@ -3671,7 +3668,7 @@ test "host notification refusal does not terminate canonical PTY service" {
         .command = "printf '\\033]0;READY\\007'; read line; printf '\\033]0;%s\\007' \"$line\"; sleep 30",
         .rows = 4,
         .columns = 20,
-    }, testPresentation(), .{ .cookie = 0, .send = Reject.send }, false);
+    }, testPresentation(), -1, false);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     // The copied status may become visible immediately before notify.

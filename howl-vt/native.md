@@ -259,7 +259,7 @@ Existing native consumers are unaffected until they opt in. The parser
 continues to bound status bodies to 2043 bytes, IDs to 128 bytes and
 pending events to eight. Full per-window storage, decoded message
 presentation, native client policy and expanded protocol limits remain
-caller-owned or deferred. The SDL app has its own 32-record per-pane index,
+caller-owned or deferred. The local app has its own 32-record per-pane index,
 not an alternative VT status store.
 
 Named reply bodies are at most 65,536 bytes at this boundary, with canonical queue,

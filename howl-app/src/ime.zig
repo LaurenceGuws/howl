@@ -5,7 +5,7 @@ const std = @import("std");
 const window = @import("wattle_window");
 const shared = @import("wattle_ui_editor");
 const widgets = @import("widgets.zig");
-const keyboard = @import("wattle_input.zig");
+const keyboard = @import("keyboard.zig");
 const terminal = @import("terminal.zig");
 
 /// Current transaction's presentation-only bytes and exact scalar

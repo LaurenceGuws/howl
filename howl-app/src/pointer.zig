@@ -21,11 +21,6 @@ pub const Wheel = struct {
     remainder: f64 = 0, // units of 1/120 detent
     route: WheelRoute = .ignore,
 
-    /// Convert incumbent normalized detents to the exact common unit.
-    pub fn consume(self: *Wheel, delta: f32, route: WheelRoute) i32 {
-        return self.consumeUnits(@as(f64, delta) * 120, route);
-    }
-
     /// Produces at most sixteen whole steps, retaining fractional units.
     /// Integral value120 inputs never accumulate floating-point error.
     pub fn consumeUnits(self: *Wheel, units: f64, route: WheelRoute) i32 {
@@ -238,13 +233,13 @@ test "wheel routing preserves history while negotiated mouse receives modifiers"
 
 test "fractional wheel input accumulates without crossing policy ownership or flooding the queue" {
     var wheel: Wheel = .{};
-    try std.testing.expectEqual(@as(i32, 0), wheel.consume(0.25, .terminal));
-    try std.testing.expectEqual(@as(i32, 1), wheel.consume(0.75, .terminal));
-    try std.testing.expectEqual(@as(i32, 0), wheel.consume(0.5, .terminal));
-    try std.testing.expectEqual(@as(i32, -1), wheel.consume(-0.5, .history));
-    try std.testing.expectEqual(@as(i32, 0), wheel.consume(std.math.nan(f32), .history));
-    try std.testing.expectEqual(@as(i32, 16), wheel.consume(100000, .alternate));
-    try std.testing.expectEqual(@as(i32, 0), wheel.consume(10, .ignore));
+    try std.testing.expectEqual(@as(i32, 0), wheel.consumeUnits(30, .terminal));
+    try std.testing.expectEqual(@as(i32, 1), wheel.consumeUnits(90, .terminal));
+    try std.testing.expectEqual(@as(i32, 0), wheel.consumeUnits(60, .terminal));
+    try std.testing.expectEqual(@as(i32, -1), wheel.consumeUnits(-60, .history));
+    try std.testing.expectEqual(@as(i32, 0), wheel.consumeUnits(std.math.nan(f64), .history));
+    try std.testing.expectEqual(@as(i32, 16), wheel.consumeUnits(12000000, .alternate));
+    try std.testing.expectEqual(@as(i32, 0), wheel.consumeUnits(1200, .ignore));
 }
 
 test "pointer coordinates honor fractional scale, clipping, capture and hostile bounds" {
@@ -369,4 +364,32 @@ test "integer value120 accumulation and target, policy and gesture retirement do
     try std.testing.expectEqual(VT.KeyAction.release, a.last.?.input.key.action);
     try owner.deliver(&a, 120, .terminal, null, .{}, 0);
     try std.testing.expect(owner.target == null);
+}
+
+test "centred terminal lattice shares slack, clips stale frames and maps input at fractional scale" {
+    const available: layout.Rect = .{ .x = 9, .y = 55, .width = 983, .height = 527 };
+    const cell: commands.Size = .{ .width = 17, .height = 41 };
+    for ([_]f32{ 1, 1.7, 2 }) |scale| {
+        const surface: commands.Size = .{ .width = 850, .height = 492 };
+        const placed = placement(available, surface, scale);
+        try std.testing.expect(placed.x >= available.x and placed.y >= available.y);
+        try std.testing.expect(placed.x + placed.width <= available.x + available.width);
+        try std.testing.expect(placed.y + placed.height <= available.y + available.height);
+        try std.testing.expectApproxEqAbs(@round(placed.x * scale), placed.x * scale, 0.001);
+        try std.testing.expectApproxEqAbs(@round(placed.y * scale), placed.y * scale, 0.001);
+        const left = placed.x - available.x;
+        const right = available.x + available.width - placed.x - placed.width;
+        const top = placed.y - available.y;
+        const bottom = available.y + available.height - placed.y - placed.height;
+        try std.testing.expect(@abs(left - right) <= 1 / scale + 0.001);
+        try std.testing.expect(@abs(top - bottom) <= 1 / scale + 0.001);
+        const hit = locate(placed, scale, cell, surface, placed.x + 18 / scale, placed.y + 42 / scale, false).?;
+        try std.testing.expectEqual(@as(u16, 1), hit.col);
+        try std.testing.expectEqual(@as(i32, 1), hit.row);
+        try std.testing.expect(locate(placed, scale, cell, surface, available.x, available.y, false) == null);
+    }
+    const oversized = placement(available, .{ .width = 2000, .height = 2000 }, 1);
+    try std.testing.expectEqualDeep(available, oversized);
+    const tiny: layout.Rect = .{ .x = 10, .y = 20, .width = 0.125, .height = 0.25 };
+    try std.testing.expectEqualDeep(tiny, placement(tiny, .{ .width = 1, .height = 1 }, 1.7));
 }

@@ -18,7 +18,7 @@ pub const Rect = struct {
         return x >= self.x and y >= self.y and x < self.x + self.width and y < self.y + self.height;
     }
 };
-/// Rounded physical edges shared by the two host painters.
+/// Round logical edges once for both renderers.
 pub const PixelBounds = struct { x: f32, y: f32, w: f32, h: f32 };
 
 /// Round opposite edges together so adjacent rectangles meet.

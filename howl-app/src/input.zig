@@ -435,7 +435,7 @@ test "shared keyboard owner preserves original target, layout identity and consu
                 .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
                 .shaped_capacity = 128,
                 .raster_bytes = 256 * 256,
-            }, host_wake.Notification.eventFd(notify_fd), false);
+            }, notify_fd, false);
         }
 
         fn wait(t: *terminal.Terminal, io: std.Io, expected: []const u8) !void {
@@ -538,4 +538,115 @@ test "synthetic modifier retirement preserves independent component and remainin
     try std.testing.expect(!state.effective.shift);
     state.retire(.right_control);
     try std.testing.expect(state.effective.control and state.effective.caps_lock and state.sides.right_control == 0);
+}
+
+test "pending text follows live negotiation and flushes once at the input boundary" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const long_commit: [VT.maximum_key_text_bytes + 1]u8 = @splat('z');
+    const long_frame = comptime blk: {
+        var frame: []const u8 = "\x1b[0;;122";
+        for (0..VT.maximum_key_text_bytes) |_| frame = frame ++ ":122";
+        break :blk frame ++ "u";
+    };
+    const enhanced_bytes = "\x1b[98;;98u\x1b[98;1:3u\x1b[99u\x1b[0;;233u\x1b[99;1:3u" ++ long_frame ++ "DOWN";
+    const command = try std.fmt.allocPrint(std.testing.allocator, "stty raw -echo; printf '\\033[=0u\\033]0;LEGACY\\007'; " ++
+        "read_hex() {{ dd bs=1 count=\"$1\" 2>/dev/null | od -v -An -tx1 | tr -d ' \\n'; }}; " ++
+        "value=$(read_hex 2); printf '\\033[=31u\\033]0;UP-%s\\007' \"$value\"; " ++
+        "value=$(read_hex {d}); printf '\\033[=0u\\033]0;DOWN-%s\\007' \"$value\"; " ++
+        "value=$(read_hex 5); printf '\\033[=31u\\033]0;UP2-%s\\007' \"$value\"; " ++
+        "value=$(read_hex 5); printf '\\033[=0u\\033]0;DOWN2-%s\\007' \"$value\"; " ++
+        "value=$(read_hex 6); printf '\\033]0;DONE-%s\\007' \"$value\"; sleep 30", .{enhanced_bytes.len});
+    defer std.testing.allocator.free(command);
+    const owner = try terminal.Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command = command,
+        .rows = 4,
+        .columns = 80,
+        .history_rows = 8,
+    }, .{
+        .text = .{ .private = .{ .regular = .{ .path = .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } } } } },
+        .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
+        .shape_cache = .{ .entry_capacity = 32, .scalar_capacity = 128, .glyph_capacity = 128, .max_sequence_scalars = 16 },
+        .atlas = .{ .width = 256, .height = 256, .entry_capacity = 128 },
+        .shaped_capacity = 128,
+        .raster_bytes = 256 * 256,
+    }, null, false);
+    defer owner.destroy();
+    const Check = struct {
+        fn wait(t: *terminal.Terminal, io: std.Io, title: []const u8, flags: u8) !void {
+            for (0..5000) |_| {
+                const status = t.snapshot();
+                if (status.failure) |failure| return failure;
+                if (status.interaction != null and status.interaction.?.kitty_keyboard_flags == flags and
+                    std.mem.eql(u8, status.title[0..status.title_len], title)) return;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            const observed = t.snapshot();
+            std.debug.print("platform text proof expected title={s} flags={d}; actual title={s} flags={?d}\n", .{
+                title,
+                flags,
+                observed.title[0..observed.title_len],
+                if (observed.interaction) |interaction| interaction.kitty_keyboard_flags else null,
+            });
+            return error.Timeout;
+        }
+        fn key(k: *Keyboard(768), t: *terminal.Terminal, code: u16, letter: u7, press: bool) !void {
+            const event: Transition = .{
+                .physical = code,
+                .action = if (press) .press else .release,
+                .layout = Identity.printable(letter, std.ascii.toUpper(letter), letter),
+            };
+            try std.testing.expect((try k.route(event, t, null, false)) == .handled);
+        }
+    };
+    var keyboard: Keyboard(768) = .{};
+    try Check.wait(owner, threaded.io(), "LEGACY", 0);
+    try Check.key(&keyboard, owner, 30, 'a', true);
+    try keyboard.flushPending();
+    try keyboard.flushPending();
+    try Check.key(&keyboard, owner, 30, 'a', false);
+    try std.testing.expect(!owner.takeInputActivity());
+
+    // Explicit raw markers let the child change modes while a physical
+    // event is still waiting for text on the UI side.
+    try Check.key(&keyboard, owner, 48, 'b', true);
+    try std.testing.expect(keyboard.pending_text != null);
+    try owner.submit(.{ .input = .{ .bytes = "UP" } });
+    try Check.wait(owner, threaded.io(), "UP-" ++ std.fmt.bytesToHex("UP", .lower), 31);
+    try std.testing.expect(try keyboard.commitText("b"));
+    try Check.key(&keyboard, owner, 48, 'b', false);
+
+    // A drained batch with no text sends exactly one bare key. A later
+    // text-only event has no longer a known originating physical event.
+    try Check.key(&keyboard, owner, 46, 'c', true);
+    try keyboard.flushPending();
+    try keyboard.flushPending();
+    try std.testing.expect(!try keyboard.commitText("é"));
+    try owner.submit(.{ .input = .{ .committed_text = "é" } });
+    try Check.key(&keyboard, owner, 46, 'c', false);
+    try Check.key(&keyboard, owner, 35, 'h', true);
+    try std.testing.expect(try keyboard.commitText(&long_commit));
+    try Check.key(&keyboard, owner, 35, 'h', false);
+
+    try Check.key(&keyboard, owner, 18, 'e', true);
+    try owner.submit(.{ .input = .{ .bytes = "DOWN" } });
+    try Check.wait(owner, threaded.io(), "DOWN-" ++ std.fmt.bytesToHex(enhanced_bytes, .lower), 0);
+    try keyboard.flushPending();
+    try Check.key(&keyboard, owner, 18, 'e', false);
+    try Check.key(&keyboard, owner, 33, 'f', true);
+    try std.testing.expect(try keyboard.commitText("é"));
+    try Check.key(&keyboard, owner, 33, 'f', false);
+    try owner.submit(.{ .input = .{ .bytes = "UP2" } });
+    try Check.wait(owner, threaded.io(), "UP2-" ++ std.fmt.bytesToHex("éUP2", .lower), 31);
+
+    try Check.key(&keyboard, owner, 34, 'g', true);
+    try owner.submit(.{ .input = .{ .bytes = "DOWN2" } });
+    try Check.wait(owner, threaded.io(), "DOWN2-" ++ std.fmt.bytesToHex("DOWN2", .lower), 0);
+    try std.testing.expect(try keyboard.commitText("界"));
+    try Check.key(&keyboard, owner, 34, 'g', false);
+    try owner.submit(.{ .input = .{ .bytes = "END" } });
+    try Check.wait(owner, threaded.io(), "DONE-" ++ std.fmt.bytesToHex("界END", .lower), 0);
+    try std.testing.expect(keyboard.pending_text == null);
+    try std.testing.expectEqual(Kind.none, keyboard.held[34].kind);
 }

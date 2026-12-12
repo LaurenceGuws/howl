@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory(prefix="howl-install-", dir=sys.argv[1]) as dir
     root = Path(directory)
     binary = root / "built"
     version = re.search(r'\.version = "([^"]+)"', installer.with_name("build.zig.zon").read_text())[1]
-    binary.write_text(f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Howl {version} (Zig SDL app)" >&2; exit 0; fi\nprintf "%s" "$0" > "$HOWL_INSTALL_TEST_RECEIPT"\n')
+    binary.write_text(f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Howl {version} (Zig Wattle app)" >&2; exit 0; fi\nprintf "%s" "$0" > "$HOWL_INSTALL_TEST_RECEIPT"\n')
     binary.chmod(0o755)
     home = root / 'home space $cash "quote" back\\slash'
     home.mkdir()
@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="howl-install-", dir=sys.argv[1]) as dir
     installed = home / ".local/bin/howl-app"
     previous = installed.read_bytes()
     wrong = root / "wrong-version"
-    wrong.write_text('#!/bin/sh\necho "Howl 0.0.0 (Zig SDL app)"\n')
+    wrong.write_text('#!/bin/sh\necho "Howl 0.0.0 (Zig Wattle app)"\n')
     wrong.chmod(0o755)
     run(str(installer), str(wrong), success=False)
     assert installed.read_bytes() == previous

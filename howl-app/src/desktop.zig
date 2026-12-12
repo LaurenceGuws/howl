@@ -20,7 +20,7 @@ pub fn uriAllowed(uri: []const u8) bool {
         if (uri.len > prefix.len and std.ascii.eqlIgnoreCase(uri[0..prefix.len], prefix)) return true;
     return false;
 }
-// Both hosts share the established independent-process New Window policy.
+// New Window launches an independent process.
 // Reaping owns only the exact child PID, not a borrowed App or Io lifetime.
 // Bound outstanding launch/reaper occurrences; a long-lived browser or
 // child window must not cause unbounded per-process helper allocation.
@@ -114,7 +114,7 @@ pub fn dropText(text: []const u8) DropError![]const u8 {
     return text;
 }
 /// Decode a complete URI list of local absolute file paths into the
-/// incumbent shell-quoted paste spelling. No filesystem access, URI
+/// shell-quoted paste spelling. No filesystem access, URI
 /// opening, remote fetch or partial paste occurs here. Comments and
 /// CRLF/LF separators are metadata, not terminal input.
 pub fn dropUris(text: []const u8, output: []u8) DropError![]const u8 {
@@ -159,12 +159,6 @@ pub fn dropUris(text: []const u8, output: []u8) DropError![]const u8 {
     return output[0..used];
 }
 
-/// Measures SDL-owned sentinel data only within the accepted drop bound.
-pub fn eventText(data: [*:0]const u8, file: bool) DropError![]const u8 {
-    const limit: usize = if (file) file_limit else text_limit;
-    for (0..limit + 1) |offset| if (data[offset] == 0) return data[0..offset];
-    return error.DropLimit;
-}
 test "desktop HTTP policy rejects nonbrowser schemes whitespace controls malformed UTF8 and oversize" {
     for ([_][]const u8{ "https://howl.example/path?q=1", "HTTP://example.com", "http://127.0.0.1:8080/x", "https://例.example/界" }) |uri|
         try std.testing.expect(uriAllowed(uri));
@@ -202,9 +196,6 @@ test "file and text drop preserve exact paste spelling while rejecting invalid a
     try std.testing.expectError(error.DropLimit, quoteFile(&huge, &output));
     const huge_text: [text_limit + 1:0]u8 = @splat('x');
     try std.testing.expectError(error.DropLimit, dropText(&huge_text));
-    try std.testing.expectError(error.DropLimit, eventText(&huge_text, false));
-    try std.testing.expectError(error.DropLimit, eventText(&huge_text, true));
-    try std.testing.expectEqualStrings("界\nline", try eventText("界\nline", false));
     const full: [file_limit]u8 = @splat('\'');
     try std.testing.expectEqual(@as(usize, quoted_limit), (try quoteFile(&full, &output)).len);
 }

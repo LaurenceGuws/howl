@@ -126,7 +126,7 @@ pub const Broker = struct {
         self.osc52 = if (self.focused != null and self.slot == null) ticket else 0;
     }
 
-    /// Null keeps the incumbent policy. A denied write cannot wait for input.
+    /// Null keeps the default policy. A denied write cannot wait for input.
     pub fn writeTicket(self: *Broker, owner: u64) ?u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -889,4 +889,20 @@ test "clipboard inventory reset and dead owner retire outstanding provider resul
     try std.testing.expect(broker.recordInventory(fresh, .{ .available = .{} }, 4));
     try std.testing.expect(broker.noticeFor(owner) == null);
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
+}
+
+test "clipboard inventory admits complete owned metadata or rejects without a partial name" {
+    var value: Inventory = .{};
+    var mime = "text/plain".*;
+    try value.append(&mime);
+    mime[0] = 'X';
+    for ([_][]const u8{ ".", "", "bad\nmime", "a\x00b", "\xff" }) |name| {
+        try std.testing.expectError(error.InvalidInventory, value.append(name));
+    }
+    try std.testing.expectEqualStrings("text/plain\n", value.bytes[0..value.len]);
+    const rest: [Inventory.max_bytes - "text/plain\n".len - 1]u8 = @splat('x');
+    try value.append(&rest);
+    try std.testing.expectError(error.InvalidInventory, value.append("x"));
+    try std.testing.expectEqual(Inventory.max_bytes, value.len);
+    try std.testing.expectEqual(2, value.count);
 }

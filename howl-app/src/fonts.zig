@@ -12,7 +12,6 @@ pub const Fonts = struct {
     allocator: std.mem.Allocator,
     // 0..3 styles; 4 Arabic; 5 CJK; 6 emoji; 7 Devanagari; 8 Bengali.
     paths: [9][]const u8 = @splat(""),
-    atlas_height_limit: u16 = 4096,
     // At most 8 tabs × 8 panes, plus one staged replacement size.
     stores: [65]?struct { pixels: u16, owner: *output.PresentationStore } = @splat(null),
 
@@ -73,13 +72,6 @@ pub const Fonts = struct {
         };
     }
 
-    /// Clamps the retained atlas policy to this SDL renderer's physical texture bound.
-    /// SDL reports zero when it has no maximum; the host still caps growth.
-    pub fn configureTextureLimit(self: *Fonts, maximum: i64) error{RendererTextureLimit}!void {
-        if (maximum < 0 or (maximum != 0 and maximum < 512)) return error.RendererTextureLimit;
-        self.atlas_height_limit = @intCast(if (maximum == 0) 4096 else @min(maximum, 4096));
-    }
-
     /// Borrows a matching text owner for the immediate construction/reconfigure
     /// call. Io must outlive all direct projections; do not retain this config across collect.
     pub fn config(self: *Fonts, io: std.Io, pixels: u16) (output.PresentationStoreInitError || error{PresentationStoreLimit})!app_presentation.Config {
@@ -91,7 +83,7 @@ pub const Fonts = struct {
             .growth = .{ .entry_limit = 8192, .scalar_limit = 32768, .glyph_limit = 16384 },
         };
         for (self.stores) |slot| if (slot) |store| {
-            if (store.pixels == pixels) return presentation(store.owner, shape_cache, self.atlas_height_limit);
+            if (store.pixels == pixels) return presentation(store.owner, shape_cache);
         };
         self.collect();
         var ordered_fallbacks: [5][]const u8 = undefined;
@@ -111,12 +103,12 @@ pub const Fonts = struct {
                 .fallback_factory = fallback.factory,
             }, .{ .shape_cache = shape_cache, .shaped_capacity = 32, .raster_bytes = 512 * 512 });
             slot.* = .{ .pixels = pixels, .owner = owner };
-            return presentation(owner, shape_cache, self.atlas_height_limit);
+            return presentation(owner, shape_cache);
         };
         return error.PresentationStoreLimit;
     }
 
-    fn presentation(owner: *output.PresentationStore, shape_cache: @FieldType(output.StoreConfig, "shape_cache"), height_limit: u16) app_presentation.Config {
+    fn presentation(owner: *output.PresentationStore, shape_cache: @FieldType(output.StoreConfig, "shape_cache")) app_presentation.Config {
         return .{
             .text = .{ .shared = owner },
             .box_drawing = .{ .dpi_x = .{ .numerator = 96, .denominator = 1 }, .dpi_y = .{ .numerator = 96, .denominator = 1 } },
@@ -126,7 +118,7 @@ pub const Fonts = struct {
                 .height = 512,
                 .color_height = 128,
                 .entry_capacity = 256,
-                .growth = .{ .entry_limit = 8192, .alpha_height_limit = height_limit, .color_height_limit = @min(1024, height_limit) },
+                .growth = .{ .entry_limit = 8192, .alpha_height_limit = 4096, .color_height_limit = 1024 },
             },
             .shaped_capacity = 32,
             .raster_bytes = 512 * 512,
@@ -215,19 +207,4 @@ test "desktop presentation renders the full canonical cell scalar bound" {
         for (actual[1..]) |value| try std.testing.expectEqual(@as(u21, 0x0301), value);
         try std.testing.expect(held.snapshot.glyphs[row].len != 0);
     }
-}
-
-test "desktop atlas ceilings respect the actual renderer and retain a finite unknown-limit policy" {
-    var fonts: Fonts = .{ .allocator = std.testing.allocator };
-    try fonts.configureTextureLimit(0);
-    try std.testing.expectEqual(@as(u16, 4096), fonts.atlas_height_limit);
-    try fonts.configureTextureLimit(16384);
-    try std.testing.expectEqual(@as(u16, 4096), fonts.atlas_height_limit);
-    try fonts.configureTextureLimit(1024);
-    try std.testing.expectEqual(@as(u16, 1024), fonts.atlas_height_limit);
-    try fonts.configureTextureLimit(512);
-    try std.testing.expectEqual(@as(u16, 512), fonts.atlas_height_limit);
-    try std.testing.expectError(error.RendererTextureLimit, fonts.configureTextureLimit(511));
-    try std.testing.expectError(error.RendererTextureLimit, fonts.configureTextureLimit(-1));
-    try std.testing.expectEqual(@as(u16, 512), fonts.atlas_height_limit);
 }

@@ -12,7 +12,7 @@ const desktop = @import("desktop.zig");
 
 /// The existing worker admits at most one bounded standalone paste.
 pub const paste_limit = @import("pty_vt.zig").input_event_limit;
-/// Outgoing terminal selection retains the incumbent copy bound.
+/// Outgoing terminal selection retains the copy bound.
 pub const copy_limit = 1024 * 1024;
 const writers = 4;
 /// Maximum clipboard descriptors in the existing reactor.
@@ -470,8 +470,13 @@ test "prepared Kitty bundle retains opaque direct bytes and shares exact aliases
     try std.testing.expectEqual(bundle.representations[0].blob, bundle.representations[1].blob);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, bundle.blobs[bundle.representations[0].blob]);
     try std.testing.expectEqualStrings("<b>x</b>", bundle.blobs[bundle.representations[2].blob]);
+    try terminal.acknowledgeKittyClipboardWrite(end, .DONE);
+}
+
+test "clipboard publication failures distinguish authority capacity and malformed offers" {
     try std.testing.expectEqual(Terminal.KittyWriteStatus.EPERM, writeFailure(error.StaleDataTrigger));
     try std.testing.expectEqual(Terminal.KittyWriteStatus.EBUSY, writeFailure(error.SourceBudget));
     try std.testing.expectEqual(Terminal.KittyWriteStatus.EINVAL, writeFailure(error.MimeLimit));
-    try terminal.acknowledgeKittyClipboardWrite(end, .DONE);
+    try std.testing.expectEqual(Terminal.KittyWriteStatus.ENOSYS, writeFailure(error.ClipboardUnavailable));
+    try std.testing.expectEqual(Terminal.KittyWriteStatus.EINVAL, writeFailure(error.InvalidPublication));
 }

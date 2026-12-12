@@ -3,7 +3,7 @@
 const std = @import("std");
 const window = @import("wattle_window");
 const pointer = @import("pointer.zig");
-const keyboard = @import("wattle_input.zig");
+const keyboard = @import("keyboard.zig");
 const VT = @import("howl_vt").Terminal;
 const wl = window.protocols.wl;
 
@@ -75,7 +75,7 @@ pub const AxisFrame = struct {
     /// Observe one delivered fact. Higher precision supersedes duplicate
     /// lower precision data for the vertical axis in this frame.
     /// Value120 may occur multiple times. Continuous fallback matches
-    /// the incumbent's 10 logical units per detent. Horizontal is ignored.
+    /// 10 logical units per detent. Horizontal is ignored.
     /// A pointer leave (including unframed capability loss) retires the
     /// frame immediately. The app retires capture and wheel on leave.
     pub fn observe(self: *AxisFrame, fact: window.input.Event) !?Batch {
