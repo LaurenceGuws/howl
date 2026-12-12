@@ -1137,8 +1137,8 @@ test "committed clipboard stream survives backpressure without interleaving or h
         try std.testing.expect((try terminal.feed("\x1b]5522;type=read:id=x/y;YSBi\x07")).stateChanged());
         try std.testing.expectEqual(broker_module.Service.waiting, try broker.service(terminal, 1));
         const ticket = broker.prompt(1).?.ticket;
-        try std.testing.expect(broker.decide(ticket, true, 2));
-        const batch = try Batch.create(a, ticket, broker.takeRead(ticket, 2).?, 100);
+        try std.testing.expect(broker.decide(ticket, .once, 2));
+        const batch = try Batch.create(a, ticket, broker.takeRead(ticket, 2).?.requested, 100);
         @memset(batch.data[0..65536], 0xff);
         batch.finish(65536);
         batch.data[65536] = 0;

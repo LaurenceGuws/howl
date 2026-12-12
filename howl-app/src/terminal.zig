@@ -3607,7 +3607,7 @@ test "selected clipboard worker observes PTY hangup while consent blocks further
     const timestamp: u64 = @intCast(std.Io.Clock.awake.now(threaded.io()).toNanoseconds());
     try std.testing.expect(broker.noticeFor(owner.occurrenceIdentity()) == null);
     try std.testing.expect(broker.deadlineFor(owner.occurrenceIdentity()) == null);
-    try std.testing.expect(!broker.decide(ticket, true, timestamp));
+    try std.testing.expect(!broker.decide(ticket, .once, timestamp));
     try std.testing.expect(broker.takePublication(ticket, timestamp) == null);
 }
 

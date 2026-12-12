@@ -4670,6 +4670,9 @@ test "Kitty read validation rejects malformed requests and wrong FIFO heads with
         "type=read:loc=invalid;Lg==",
         "type=read:name=!!!!;Lg==",
         "type=read:pw=!!!!;Lg==",
+        "type=read:name=QQ==:pw=/w==;YQ==",
+        "type=read:name=QQ==:pw=YQ==:pw=YQ==;YQ==",
+        "type=read:name=QQ==:pw=YQ==:name=QQ==;YQ==",
         "type=read:type=write;Lg==",
         "type=write",
         "type=wdata",
@@ -5168,4 +5171,20 @@ test "Kitty detached reply matches stepwise framing across windows after reset w
         try std.testing.expectEqual(expected.items.len - offset, stream.remaining);
     }
     try std.testing.expectEqual(expected.items.len, offset);
+}
+
+test "Kitty named read eligibility requires both fields and never echoes credentials" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    var scratch: Terminal.KittyReadScratch = undefined;
+    inline for (.{ "", ":pw=c2VjcmV0", ":name=QQ==", ":name=:pw=c2VjcmV0", ":pw=:name=QQ==", ":name=QQ==:pw=c2VjcmV0", ":pw=c2VjcmV0:name=QQ==" }, 0..) |metadata, i| {
+        try feed(&terminal, "\x1b]5522;type=read:id=r" ++ metadata ++ ";YQ==\x07");
+        const id = terminal.consequenceHead().?.id();
+        const read = (try terminal.inspectKittyClipboardRead(id, &scratch)).?;
+        try std.testing.expectEqual(i >= 5, read.named_password);
+        try std.testing.expectEqualStrings("a", read.mime_types);
+        try terminal.replyKittyClipboardPayload(id, .clipboard, &.{.{ .mime = "a", .bytes = "" }});
+        try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\", terminal.replyBytes());
+        try consumeReplies(&terminal);
+    }
 }

@@ -4,6 +4,21 @@
 const std = @import("std");
 const Terminal = @import("howl_vt").Terminal;
 
+const Digest = [32]u8;
+
+/// Repetition needs an explicit decision and a concrete observed offer.
+pub const Decision = enum { deny, once, timed };
+
+/// A repeat identifies the original approval. The graphical owner
+/// retains the corresponding offer and checks it again on each use.
+pub const ReadAdmission = struct { requested: Inventory, repeat_of: ?Ticket };
+
+const Grant = struct {
+    origin: Ticket,
+    digest: Digest,
+    expires_ns: u64,
+};
+
 /// A request cannot survive a pane occurrence or reset-epoch change.
 pub const Ticket = struct {
     owner: u64,
@@ -21,6 +36,7 @@ pub const Prompt = struct {
     ticket: Ticket,
     expires_ns: u64,
     read_count: u16,
+    named_read: bool,
 };
 
 /// One allocation after consent. The provider moves it to the broker
@@ -149,7 +165,13 @@ const Slot = struct {
     phase: Phase,
     read_count: u16 = 0,
     stream_required: bool = false,
+    digest: ?Digest = null,
+    grant_origin: ?Ticket = null,
     retired: bool = false,
+
+    fn prompt(self: *const Slot) Prompt {
+        return .{ .ticket = self.ticket, .expires_ns = self.expires_ns, .read_count = self.read_count, .named_read = self.digest != null };
+    }
 };
 
 /// Shared mailbox for the selected host service. All state transitions are
@@ -176,6 +198,7 @@ pub const Broker = struct {
     mutex: std.Io.Mutex = .init,
     focused: ?u64 = null,
     selections: Selections = .{},
+    grants: std.EnumArray(Terminal.KittyLocation, ?Grant) = .initFill(null),
 
     // Opt-in host policy. Only the host retains the actual Window trigger.
     osc52: ?u64 = null,
@@ -214,6 +237,7 @@ pub const Broker = struct {
     pub fn deinit(self: *Broker) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.grants = .initFill(null);
         self.clear();
     }
 
@@ -275,6 +299,9 @@ pub const Broker = struct {
         const changed = self.focused != owner;
         if (!changed and std.meta.eql(self.selections, selections)) return false;
         const ordinary_changed = self.selections.clipboard != selections.clipboard;
+        inline for (.{ Terminal.KittyLocation.clipboard, Terminal.KittyLocation.primary }) |location| {
+            if (changed or selections.get(location) != .ready) self.grants.set(location, null);
+        }
         self.focused = owner;
         self.selections = selections;
         if ((changed or ordinary_changed) and self.osc52 != null) self.osc52 = 0;
@@ -290,6 +317,7 @@ pub const Broker = struct {
     pub fn supersede(self: *Broker, location: Terminal.KittyLocation) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.grants.set(location, null);
         if (location == .clipboard and self.osc52 != null) self.osc52 = 0;
         if (self.slot) |*slot| {
             if (slot.ticket.location != location) return false;
@@ -313,7 +341,7 @@ pub const Broker = struct {
         const slot = if (self.slot) |*value| value else return null;
         if (slot.ticket.owner != owner or slot.retired) return null;
         return switch (slot.phase) {
-            .pending => .{ .prompt = .{ .ticket = slot.ticket, .expires_ns = slot.expires_ns, .read_count = slot.read_count } },
+            .pending => .{ .prompt = slot.prompt() },
             .prepared => .{ .prepared = slot.ticket },
             .inventory_pending => .{ .inventory = slot.ticket },
             .read_authorized => .{ .read = slot.ticket },
@@ -339,7 +367,10 @@ pub const Broker = struct {
     pub fn revokeOwner(self: *Broker, owner: u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.focused == owner) self.focused = null;
+        if (self.focused == owner) {
+            self.grants = .initFill(null);
+            self.focused = null;
+        }
         if (self.slot) |*slot| if (slot.ticket.owner == owner) revoke(slot);
     }
 
@@ -351,22 +382,29 @@ pub const Broker = struct {
         // queries must not remove the worker's pending deadline.
         const slot = if (self.slot) |*value| value else return null;
         if (slot.phase != .pending or now >= slot.expires_ns) return null;
-        return .{ .ticket = slot.ticket, .expires_ns = slot.expires_ns, .read_count = slot.read_count };
+        return slot.prompt();
     }
 
-    /// Allow once or deny the exact pending request. A stale decision cannot
+    /// Decide the exact pending request. A stale decision cannot
     /// authorize a later request even if its pane index has been reused.
-    pub fn decide(self: *Broker, ticket: Ticket, allow: bool, now: u64) bool {
+    pub fn decide(self: *Broker, ticket: Ticket, decision: Decision, now: u64) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const slot = if (self.slot) |*value| value else return false;
         if (!std.meta.eql(ticket, slot.ticket) or slot.phase != .pending or self.focused != ticket.owner or now >= slot.expires_ns) return false;
-        if (allow) {
-            slot.phase = if (slot.read_count != 0) .read_authorized else .approved;
-            slot.expires_ns = now +| deadline_ns;
-        } else {
-            revoke(slot);
+        switch (decision) {
+            .deny => {
+                revoke(slot);
+                return true;
+            },
+            .once => {},
+            .timed => {
+                if (slot.digest == null) return false;
+                slot.grant_origin = ticket;
+            },
         }
+        slot.phase = if (slot.read_count != 0) .read_authorized else .approved;
+        slot.expires_ns = now +| deadline_ns;
         return true;
     }
 
@@ -384,14 +422,15 @@ pub const Broker = struct {
 
     /// Transfer permission once. The display keeps the exact offer and
     /// receives outside this lock. A stale completion has no authority.
-    pub fn takeRead(self: *Broker, ticket: Ticket, now: u64) ?Inventory {
+    pub fn takeRead(self: *Broker, ticket: Ticket, now: u64) ?ReadAdmission {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const slot = if (self.slot) |*value| value else return null;
         if (slot.phase != .read_authorized or !std.meta.eql(slot.ticket, ticket) or
             self.focused != ticket.owner or now >= slot.expires_ns) return null;
         slot.phase = .receiving;
-        return self.requested;
+        const repeat = if (slot.grant_origin) |origin| origin.start != ticket.start else false;
+        return .{ .requested = self.requested, .repeat_of = if (repeat) slot.grant_origin else null };
     }
 
     /// Check a pending pipe against authority before servicing readiness.
@@ -492,8 +531,41 @@ pub const Broker = struct {
     pub fn retireOwner(self: *Broker, owner: u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.focused == owner) self.focused = null;
+        if (self.focused == owner) {
+            self.grants = .initFill(null);
+            self.focused = null;
+        }
         if (self.slot) |*slot| if (slot.ticket.owner == owner) self.retire(slot);
+    }
+
+    // Take the prior grant even on a mismatch. A different payload request
+    // must start over. Include the raw route, credentials and ordered MIME
+    // list without copying any credential bytes into prompts or notices.
+    fn matchReadGrant(self: *Broker, raw: []const u8, named: bool, now: u64) void {
+        const slot = &self.slot.?;
+        const ticket = slot.ticket;
+        const prior = self.grants.get(ticket.location);
+        self.grants.set(ticket.location, null);
+        if (!named) return;
+        var digest: Digest = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+        slot.digest = digest;
+        const grant = prior orelse return;
+        if (ticket.owner != grant.origin.owner or ticket.epoch != grant.origin.epoch or now >= grant.expires_ns) return;
+        if (!std.crypto.timing_safe.eql(Digest, digest, grant.digest)) return;
+        slot.phase = .read_authorized;
+        slot.expires_ns = grant.expires_ns;
+        slot.grant_origin = grant.origin;
+    }
+
+    // Return a grant only after successful reply admission, keeping the original deadline.
+    fn commitRead(self: *Broker, slot: *const Slot) void {
+        const origin = slot.grant_origin orelse return;
+        self.grants.set(slot.ticket.location, .{
+            .origin = origin,
+            .digest = slot.digest.?,
+            .expires_ns = slot.expires_ns,
+        });
     }
 
     /// Sole worker services the selected clipboard head or active revocation.
@@ -576,11 +648,13 @@ pub const Broker = struct {
                                 const out = destination orelse return .waiting;
                                 if (out.* != null) return .waiting;
                                 batch.stream = try terminal.takeKittyClipboardStream(slot.ticket.start, slot.ticket.location, batch.items[0..batch.count]);
+                                self.commitRead(slot);
                                 out.* = batch;
                                 self.slot = null;
                                 return .progressed;
                             }
                             try terminal.replyKittyClipboardPayload(slot.ticket.start, slot.ticket.location, batch.items[0..batch.count]);
+                            self.commitRead(slot);
                         } else try terminal.replyKittyClipboardRead(slot.ticket.start, .busy);
                         self.clear();
                         return .progressed;
@@ -634,7 +708,6 @@ pub const Broker = struct {
             } else if (state == .oversized or self.slot != null) {
                 try terminal.replyKittyClipboardRead(id, .busy);
             } else {
-                if (requested.count != 0) self.requested = requested;
                 self.slot = .{
                     .ticket = .{ .owner = owner, .epoch = epoch, .start = id, .location = read.location },
                     .expires_ns = now +| deadline_ns,
@@ -642,6 +715,10 @@ pub const Broker = struct {
                     .read_count = requested.count,
                     .stream_required = requested.count != 0 and !read.fitsSnapshot(),
                 };
+                if (requested.count != 0) {
+                    self.requested = requested;
+                    self.matchReadGrant(head.clipboard.payload, read.named_password, now);
+                }
                 return .waiting;
             }
             return .progressed;
@@ -669,6 +746,7 @@ pub const Broker = struct {
                 try terminal.rejectKittyClipboardWrite(id, failure);
                 return .progressed;
             }
+            self.grants.set(location, null);
             self.slot = .{
                 .ticket = .{ .owner = owner, .epoch = epoch, .start = id, .location = location },
                 .expires_ns = now +| deadline_ns,
@@ -721,7 +799,7 @@ fn prepare(broker: *Broker, terminal: *Terminal, now: u64) !Ticket {
     try std.testing.expectEqual(Service.waiting, try broker.service(terminal, now));
     const ticket = broker.prompt(now).?.ticket;
     try std.testing.expectEqual(owner, ticket.owner);
-    try std.testing.expect(broker.decide(ticket, true, now));
+    try std.testing.expect(broker.decide(ticket, .once, now));
     try std.testing.expectEqual(Service.progressed, try broker.service(terminal, now));
     try feed(terminal, data_packet ++ alias_packet ++ end_packet);
     try std.testing.expectEqual(Service.progressed, try broker.service(terminal, now));
@@ -796,8 +874,8 @@ test "clipboard broker denies background and unsupported primary writes and neve
     try feed(&first, start_packet);
     try std.testing.expectEqual(Service.waiting, try broker.service(&first, 0));
     const original = broker.prompt(0).?.ticket;
-    try std.testing.expect(!broker.decide(.{ .owner = b, .epoch = original.epoch, .start = original.start, .location = original.location }, true, 0));
-    try std.testing.expect(broker.decide(original, true, 0));
+    try std.testing.expect(!broker.decide(.{ .owner = b, .epoch = original.epoch, .start = original.start, .location = original.location }, .once, 0));
+    try std.testing.expect(broker.decide(original, .once, 0));
     try std.testing.expectEqual(Service.progressed, try broker.service(&first, 0));
     try feed(&first, data_packet);
     try std.testing.expectEqual(Service.progressed, try broker.service(&first, 0));
@@ -807,7 +885,7 @@ test "clipboard broker denies background and unsupported primary writes and neve
     try std.testing.expectEqual(Service.progressed, try broker.service(&second, 1));
     try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EBUSY:id=route\x1b\\", second.replyBytes());
     broker.setFocus(a, 2);
-    try std.testing.expect(!broker.decide(original, true, 2));
+    try std.testing.expect(!broker.decide(original, .once, 2));
     try std.testing.expectEqual(Service.progressed, try broker.service(&first, 2));
     try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EPERM:id=route\x1b\\", first.replyBytes());
     try first.consumeReplyBytes(first.replyBytes().len);
@@ -820,8 +898,8 @@ test "clipboard broker denies background and unsupported primary writes and neve
     try std.testing.expectEqual(Service.waiting, try broker.service(&first, 3));
     const fresh = broker.prompt(3).?.ticket;
     try std.testing.expect(fresh.start != original.start);
-    try std.testing.expect(!broker.decide(original, true, 3));
-    try std.testing.expect(broker.decide(fresh, false, 3));
+    try std.testing.expect(!broker.decide(original, .once, 3));
+    try std.testing.expect(broker.decide(fresh, .deny, 3));
     try std.testing.expectEqual(Service.progressed, try broker.service(&first, 3));
 }
 
@@ -837,7 +915,7 @@ test "clipboard broker expires pending and prepared writes before provider admis
     try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 10));
     const prompt_value = broker.prompt(10).?;
     try std.testing.expectEqual(@as(?u64, 10 + deadline_ns), broker.deadline());
-    try std.testing.expect(!broker.decide(prompt_value.ticket, true, prompt_value.expires_ns));
+    try std.testing.expect(!broker.decide(prompt_value.ticket, .once, prompt_value.expires_ns));
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, prompt_value.expires_ns));
     try terminal.consumeReplyBytes(terminal.replyBytes().len);
     const now = 2 * deadline_ns;
@@ -875,7 +953,7 @@ test "clipboard broker reset and retired provider outcomes cannot authorize a su
     try std.testing.expectError(error.InvalidClipboardResponse, terminal.acknowledgeKittyClipboardWrite(publication.completion.end, .DONE));
     try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
     const successor = try prepare(&broker, &terminal, 5);
-    try std.testing.expect(!broker.decide(fresh, true, 5));
+    try std.testing.expect(!broker.decide(fresh, .once, 5));
     try std.testing.expect(broker.takePublication(fresh, 5) == null);
     var next = broker.takePublication(successor, 5).?;
     defer next.data.deinit();
@@ -902,7 +980,7 @@ test "clipboard owner deadline survives expired main queries and unrelated worke
     try std.testing.expectEqual(@as(?u64, deadline), broker.deadlineFor(identity));
     try std.testing.expect(broker.deadlineFor(sibling.observation().occurrenceIdentity()) == null);
     try std.testing.expect(broker.prompt(deadline) == null);
-    try std.testing.expect(!broker.decide(prompt_value.ticket, true, deadline));
+    try std.testing.expect(!broker.decide(prompt_value.ticket, .once, deadline));
     try std.testing.expectEqual(Service.unhandled, try broker.service(&sibling, deadline));
     try std.testing.expectEqual(@as(?u64, deadline), broker.deadlineFor(identity));
     try std.testing.expectEqual(Service.progressed, try broker.service(&owner, deadline));
@@ -979,7 +1057,7 @@ test "clipboard inventory is focused exact period only and shares the one admiss
     try feed(&terminal, start_packet);
     try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
     const writer = broker.prompt(1).?.ticket;
-    try std.testing.expect(broker.decide(writer, true, 1));
+    try std.testing.expect(broker.decide(writer, .once, 1));
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1));
     try feed(&terminal, inventory_packet);
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1));
@@ -1108,7 +1186,7 @@ test "oversized inventory reports busy only to its focused pane and grants no wr
     const ticket = broker.prompt(0).?.ticket;
     try std.testing.expect(broker.updateFocus(owner, .{ .clipboard = .oversized }, 1));
     try std.testing.expect(!broker.updateFocus(owner, .{ .clipboard = .oversized }, 2));
-    try std.testing.expect(!broker.decide(ticket, true, 2));
+    try std.testing.expect(!broker.decide(ticket, .once, 2));
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
     try terminal.consumeReplyBytes(terminal.replyBytes().len);
     broker.setWriteTicket(16);
@@ -1140,9 +1218,9 @@ fn approveRead(broker: *Broker, terminal: *Terminal, now: u64) !Ticket {
     try std.testing.expectEqual(1, request.read_count);
     const ticket = request.ticket;
     try std.testing.expect(broker.takeRead(ticket, now) == null);
-    try std.testing.expect(broker.decide(ticket, true, now));
+    try std.testing.expect(broker.decide(ticket, .once, now));
     try std.testing.expect(broker.noticeFor(ticket.owner).? == .read);
-    const mime = broker.takeRead(ticket, now).?;
+    const mime = broker.takeRead(ticket, now).?.requested;
     try std.testing.expectEqualStrings("a\n", mime.bytes[0..mime.len]);
     try std.testing.expect(broker.takeRead(ticket, now) == null);
     try std.testing.expect(broker.receiving(ticket, now));
@@ -1292,8 +1370,8 @@ test "Kitty one consent covers exact ordered formats and discards incomplete or 
         const ticket = prompt_value.ticket;
         try std.testing.expectEqual(2, prompt_value.read_count);
         try std.testing.expect(broker.takeRead(ticket, 1) == null);
-        try std.testing.expect(broker.decide(ticket, true, 1));
-        const requested = broker.takeRead(ticket, 1).?;
+        try std.testing.expect(broker.decide(ticket, .once, 1));
+        const requested = broker.takeRead(ticket, 1).?.requested;
         try std.testing.expect(broker.takeRead(ticket, 1) == null);
         try std.testing.expectEqualStrings("a\nb\n", requested.bytes[0..requested.len]);
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
@@ -1334,8 +1412,8 @@ test "Kitty repeated routing overhead selects the worker stream and remains revo
     try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
     try std.testing.expect(broker.slot.?.stream_required);
     const ticket = broker.prompt(1).?.ticket;
-    try std.testing.expect(broker.decide(ticket, true, 1));
-    const requested = broker.takeRead(ticket, 1).?;
+    try std.testing.expect(broker.decide(ticket, .once, 1));
+    const requested = broker.takeRead(ticket, 1).?.requested;
     const batch = try Batch.create(a, ticket, requested, deadline_ns);
     for (0..3) |_| batch.finish(0);
     try std.testing.expect(broker.recordRead(ticket, batch, 2));
@@ -1385,8 +1463,8 @@ test "primary read permissions bind the selection through snapshot admission" {
         try std.testing.expectEqual(Terminal.KittyLocation.primary, ticket.location);
         var wrong = ticket;
         wrong.location = .clipboard;
-        try std.testing.expect(!broker.decide(wrong, true, 4));
-        try std.testing.expect(broker.decide(ticket, true, 4));
+        try std.testing.expect(!broker.decide(wrong, .once, 4));
+        try std.testing.expect(broker.decide(ticket, .once, 4));
         try std.testing.expect(broker.takeRead(wrong, 4) == null);
         try std.testing.expect(broker.takeRead(ticket, 4) != null);
         try std.testing.expect(!broker.recordRead(wrong, try testBatch(wrong, "leak"), 4));
@@ -1415,8 +1493,8 @@ test "primary write and alias publication cannot borrow ordinary consent" {
     try std.testing.expectEqual(Terminal.KittyLocation.primary, ticket.location);
     var wrong = ticket;
     wrong.location = .clipboard;
-    try std.testing.expect(!broker.decide(wrong, true, 1));
-    try std.testing.expect(broker.decide(ticket, true, 1));
+    try std.testing.expect(!broker.decide(wrong, .once, 1));
+    try std.testing.expect(broker.decide(ticket, .once, 1));
     for (0..3) |_| try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1));
     try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
     try std.testing.expect(!broker.supersede(.clipboard));
@@ -1430,4 +1508,123 @@ test "primary write and alias publication cannot borrow ordinary consent" {
     try std.testing.expect(broker.recordOutcome(publication.completion, .DONE));
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
     try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=p\x1b\\", terminal.replyBytes());
+}
+
+const named_read = "\x1b]5522;type=read:id=r:name=QQ==:pw=c2VjcmV0;YQ==\x07";
+
+test "Kitty timed consent requires a named payload and commits only after a successful read" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = Broker.init(threaded.io());
+    defer broker.deinit();
+    broker.payload_reads = true;
+    var terminal = try Terminal.init(a, 3, 8);
+    defer terminal.deinit();
+    const owner = terminal.observation().occurrenceIdentity();
+    broker.setFocus(owner, 0);
+    for ([_][]const u8{ payload_packet, "\x1b]5522;type=read:pw=c2VjcmV0;YQ==\x07", "\x1b]5522;type=write:name=QQ==:pw=c2VjcmV0\x07" }) |packet| {
+        try feed(&terminal, packet);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+        const prompt_value = broker.prompt(1).?;
+        try std.testing.expect(!prompt_value.named_read);
+        try std.testing.expect(!broker.decide(prompt_value.ticket, .timed, 1));
+        try std.testing.expect(broker.decide(prompt_value.ticket, .deny, 1));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1));
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+    }
+    for ([_]Decision{ .once, .timed, .timed, .deny }, 0..) |decision, i| {
+        try feed(&terminal, named_read);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2));
+        const prompt_value = broker.prompt(2).?;
+        try std.testing.expect(prompt_value.named_read);
+        const ticket = prompt_value.ticket;
+        try std.testing.expect(broker.decide(ticket, decision, 2));
+        if (decision != .deny) {
+            try std.testing.expect(broker.takeRead(ticket, 2).?.repeat_of == null);
+            try std.testing.expect(broker.recordRead(ticket, if (i == 1) null else try testBatch(ticket, "x"), 3));
+            if (i == 2) try std.testing.expect(broker.supersede(.clipboard));
+        }
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
+        try std.testing.expect(broker.grants.get(.clipboard) == null);
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+    }
+}
+
+test "Kitty timed reads retain the original deadline and end on focus offer reset or retirement" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const Reason = enum { focus, offer, reset, retire, expiry, failure };
+    for ([_]Reason{ .focus, .offer, .reset, .retire, .expiry, .failure }) |reason| {
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        broker.payload_reads = true;
+        var terminal = try Terminal.init(a, 3, 8);
+        defer terminal.deinit();
+        const owner = terminal.observation().occurrenceIdentity();
+        broker.setFocus(owner, 0);
+        try feed(&terminal, named_read);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+        const origin = broker.prompt(1).?.ticket;
+        try std.testing.expect(broker.decide(origin, .timed, 1));
+        try std.testing.expect(broker.takeRead(origin, 1).?.repeat_of == null);
+        try std.testing.expect(broker.recordRead(origin, try testBatch(origin, "x"), 2));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        try std.testing.expect(!broker.supersede(.primary));
+        try feed(&terminal, named_read);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 10));
+        try std.testing.expect(broker.prompt(10) == null);
+        const repeat = broker.noticeFor(owner).?.read;
+        try std.testing.expect(repeat.start != origin.start);
+        try std.testing.expectEqualDeep(origin, broker.takeRead(repeat, 10).?.repeat_of.?);
+        try std.testing.expectEqual(1 + deadline_ns, broker.deadlineFor(owner).?);
+        try std.testing.expect(broker.recordRead(repeat, if (reason == .failure) null else try testBatch(repeat, "x"), 11));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 11));
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        switch (reason) {
+            .focus => broker.setFocus(null, 12),
+            .offer => try std.testing.expect(broker.supersede(.clipboard)),
+            .reset => terminal.hardReset(),
+            .retire => broker.retireOwner(owner),
+            .expiry, .failure => {},
+        }
+        const now = if (reason == .expiry) 1 + deadline_ns else 13;
+        broker.setFocus(owner, now);
+        try feed(&terminal, named_read);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, now));
+        try std.testing.expect(broker.prompt(now) != null);
+        try std.testing.expect(!broker.decide(origin, .timed, now));
+    }
+}
+
+test "Kitty timed read cannot become reusable behind a full VT reply queue" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = Broker.init(threaded.io());
+    defer broker.deinit();
+    broker.payload_reads = true;
+    var terminal = try Terminal.init(a, 3, 8);
+    defer terminal.deinit();
+    broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
+    try feed(&terminal, named_read);
+    try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+    const ticket = broker.prompt(1).?.ticket;
+    try std.testing.expect(broker.decide(ticket, .timed, 1));
+    try std.testing.expect(broker.takeRead(ticket, 1) != null);
+    try std.testing.expect(broker.recordRead(ticket, try testBatch(ticket, "private"), 2));
+    while (terminal.replyBytes().len < 65532) {
+        const summary = try terminal.feed("\x1b[5n");
+        try std.testing.expect(!summary.titleChanged());
+    }
+    try std.testing.expectError(error.ReplyLimit, broker.service(&terminal, 3));
+    try std.testing.expect(broker.grants.get(.clipboard) == null);
+    try terminal.consumeReplyBytes(terminal.replyBytes().len);
+    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1 + deadline_ns));
+    try std.testing.expectEqualStrings(payload_denied, terminal.replyBytes());
+    try feed(&terminal, named_read);
+    try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2 + deadline_ns));
+    try std.testing.expect(broker.prompt(2 + deadline_ns) != null);
 }

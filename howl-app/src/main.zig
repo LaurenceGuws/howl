@@ -347,6 +347,7 @@ pub const App = struct {
     clipboard_candidate: ?clipboard_ui.Consent = null,
     clipboard_configures: u64 = 0,
     clipboard_scale: u32 = 0,
+    clipboard_repeat: std.EnumArray(VT.KittyLocation, ?struct { ticket: clipboard_broker.Ticket, offer: selection_clipboard.Offer }) = .initFill(null),
     clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger, offer: ?selection_clipboard.Offer } = null,
     settings_scroll_offset: f32 = 0,
     settings_scroll_grab: ?f32 = null,
@@ -413,15 +414,22 @@ pub const App = struct {
             .primary => if (self.primary) |*channel| channel.inventory() else .unavailable,
         };
     }
-    /// Begin one batch for this release. The provider cannot
-    /// choose a later offer or replace an ongoing paste.
-    pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, requested: clipboard_broker.Inventory) !?*clipboard_broker.Batch {
-        const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
-        if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
-        try self.checkClipboardTrigger(ticket.location, approval.trigger);
+    /// A repeat has no new input serial. It can receive only from the
+    /// exact offer checked at the original approval, never publish.
+    pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, admission: clipboard_broker.ReadAdmission) !?*clipboard_broker.Batch {
+        const offer: ?selection_clipboard.Offer = if (admission.repeat_of) |original| blk: {
+            const saved = self.clipboard_repeat.get(ticket.location) orelse return error.StaleDataTrigger;
+            if (!std.meta.eql(original, saved.ticket)) return error.StaleDataTrigger;
+            break :blk saved.offer;
+        } else blk: {
+            const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
+            if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
+            try self.checkClipboardTrigger(ticket.location, approval.trigger);
+            break :blk approval.offer;
+        };
         return switch (ticket.location) {
-            .clipboard => if (self.clipboard) |*channel| channel.beginKitty(ticket, approval.offer, requested, self.now) else error.ClipboardUnavailable,
-            .primary => if (self.primary) |*channel| channel.beginKitty(ticket, approval.offer, requested, self.now) else error.ClipboardUnavailable,
+            .clipboard => if (self.clipboard) |*channel| channel.beginKitty(ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
+            .primary => if (self.primary) |*channel| channel.beginKitty(ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
         };
     }
 
@@ -449,14 +457,19 @@ pub const App = struct {
             .primary => if (self.primary) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
         };
     }
+    /// Observe only the explicitly requested selection.
+    pub fn clipboardSelection(self: *const App, location: VT.KittyLocation) Selection {
+        return switch (location) {
+            .clipboard => self.clipboard_selection,
+            .primary => self.primary_selection,
+        };
+    }
+
     /// Record the real, already delivered approval release occurrence.
     pub fn admitClipboardApproval(self: *App, ticket: clipboard_broker.Ticket) bool {
         const trigger = self.clipboard_trigger orelse return false;
         self.checkClipboardTrigger(ticket.location, trigger) catch return false;
-        const selected = switch (ticket.location) {
-            .clipboard => self.clipboard_selection,
-            .primary => self.primary_selection,
-        };
+        const selected = self.clipboardSelection(ticket.location);
         if (selected != .known) return false;
         self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger, .offer = selected.known };
         return true;
@@ -2785,7 +2798,7 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     try std.testing.expect(!app.admitClipboardApproval(first.ticket));
 
     // Exercise the worker handshake without fabricating a Wayland input serial.
-    try std.testing.expect(broker.decide(first.ticket, true, app.clipboardNow()));
+    try std.testing.expect(broker.decide(first.ticket, .once, app.clipboardNow()));
     owner.wakeClipboard();
     const ready = (try Helper.awaitNotice(&broker, owner, fd, .prepared)).prepared;
     try std.testing.expectEqualDeep(first.ticket, ready);
@@ -2800,7 +2813,7 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     try Helper.waitTitle(owner, threaded.io(), "ACK");
     try owner.submit(.{ .input = .{ .bytes = "go\n" } });
     const second = (try Helper.awaitNotice(&broker, owner, fd, .prompt)).prompt;
-    try std.testing.expect(!broker.decide(first.ticket, true, app.clipboardNow()));
+    try std.testing.expect(!broker.decide(first.ticket, .once, app.clipboardNow()));
     clipboard_ui.turn(&app);
     app.clipboard_displayed = .{ .ticket = second.ticket, .buttons = buttons };
     try std.testing.expect(clipboard_ui.press(&app, x, y, true));
@@ -2808,6 +2821,6 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     app.focused = false;
     clipboard_ui.syncClipboardFocus(&app);
     try std.testing.expect(app.clipboard_press == null);
-    try std.testing.expect(!broker.decide(second.ticket, true, app.clipboardNow()));
+    try std.testing.expect(!broker.decide(second.ticket, .once, app.clipboardNow()));
     try Helper.waitTitle(owner, threaded.io(), "DENIED");
 }

@@ -118,6 +118,8 @@ pub const KittyReadRequest = struct {
     location: KittyLocation,
     mime_types: []const u8,
     routing_bytes: usize,
+    /// Both name and password were nonempty validated UTF-8. No authority is implied.
+    named_password: bool,
 
     /// The same separators apply to consent, responses and streaming.
     pub fn names(self: KittyReadRequest) std.mem.TokenIterator(u8, .any) {
@@ -175,6 +177,7 @@ const KittyStart = struct {
     kind: KittyOperation,
     id: []const u8,
     valid: bool,
+    named_password: bool = false,
     location: KittyLocation,
     mime_types: []const u8,
 };
@@ -205,6 +208,8 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
     var seen: u8 = 0;
     var valid = true;
     var location: KittyLocation = .clipboard;
+    var named = false;
+    var password = false;
     while (fields.next()) |field| {
         const equals = std.mem.indexOfScalar(u8, field, '=') orelse return null;
         const key = field[0..equals];
@@ -223,9 +228,12 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
             break :blk 2;
         } else if (std.mem.eql(u8, key, "name")) blk: {
             if (encodedText(value, scratch) == null) valid = false;
+            named = value.len != 0;
             break :blk 3;
         } else if (std.mem.eql(u8, key, "pw")) blk: {
             if (encodedText(value, scratch) == null) valid = false;
+            password = value.len != 0;
+            std.crypto.secureZero(u8, scratch[0..@min(value.len, scratch.len)]);
             break :blk 4;
         } else return null;
         const bit = @as(u8, 1) << slot;
@@ -246,7 +254,7 @@ fn kittyStart(raw: []const u8, scratch: *KittyReadScratch) ?KittyStart {
             valid = false;
         },
     }
-    return .{ .kind = operation, .id = id, .valid = valid, .location = location, .mime_types = mime_types };
+    return .{ .kind = operation, .id = id, .valid = valid, .named_password = named and password, .location = location, .mime_types = mime_types };
 }
 
 /// Returns the validated read location and decoded MIME list in caller scratch.
@@ -257,7 +265,7 @@ pub fn inspectKittyRead(raw: []const u8, scratch: *KittyReadScratch) ?KittyReadR
 }
 
 fn readRequest(request: KittyStart) KittyReadRequest {
-    return .{ .location = request.location, .mime_types = request.mime_types, .routing_bytes = request.id.len };
+    return .{ .location = request.location, .mime_types = request.mime_types, .routing_bytes = request.id.len, .named_password = request.named_password };
 }
 
 fn routeByte(byte: u8) bool {

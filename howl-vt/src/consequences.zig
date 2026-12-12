@@ -10,6 +10,12 @@ const ClipboardRequestOwned = struct {
     kind: ClipboardRequestKind,
     protocol: ClipboardProtocol,
 
+    fn deinit(self: *ClipboardRequestOwned, allocator: std.mem.Allocator) void {
+        // Raw requests may contain encoded passwords or clipboard contents.
+        std.crypto.secureZero(u8, self.raw);
+        allocator.free(self.raw);
+    }
+
     fn view(self: *const ClipboardRequestOwned) ClipboardRequestView {
         return .{
             .generation = self.generation,
@@ -527,7 +533,7 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         for (0..self.clipboard_requests_count) |offset| {
             const index = (@as(usize, self.clipboard_requests_start) + offset) % clipboard_capacity;
-            self.allocator.free(self.clipboard_requests[index].raw);
+            self.clipboard_requests[index].deinit(self.allocator);
         }
         for (0..self.program_status_count) |offset| {
             const index = (@as(usize, self.program_status_start) + offset) % program_status_capacity;
@@ -1062,7 +1068,7 @@ pub const State = struct {
         std.debug.assert(request_len <= self.clipboard_retained_bytes);
         self.clipboard_retained_bytes -= request_len;
         self.kitty_read = null;
-        self.allocator.free(request.raw);
+        request.deinit(self.allocator);
         self.clipboard_requests_start = (self.clipboard_requests_start + 1) % clipboard_capacity;
         self.clipboard_requests_count -= 1;
     }

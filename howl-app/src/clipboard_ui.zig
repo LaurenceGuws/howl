@@ -5,12 +5,25 @@ const broker_module = @import("clipboard_broker.zig");
 const layout = @import("layout.zig");
 const chrome = @import("chrome.zig");
 
-/// Exact painted affirmative and negative controls.
-pub const Buttons = struct { allow: layout.Rect, deny: layout.Rect };
+const Choice = broker_module.Decision;
+
+/// A repeat grant can only originate inside its separate painted row.
+pub const Buttons = struct {
+    allow: layout.Rect,
+    deny: layout.Rect,
+    timed: ?layout.Rect = null,
+
+    fn hit(self: Buttons, x: f32, y: f32) ?Choice {
+        if (self.allow.contains(x, y)) return .once;
+        if (self.deny.contains(x, y)) return .deny;
+        if (self.timed) |rect| if (rect.contains(x, y)) return .timed;
+        return null;
+    }
+};
 /// One successfully painted prompt occurrence.
 pub const Consent = struct { ticket: broker_module.Ticket, buttons: Buttons };
 /// A press can complete only on the same painted control occurrence.
-pub const Press = struct { consent: Consent, allow: bool };
+pub const Press = struct { consent: Consent, choice: Choice };
 
 const Host = @import("main.zig").App;
 const Chrome = @import("main.zig").Chrome;
@@ -29,6 +42,7 @@ pub fn wakeClipboardWorkers(self: *Host) void {
 /// Bind or revoke the exact broker focus occurrence.
 pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
     const broker = self.broker orelse return;
+    if (owner == null) self.clipboard_repeat = .initFill(null);
     if (!broker.updateFocus(owner, .{ .clipboard = self.clipboard_selection.availability(), .primary = self.primary_selection.availability() }, self.clipboardNow())) return;
     reset(self);
     self.retireClipboardApproval();
@@ -40,6 +54,7 @@ pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
 /// A newer selection revokes uncommitted clipboard work.
 pub fn clipboardSuperseded(self: *Host, location: @import("howl_vt").Terminal.KittyLocation) void {
     const broker = self.broker orelse return;
+    self.clipboard_repeat.set(location, null);
     if (!broker.supersede(location)) return;
     reset(self);
     self.retireClipboardApproval();
@@ -81,10 +96,11 @@ pub fn admitPrompt(self: *Host, value: broker_module.Prompt) void {
     if (std.meta.eql(self.clipboard_input_prompt, @as(?broker_module.Ticket, value.ticket))) return;
     reset(self);
     self.retireClipboardApproval();
+    self.clipboard_repeat.set(value.ticket.location, null);
     self.clipboard_input_prompt = value.ticket;
     self.retireClipboardInput() catch |failure| {
         self.report(failure);
-        if (broker.decide(value.ticket, false, self.clipboardNow())) wakeClipboardWorkers(self);
+        if (broker.decide(value.ticket, .deny, self.clipboardNow())) wakeClipboardWorkers(self);
     };
 }
 
@@ -104,9 +120,9 @@ pub fn turn(self: *Host) void {
         },
         .read => |ticket| {
             reset(self);
-            const requested = broker.takeRead(ticket, self.clipboardNow()) orelse return;
-            defer self.retireClipboardApproval();
-            const result = self.beginKittyRead(ticket, requested) catch {
+            const admission = broker.takeRead(ticket, self.clipboardNow()) orelse return;
+            defer if (admission.repeat_of == null) self.retireClipboardApproval();
+            const result = self.beginKittyRead(ticket, admission) catch {
                 if (broker.recordRead(ticket, null, self.clipboardNow())) wakeClipboardWorkers(self);
                 return;
             };
@@ -147,11 +163,7 @@ pub fn press(self: *Host, x: f32, y: f32, fresh: bool) bool {
     self.clipboard_press = null;
     const shown = self.clipboard_displayed orelse return true;
     if (!fresh or !std.meta.eql(shown.ticket, value.ticket)) return true;
-    if (shown.buttons.allow.contains(x, y)) {
-        self.clipboard_press = .{ .consent = shown, .allow = true };
-    } else if (shown.buttons.deny.contains(x, y)) {
-        self.clipboard_press = .{ .consent = shown, .allow = false };
-    }
+    if (shown.buttons.hit(x, y)) |choice| self.clipboard_press = .{ .consent = shown, .choice = choice };
     return true;
 }
 
@@ -164,12 +176,18 @@ pub fn release(self: *Host, x: f32, y: f32, fresh: bool) bool {
     self.clipboard_press = null;
     const shown = self.clipboard_displayed orelse return true;
     if (!fresh or !std.meta.eql(shown, pressed.consent)) return true;
-    const rect = if (pressed.allow) shown.buttons.allow else shown.buttons.deny;
-    if (!rect.contains(x, y)) return true;
+    if (shown.buttons.hit(x, y) != pressed.choice) return true;
     const broker = self.broker orelse return true;
     syncClipboardFocus(self);
-    const allow = pressed.allow and self.admitClipboardApproval(shown.ticket);
-    if (broker.decide(shown.ticket, allow, self.clipboardNow())) {
+    var decision: Choice = .deny;
+    if (pressed.choice != .deny and self.admitClipboardApproval(shown.ticket)) {
+        if (pressed.choice == .once or self.clipboard_approval.?.offer != null) decision = pressed.choice;
+    }
+    if (decision == .deny) self.retireClipboardApproval();
+    if (broker.decide(shown.ticket, decision, self.clipboardNow())) {
+        if (decision == .timed) {
+            self.clipboard_repeat.set(shown.ticket.location, .{ .ticket = shown.ticket, .offer = self.clipboard_approval.?.offer.? });
+        }
         reset(self);
         wakeClipboardWorkers(self);
     } else self.retireClipboardApproval();
@@ -199,25 +217,38 @@ pub fn draw(self: *Host, sink: *Chrome) !?Consent {
     const prompt_value = broker.prompt(self.clipboardNow()) orelse return null;
     // No invisible or too-small affirmative control.
     if (self.width < 300 or self.height < 188 or self.workspace.tab_count == 0) {
-        if (broker.decide(prompt_value.ticket, false, self.clipboardNow())) wakeClipboardWorkers(self);
+        if (broker.decide(prompt_value.ticket, .deny, self.clipboardNow())) wakeClipboardWorkers(self);
         return null;
     }
-    const box = clipboardBox(self);
-    const buttons = clipboardButtons(box);
+    var box = clipboardBox(self);
+    var buttons = clipboardButtons(box);
+    // Keep both ordinary targets fixed. Omit the extra decision when
+    // its full text or hit area would not fit.
+    const selection = self.clipboardSelection(prompt_value.ticket.location);
+    if (prompt_value.named_read and selection == .known and selection.known != null and
+        box.width >= 450 and box.y + box.height + 54 <= self.height)
+    {
+        buttons.timed = .{ .x = box.x + 14, .y = box.y + box.height - 4, .width = box.width - 28, .height = 32 };
+        box.height += 42;
+    }
     const colors = try self.uiPalette();
     try sink.rounded(box, colors.border, chrome.Geometry.chip_radius);
     try sink.rounded(.{ .x = box.x + 1, .y = box.y + 1, .width = box.width - 2, .height = box.height - 2 }, colors.title, chrome.Geometry.chip_radius - 1);
     const inner = box.x + 14;
     const line_width = box.width - 28;
     const primary = prompt_value.ticket.location == .primary;
-    const heading = if (primary)
+    const heading = if (buttons.timed != null)
+        (if (primary) "Allow primary selection reads?" else "Allow clipboard reads?")
+    else if (primary)
         (if (prompt_value.read_count != 0) "Allow one primary read?" else "Allow one primary write?")
     else if (prompt_value.read_count != 0) "Allow one clipboard read?" else "Allow one clipboard write?";
     try sink.plainLabel(heading, .{ .x = inner, .y = box.y + 8, .width = line_width, .height = 25 }, inner);
     var identity: [96]u8 = undefined;
     const label = try std.fmt.bufPrint(&identity, "Tab {d}, pane {d} · {s}", .{ self.workspace.active + 1, self.tab().tree.active + 1, if (primary) "primary selection" else "ordinary clipboard" });
     try sink.menuLabel(label, .{ .x = inner, .y = box.y + 38, .width = line_width, .height = 24 }, inner, colors.muted);
-    const detail = switch (prompt_value.read_count) {
+    const detail = if (buttons.timed != null)
+        try std.fmt.bufPrint(&identity, "Current offer only · {d} format{s}", .{ prompt_value.read_count, if (prompt_value.read_count == 1) "" else "s" })
+    else switch (prompt_value.read_count) {
         0 => if (primary) "This terminal may replace the selection once." else "This terminal may replace the clipboard once.",
         1 => if (primary) "Send selected data to this terminal once." else "Send clipboard data to this terminal once.",
         else => try std.fmt.bufPrint(&identity, "Send up to {d} {s} formats once.", .{ prompt_value.read_count, if (primary) "selected" else "clipboard" }),
@@ -227,5 +258,9 @@ pub fn draw(self: *Host, sink: *Chrome) !?Consent {
     try sink.plainLabel("Allow once", buttons.allow, buttons.allow.x + 10);
     try Paint.drawSettingsControl(self, sink, buttons.deny, true);
     try sink.plainLabel("Deny", buttons.deny, buttons.deny.x + 10);
+    if (buttons.timed) |rect| {
+        try Paint.drawSettingsControl(self, sink, rect, false);
+        try sink.plainLabel("Allow same request for 30s", rect, rect.x + 10);
+    }
     return .{ .ticket = prompt_value.ticket, .buttons = buttons };
 }

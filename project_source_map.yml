@@ -124,7 +124,11 @@ experimental:
     and transfers owned bytes. Window checks and consumes the original
     trigger once per channel. Failed writes never wait for later input.
     One fresh read approval binds an ordered MIME list to the current
-    clipboard or primary offer. clipboard.zig schedules one Wattle pipe at a time
+    clipboard or primary offer. Explicit timed read approval lets the
+    broker match the original request digest, owner and reset epoch
+    until the fixed deadline. Only main.zig holds the Wattle offer
+    linked to that original approval. Writes still require their own
+    release gesture. clipboard.zig schedules one Wattle pipe at a time
     against the same deadline. It moves the complete opaque batch to
     clipboard_broker.zig. VT validates the complete representation list
     before admission. Large replies move to pty_vt.zig for ordered writes

@@ -832,7 +832,7 @@ test "selected clipboard broker drains ordinary consequences without replaying p
         try std.testing.expect(idle.clipboard == null);
         try std.testing.expectEqual(prompt.ticket.start, terminal.consequenceHead().?.id());
     }
-    try std.testing.expect(broker.decide(prompt.ticket, true, 3));
+    try std.testing.expect(broker.decide(prompt.ticket, .once, 3));
     {
         var accepted = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 3, null);
         defer accepted.deinit(allocator);
@@ -879,7 +879,7 @@ test "selected clipboard broker refuses malformed replacement and retires the pr
         try std.testing.expect(pending.clipboard_waiting);
     }
     const ticket = broker.prompt(1).?.ticket;
-    try std.testing.expect(broker.decide(ticket, true, 1));
+    try std.testing.expect(broker.decide(ticket, .once, 1));
     {
         var accepted = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 1, null);
         defer accepted.deinit(allocator);

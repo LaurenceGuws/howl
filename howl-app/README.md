@@ -457,9 +457,23 @@ A focused terminal can request up to 256 distinct formats from either
 the clipboard or primary selection with OSC 5522. Each name is limited
 to 255 bytes, with 4096 bytes total including one separator per name.
 Allow once covers the displayed format count for that exact request and
-offer. Program names and passwords
-grant no access. Howl reads in request order and skips missing and empty
-types. All formats share 1 MiB of opaque data and a 5 s transfer deadline.
+offer. With a nonempty name and password, a live offer and room for a
+separate button, the user can choose **Allow same request for 30s**.
+Howl displays trusted pane and selection information. A program cannot
+supply the prompt text or approve itself.
+
+Each selection can remember one approved read. Reuse requires an identical
+OSC 5522 payload, including routing ID, field order and format list, on
+the same focused terminal and reset epoch. The broker compares a SHA-256
+digest and the host rechecks the original Wattle offer. A repeat fetches
+the data again. The provider controls those bytes. No request extends
+the deadline. A different admitted payload request on that selection,
+failed receive, focus loss, reset, offer replacement or pane retirement
+ends reuse. Listing formats leaves permission unchanged. Every write
+needs its own fresh release. No password or grant is saved to disk.
+
+Howl reads in request order and skips missing and empty types. All
+formats share 1 MiB of opaque data and a 5 s transfer deadline.
 Each pipe also has a 1 s idle limit. Overflow or timeout returns EBUSY
 before any payload reaches the child. The provider must finish the entire
 request before Howl commits OK. A small reply fits in the VT queue.
