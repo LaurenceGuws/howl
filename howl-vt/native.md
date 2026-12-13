@@ -24,6 +24,7 @@ process lifetime, time, scheduling, request policy and UI.
 | Logical output | `hvt_output_open`, `hvt_output_read`, `hvt_output_release` |
 | Graphics | `hvt_copy_graphics`, `hvt_copy_image_pixels` |
 | Requests | `hvt_request_head`, `hvt_copy_request_payload`, `hvt_consume_request`, `hvt_set_program_status_consumer` |
+| Typed MIME clipboard | `hvt_kitty_*`, `hvt_set_paste_event_consumer`, `hvt_paste_event_generation`, `hvt_reset_generation`, `hvt_encode_kitty_paste` |
 | Named responses | `hvt_reply_clipboard`, `hvt_reply_pointer_shape`, `hvt_reply_color_preference`, `hvt_reply_container_state`, `hvt_reply_container_position`, `hvt_reply_container_screen_cells`, `hvt_reply_container_icon_title`, `hvt_decline_container` |
 
 One serialized caller owns each handle. Copying its pointer creates no owner.
@@ -262,13 +263,67 @@ presentation, native client policy and expanded protocol limits remain
 caller-owned or deferred. The local app has its own 32-record per-pane index,
 not an alternative VT status store.
 
-The C interface exposes OSC 5522 as an HVT_CLIPBOARD_PACKET with
-protocol HVT_CLIPBOARD_KITTY_5522. Copy the body with
-hvt_copy_request_payload and retire the occurrence with hvt_consume_request.
-The body includes the location metadata. The selection field is empty.
-hvt_reply_clipboard handles OSC 52 queries only. Passing a Kitty packet
-returns HVT_REQUEST_MISMATCH and leaves the packet pending. The standalone
-C terminal reports mode 5522 unsupported, even after a set request.
+## Typed MIME clipboard
+
+OSC 5522 still arrives as `HVT_CLIPBOARD_PACKET` with protocol
+`HVT_CLIPBOARD_KITTY_5522`. The raw body remains available through the
+exact-head copy API; `hvt_reply_clipboard` still handles OSC 52 queries
+only. With no consuming host registered, mode 5522 reports unsupported.
+The following typed extensions are additive to ABI v2. Existing records,
+tag values and signatures are unchanged. Use matching updated artifacts
+and headers to resolve the new symbols.
+
+**Read.** Inspect the exact head using `hvt_kitty_read_inspect`: copy the
+validated decoded MIME list, location, routing extent, atomic-snapshot fit
+and optional named-password digest. Short output reports required bytes
+without modifying the caller buffer. The digest is not permission; the
+caller chooses policy. `hvt_kitty_decline` preserves canonical fallback
+refusal. `hvt_kitty_read_begin`, `hvt_kitty_read_data`,
+`hvt_kitty_read_list` and `hvt_kitty_read_status` serialize the exact
+ordered response through the canonical bounded reply buffer. The caller
+may instead admit a complete inventory or small snapshot atomically.
+The started head cannot be consumed or declined; reply pressure preserves
+its cursor. Caller-owned data and scheduling stay outside VT.
+
+**Detached reply.** `hvt_kitty_stream_open` allocates a converted descriptor
+array and owner before consuming the request, and requires prior VT replies
+to drain. It does not copy payloads. The caller keeps immutable MIME and
+data byte storage alive until release, even after destroying the terminal.
+`hvt_kitty_stream_fill` emits whole-packet windows of at most 65536 bytes,
+with exact remaining encoded length and no allocation. A short or overlapping
+window does not advance progress. The caller serializes the committed stream
+before later replies/input and owns any undelivered bytes on transport loss.
+The detached canonical aggregate is bounded by UINT32_MAX decoded bytes;
+Howl App's separate 64 MiB receive and 128 MiB mapped-storage policy is not
+an ABI or VT permission limit.
+
+**Write.** Inspect and begin the exact start, then stage each continuation
+with `hvt_kitty_write_stage`. Only READY permits prepared metadata inspection
+and a one-time ownership move through `hvt_kitty_write_take`. The result
+owns unique bytes and alias entries; `hvt_kitty_write_entry` lends immutable
+spans from that detached owner, not from live VT. Aliases share data addresses.
+Release ends all borrows; the result can outlive reset or source destruction.
+DONE requires the earlier move and a separate caller-recorded provider outcome.
+A full reply queue must not replay publication. Reject, abort and abandon
+reuse the canonical refusal and transport-loss semantics. No provider calls
+or policy are implemented here.
+
+**Paste.** A real consumer opts in with `hvt_set_paste_event_consumer` and
+checks `hvt_paste_event_generation`; zero means inactive. `hvt_reset_generation`
+exposes the exact canonical reset epoch for caller consent lifetime, even
+when an unstarted request survives RIS. `hvt_encode_kitty_paste` checks the
+active generation and encodes a complete unrouted notification with the
+caller's fresh 32-byte UTF-8 password and MIME list. It does not transmit
+or authorize anything. The caller owns real gesture identity, one-use
+credential/selection binding, deadlines, provider reads, input ordering and
+erasure of the resulting notification bytes.
+
+All typed tags are checked before mutation. Stale occurrence IDs and wrong
+families or invalid response phases remain distinct. The standalone C peer
+qualifies these operations, exact output bytes, hostile capacity and retry,
+retired-source lifetimes and unchanged v2 records. The native-owner tests
+inject reply allocation failure and failure to allocate the moved write
+result. There is no second clipboard codec or desktop broker in the ABI.
 
 Named reply bodies are at most 65,536 bytes at this boundary, with canonical queue,
 pointer and title limits potentially smaller. Platform permissions and truthful

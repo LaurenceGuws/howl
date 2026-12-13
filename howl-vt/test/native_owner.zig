@@ -620,3 +620,67 @@ test "native graphics manifest retains centered pixel offsets spanning multiple 
     try std.testing.expectEqual(@as(u32, 16), placements[0].pixel_width);
     try std.testing.expectEqual(@as(u32, 16), placements[0].pixel_height);
 }
+
+test "native Kitty clipboard reply allocation failure preserves exact head and reset retires active read" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const value = try create(failing.allocator());
+    defer owner.destroy(value);
+    try feedAll(value, "\x1b]5522;type=read:loc=primary:id=r;YQ==\x07");
+    const id = owner.observation(value).consequenceHead().?.id();
+    const before = owner.observe(value, 0);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, owner.kittyReadReply(value, id, .{ .begin = .primary }));
+    try std.testing.expectEqualDeep(before, owner.observe(value, 0));
+    try std.testing.expectEqual(id, owner.observation(value).consequenceHead().?.id());
+    try std.testing.expectEqual(0, try pending(value));
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try owner.kittyReadReply(value, id, .{ .begin = .primary });
+    try std.testing.expectError(error.ReplyRequired, owner.consumeRequest(value, id));
+    const epoch = owner.observation(value).resetSequence();
+    owner.reset(value);
+    try std.testing.expect(owner.observation(value).resetSequence() != epoch);
+    try std.testing.expectError(error.StaleRequest, owner.kittyReadReply(value, id, .done));
+    var output: [128]u8 = undefined;
+    var count: usize = 0;
+    try owner.copyReplies(value, &output, &count);
+    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:loc=primary:id=r\x1b\\", output[0..count]);
+}
+
+test "native Kitty moved write allocation failure retains prepared ownership and aliases outlive source" {
+    const a = std.testing.allocator;
+    const value = try create(a);
+    var live = true;
+    defer if (live) owner.destroy(value);
+    try feedAll(value, "\x1b]5522;type=write:loc=primary:id=r\x07");
+    try owner.kittyWriteBegin(value, owner.observation(value).consequenceHead().?.id(), .primary);
+    for ([_][]const u8{ "\x1b]5522;type=walias:mime=YQ==;Yg==\x07", "\x1b]5522;type=wdata:mime=YQ==;AP8=\x07" }) |packet| {
+        try feedAll(value, packet);
+        try std.testing.expectEqual(native.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, owner.observation(value).consequenceHead().?.id()));
+    }
+    try feedAll(value, "\x1b]5522;type=wdata\x07");
+    const id = owner.observation(value).consequenceHead().?.id();
+    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.ready, try owner.kittyWriteStage(value, id));
+    const before = owner.observe(value, 0);
+    const info = try owner.kittyWritePrepared(value, id);
+    try std.testing.expectEqual(2, info.unique_bytes);
+    try std.testing.expectEqual(2, info.count);
+    try std.testing.expectError(error.OutOfMemory, owner.kittyWriteTake(value, id, std.testing.failing_allocator));
+    try std.testing.expectEqualDeep(info, try owner.kittyWritePrepared(value, id));
+    try std.testing.expectEqualDeep(before, owner.observe(value, 0));
+    try std.testing.expectEqual(0, try pending(value));
+    const moved = try owner.kittyWriteTake(value, id, a);
+    defer {
+        moved.deinit();
+        a.destroy(moved);
+    }
+    try std.testing.expectError(error.InvalidClipboardResponse, owner.kittyWriteTake(value, id, std.testing.failing_allocator));
+    try owner.kittyWriteAck(value, id, .DONE);
+    owner.destroy(value);
+    live = false;
+    const first = moved.view().get("a").?;
+    const alias = moved.view().get("b").?;
+    try std.testing.expectEqual(first.ptr, alias.ptr);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255 }, alias);
+}

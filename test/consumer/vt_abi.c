@@ -47,6 +47,18 @@ int howl_external_vt_abi(void) {
     if (hvt_reply_color_preference(NULL,0,0)!=HVT_INVALID_ARGUMENT || hvt_reply_container_state(NULL,0,0)!=HVT_INVALID_ARGUMENT) return 23;
     if (hvt_reply_container_position(NULL,0,0,0)!=HVT_INVALID_ARGUMENT || hvt_reply_container_screen_cells(NULL,0,0,0)!=HVT_INVALID_ARGUMENT) return 24;
     if (hvt_reply_container_icon_title(NULL,0,NULL,0)!=HVT_INVALID_ARGUMENT || hvt_decline_container(NULL,0)!=HVT_INVALID_ARGUMENT) return 25;
+    /* Verify the additive typed clipboard symbols resolve through the public artifact. */
+    hvt_kitty_read_info read_info={0};
+    hvt_kitty_write_data *write_data=NULL;
+    hvt_kitty_read_stream *read_stream=NULL;
+    uint64_t generation=99;
+    count=99;
+    if (hvt_kitty_read_inspect(NULL,0,&read_info,NULL,0,&count)!=HVT_INVALID_ARGUMENT || count || read_info.location) return 30;
+    if (hvt_kitty_write_take(HVT_NATIVE_VERSION,NULL,0,&write_data)!=HVT_INVALID_ARGUMENT || write_data) return 31;
+    if (hvt_kitty_stream_open(HVT_NATIVE_VERSION,NULL,0,HVT_KITTY_CLIPBOARD,NULL,0,&read_stream)!=HVT_INVALID_ARGUMENT || read_stream) return 32;
+    if (hvt_paste_event_generation(NULL,&generation)!=HVT_INVALID_ARGUMENT || generation) return 33;
+    hvt_kitty_stream_release(&read_stream);
+    hvt_kitty_write_release(&write_data);
     if (hvt_create(HVT_NATIVE_VERSION,&config,&value)!=HVT_OK || !value) return 26;
     if (hvt_observation_open(HVT_NATIVE_VERSION,value,&observation)!=HVT_OK || !observation) { hvt_release(&value); return 28; }
     const uint32_t result=hvt_feed(value,(const uint8_t *)"E",1,1,&progress);

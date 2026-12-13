@@ -42571,7 +42571,8 @@ reconciliation:
       relation: protocol-family
     verified_subset: Exact malformed payload transport, filtered selector rejection, valid and invalid selected start refusal
       with safe routing id, no host clipboard result, FIFO identity and allocation/reply failure recovery, 7-bit status
-      framing, ordered host boundary, unsupported DECRPM and ordinary DEC2004 fallback.
+      framing, ordered host boundary, unsupported DECRPM and ordinary DEC2004 fallback. The standalone C peer
+      verifies default unsupported mode and exact typed refusal through the canonical owner.
     boundary: Covers fallback refusal and detection. The selected host handles writes to both selections, focused inventory
       and approved payload requests under separate decisions.
     not_full_because: This assessment covers the fallback only. See kitty-clipboard-paste-events for the selected host.
@@ -42596,7 +42597,7 @@ reconciliation:
   status: resolved-by-scoped-source-selection
   decision_rule: originating-read-response-and-bounded-caller-ownership
   operator_alignment: '2026-11-27: operator approved wave02 caller-owned positive read response using synthetic MIME data.
-    No real host clipboard permission granted.'
+    No real host clipboard permission granted. Captain approved typed C ABI parity on 2026-12-13.'
   accepted_interpretation:
     effect: Inspect exact retained read into caller scratch. Caller explicitly selects matching clipboard location and
       begin or opening ENOSYS/EPERM/EBUSY. Serialize OK, DATA chunks at most4096 decoded bytes and DONE through one shared
@@ -42607,7 +42608,8 @@ reconciliation:
       scheduling and successful-step progress; VT retains only one active FIFO-head MIME ordinal/open bit plus existing
       request/reply bytes. Failed steps are atomic; do not decline or consume a started request. RIS cancels that started
       transfer while preserving previously admitted reply bytes and other unstarted occurrences. This API grants no
-      host permission, token, C ABI or positive mode 5522 advertisement.
+      host permission, token or positive mode 5522 advertisement. The additive typed C facade delegates to this same
+      caller-owned VT contract; no separate host policy or wire codec.
   selects:
     kitty.clipboard.caller-read-stream: effect
   reason: Author requires ordered MIME data chunks no more than4096 decoded bytes, padded individually, opening status
@@ -42621,7 +42623,7 @@ reconciliation:
     tests with synthetic caller data, no OS clipboard access.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: Selected caller-owned positive and opening-error MIME read response stream
     intent: target
     status: PARTIAL
@@ -42631,6 +42633,9 @@ reconciliation:
     - howl-vt/src/clipboard.zig:appendKittyResponse
     - howl-vt/src/consequences.zig:State
     - howl-vt/src/terminal.zig:replyKittyClipboardRead
+    - howl-vt/src/native_owner.zig:kittyReadReply
+    - howl-vt/src/abi.zig:hvt_kitty_read_inspect
+    - howl-vt/src/abi.zig:hvt_kitty_stream_open
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty caller-owned read stream filters MIME order and crosses the bounded reply queue
@@ -42650,14 +42655,22 @@ reconciliation:
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty read inventory bounds and RIS revoke only the started transfer
       relation: protocol-family
+    - file: howl-vt/test/native_owner.zig
+      test: native Kitty clipboard reply allocation failure preserves exact head and reset retires active read
+      relation: protocol-family
     verified_subset: Synthetic 69635-byte text stream plus binary image/png data over 64KiB reply queue, exact independently
       decoded chunk bytes and order, routed OK/DATA/DONE and opening errors, typed listing including empty and exact4096
       boundary, malformed/wrong-head/location/order/size rejection, allocation and reply pressure retry, active-head consumption
-      protection and RIS revocation.
+      protection and RIS revocation. The standalone C peer exercises decoded inspection, wrong family/location,
+      stepwise DATA/list/DONE, atomic inventory/snapshot and pressure retry. It compares a detached 65539-byte
+      aggregate reply with an independent exact-wire oracle after source destruction, including absent types,
+      copied descriptors, short and overlapping windows. Native owner allocation fault retains the exact head;
+      reset revokes an opened read while preserving previously admitted replies.
     boundary: The stream caller supplies data and permission and must service the pending read before later
       reply-generating input. The host uses separate admission policies for kitty-clipboard-focused-native-inventory
       and kitty-clipboard-focused-payload-read.
-    not_full_because: The C helper, all framing and allocation combinations and paste events remain outside this proof.
+    not_full_because: Remaining complete framing, invalid-input and allocator combination qualification is open.
+      Paste gestures and desktop consent are independently assessed, not caller-stream obligations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42673,7 +42686,7 @@ reconciliation:
   status: resolved-by-scoped-source-selection
   decision_rule: originating-write-contract-and-bounded-caller-owned-completion
   operator_alignment: '2026-11-27: operator approved wave03 transactional writes, MIME aliases, concatenated Base64, atomic
-    completion and minimum64MB acceptance. No actual host clipboard permission granted.'
+    completion and minimum64MB acceptance. No actual host clipboard permission granted. Captain approved typed C ABI parity on 2026-12-13.'
   accepted_interpretation:
     effect: Caller explicitly selects a validated write start at its matching location, creating one lazy transient decoded
       owner. Stage ordered direct MIME groups with incremental standard Base64 decode and at most three tail bytes, validate
@@ -42685,7 +42698,8 @@ reconciliation:
       the provider outcome under kitty-clipboard-host-write-broker. Invalid, cancelled or overflowing recognized input
       and allocation failure abort staging. Error admission retry retains route and status. Stale continuations cannot
       commit. RIS cancels active staging. Queued raw occurrences and admitted reply bytes retain existing policy. This
-      API grants no host access, C helper or positive mode 5522 advertisement.
+      API grants no host access or positive mode 5522 advertisement. Typed C operations adapt the same canonical
+      owner, with prepared metadata and detached immutable results rather than live payload borrows.
   selects:
     kitty.clipboard.caller-write-transaction: effect
   reason: Author specifies concatenated padded Base64 per MIME, sequential groups, aliases to original data, no-data final
@@ -42698,7 +42712,7 @@ reconciliation:
     deterministic wire and actual decoded-owner 64MiB capacity tests. No actual clipboard access.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: Selected caller-authorized transactional MIME write and bounded decoded ownership
     intent: target
     status: PARTIAL
@@ -42708,6 +42722,8 @@ reconciliation:
     - howl-vt/src/terminal.zig:stageKittyClipboardWrite
     - howl-vt/src/terminal.zig:takeKittyClipboardWrite
     - howl-vt/src/terminal.zig:acknowledgeKittyClipboardWrite
+    - howl-vt/src/native_owner.zig:kittyWriteTake
+    - howl-vt/src/abi.zig:hvt_kitty_write_take
     - howl-vt/src/parser.zig:exitPhase
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -42734,16 +42750,22 @@ reconciliation:
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty write abort reply pressure and allocation failure preserve ordered recovery
       relation: protocol-family
+    - file: howl-vt/test/native_owner.zig
+      test: native Kitty moved write allocation failure retains prepared ownership and aliases outlive source
+      relation: protocol-family
     verified_subset: Caller-selected primary/clipboard start, forward aliases share exact bytes, split binary Base64, exact
       final acceptance and DONE retry, malformed/incomplete/alias/cancellation/overflow abort, stale suppression, actual64MiB
       direct owner acceptance and plus-one rejection,256-name capacity, allocation and reply-pressure error recovery, reset
-      revocation and independent completed ownership.
+      revocation and independent completed ownership. The C peer verifies forward aliases, split padded Base64,
+      prepared metadata, once-only move, exact alias pointer identity, DONE refusal before move, retry after reply
+      pressure, abort first failure, reject/abandon and retired source. Injected detached-owner allocation failure
+      preserves the prepared result, head and revisions.
     boundary: Synthetic decoded owner proof, current move before provider outcome under kitty-clipboard-host-write-broker;
-      actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. Native C helpers,
-      full metadata/routing/allocator matrix and paste events unqualified. The direct capacity tests cover decoded
-      ownership. The private end-to-end 64 MiB exchanges are assessed under kitty-clipboard-native-local-submission.
-    not_full_because: Selected bounded write and transfer machinery is qualified, but the full clipboard exchange, actual
-      host data/permission and supported paste contract remain incomplete.
+      actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. C ABI
+      delegates to the same owner. The direct capacity tests cover decoded ownership. Private end-to-end 64 MiB
+      exchanges are assessed under kitty-clipboard-native-local-submission.
+    not_full_because: Remaining complete metadata/routing/allocator matrix and hostile boundary combinations
+      require qualification. Desktop provider permission and paste gestures are separate obligations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42826,7 +42848,8 @@ reconciliation:
       replacement retires grant. Primary write, alias, outcome and approval tickets reject ordinary substitution.
     boundary: Selected synthetic broker and real worker/main scheduling under kitty-clipboard-selected-host-lifecycle; native
       local provider under kitty-clipboard-native-local-submission. Shared slot limits staging, not total provider-owned
-      clipboard bytes. Complete cross-thread stress, reusable writes and C helper coverage remain open.
+      clipboard bytes. Complete cross-thread stress remains open. Reusable write permission is intentionally excluded;
+      caller-side C transaction helpers are assessed separately.
       Inventory and approved payload reads have separate assessments.
     not_full_because: Synthetic handoff tests cover the write broker. They do not establish desktop delivery, read
       consent or paste interoperability.
@@ -43343,7 +43366,10 @@ reconciliation:
       With stderr deliberately full, a 257-name offer on either selection previously blocked normal input
       after an oversized mode-5522 paste gesture. The bounded notice path now refuses the gesture without
       a partial event or provider send, and the next ordinary key reaches the child while stderr remains full.
-    boundary: Synthetic Wayland peers and deterministic worker tests. No persistent credentials or C API change.
+      The standalone C peer now explicitly registers a consumer, checks mode and reset generations, and compares
+      complete primary notification framing, short-buffer preservation and stale generation refusal. The C facade
+      delegates encoding to VT and grants no gesture or provider permission.
+    boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
     not_full_because: Bounded inventories and payloads. No exhaustive multiplexer, backend or overload matrix.
   applies_to:
     clauses:

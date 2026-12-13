@@ -4,6 +4,7 @@ const native = @import("howl_vt_native");
 const owner = native.owner;
 const c = native.c;
 const heap = std.heap.c_allocator;
+const Terminal = native.Terminal;
 const Error = owner.Error || native.Error || native.requests.Error || native.graphics.Error || native.logical_output.Error;
 
 fn failure(err: Error) u32 {
@@ -16,7 +17,7 @@ fn failure(err: Error) u32 {
         error.StaleRequest, error.StaleConsequence, error.StaleClipboardRequest, error.StalePointerShape, error.StaleColorPreferenceQuery, error.StaleContainerRequest => c.HVT_STALE_REQUEST,
         error.ReplyRequired => c.HVT_REPLY_REQUIRED,
         error.ContextChanged => c.HVT_CONTEXT_CHANGED,
-        error.RequestMismatch, error.PointerShapeReplyMismatch, error.ContainerReplyMismatch => c.HVT_REQUEST_MISMATCH,
+        error.RequestMismatch, error.InvalidClipboardResponse, error.PointerShapeReplyMismatch, error.ContainerReplyMismatch => c.HVT_REQUEST_MISMATCH,
     };
 }
 fn mutable(raw: *c.hvt_terminal) *owner.Owner {
@@ -343,6 +344,386 @@ pub export fn hvt_reply_clipboard(raw: ?*c.hvt_terminal, id: u64, ptr: ?[*]const
     owner.replyClipboard(mutable(value), id, bytes) catch |err| return failure(err);
     return c.HVT_OK;
 }
+comptime {
+    if (@sizeOf(Terminal.KittyReadScratch) != c.HVT_KITTY_PACKET_BYTES or
+        Terminal.kitty_snapshot_limit != c.HVT_KITTY_SNAPSHOT_BYTES or
+        Terminal.KittyReadStream.window != c.HVT_KITTY_STREAM_WINDOW or
+        Terminal.KittyWriteData.max_bytes != c.HVT_KITTY_WRITE_BYTES)
+        @compileError("Review the C clipboard bounds against the canonical owner");
+}
+
+fn kittyLocation(tag: u8) Error!Terminal.KittyLocation {
+    return switch (tag) {
+        c.HVT_KITTY_CLIPBOARD => .clipboard,
+        c.HVT_KITTY_PRIMARY => .primary,
+        else => error.InvalidArgument,
+    };
+}
+fn locationTag(location: Terminal.KittyLocation) u8 {
+    return if (location == .clipboard) c.HVT_KITTY_CLIPBOARD else c.HVT_KITTY_PRIMARY;
+}
+fn kittyWriteStatus(tag: u8) Error!Terminal.KittyWriteStatus {
+    return switch (tag) {
+        c.HVT_KITTY_DONE => .DONE,
+        c.HVT_KITTY_EIO => .EIO,
+        c.HVT_KITTY_EINVAL => .EINVAL,
+        c.HVT_KITTY_ENOSYS => .ENOSYS,
+        c.HVT_KITTY_EPERM => .EPERM,
+        c.HVT_KITTY_EBUSY => .EBUSY,
+        c.HVT_KITTY_EFBIG => .EFBIG,
+        else => error.InvalidArgument,
+    };
+}
+fn kittyWriteFailure(tag: u8) Error!Terminal.KittyWriteFailure {
+    return switch (try kittyWriteStatus(tag)) {
+        .DONE => error.InvalidArgument,
+        .EIO => .EIO,
+        .EINVAL => .EINVAL,
+        .ENOSYS => .ENOSYS,
+        .EPERM => .EPERM,
+        .EBUSY => .EBUSY,
+        .EFBIG => .EFBIG,
+    };
+}
+fn span(bytes: []const u8) c.hvt_kitty_span {
+    return .{ .bytes = if (bytes.len == 0) null else bytes.ptr, .length = bytes.len };
+}
+fn descriptorArray(comptime T: type, ptr: ?[*]const T, count: usize) Error![]const T {
+    if (count > c.HVT_KITTY_NAMES) return error.ResourceLimit;
+    const value = ptr orelse return if (count == 0) &.{} else error.InvalidArgument;
+    // zig-audit: acknowledge discard
+    // reason: Validate the full logical array extent before reading a record.
+    _ = try address(@intFromPtr(value), count * @sizeOf(T));
+    return value[0..count];
+}
+fn kittyNames(ptr: ?[*]const c.hvt_kitty_span, count: usize) Error![][]const u8 {
+    const records = try descriptorArray(c.hvt_kitty_span, ptr, count);
+    const result = try heap.alloc([]const u8, records.len);
+    errdefer heap.free(result);
+    var total: usize = 0;
+    for (records, result) |record, *name| {
+        name.* = try input(record.bytes, record.length, c.HVT_KITTY_CHUNK_BYTES);
+        if (name.len >= c.HVT_KITTY_CHUNK_BYTES - total) return error.ResourceLimit;
+        total += name.len + 1;
+    }
+    return result;
+}
+fn kittyItems(ptr: ?[*]const c.hvt_kitty_representation, count: usize, maximum: usize) Error![]Terminal.KittyRepresentation {
+    const records = try descriptorArray(c.hvt_kitty_representation, ptr, count);
+    const result = try heap.alloc(Terminal.KittyRepresentation, records.len);
+    errdefer heap.free(result);
+    var remaining = maximum;
+    for (records, result) |record, *item| {
+        item.* = .{ .mime = try input(record.mime.bytes, record.mime.length, c.HVT_KITTY_PACKET_BYTES), .bytes = try input(record.data.bytes, record.data.length, remaining) };
+        remaining -= item.bytes.len;
+    }
+    return result;
+}
+
+/// Copy a validated decoded read request without exposing terminal storage.
+pub export fn hvt_kitty_read_inspect(raw: ?*const c.hvt_terminal, id: u64, out: ?*c.hvt_kitty_read_info, ptr: ?[*]u8, capacity: usize, required: ?*usize) u32 {
+    if (out) |result| result.* = std.mem.zeroes(c.hvt_kitty_read_info);
+    if (required) |count| count.* = 0;
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    const count = required orelse return c.HVT_INVALID_ARGUMENT;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    var scratch: Terminal.KittyReadScratch = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    const request = owner.kittyReadInspect(constant(value), id, &scratch) catch |err| return failure(err);
+    const destination = output(ptr, capacity, request.mime_types.len) catch |err| {
+        if (err == error.BufferTooSmall) count.* = request.mime_types.len;
+        return failure(err);
+    };
+    @memcpy(destination, request.mime_types);
+    count.* = request.mime_types.len;
+    result.* = .{ .routing_bytes = @intCast(request.routing_bytes), .location = locationTag(request.location), .fits_snapshot = @intFromBool(request.fitsSnapshot()), .password_present = @intFromBool(request.password_digest != null), .reserved = 0, .password_digest = request.password_digest orelse @splat(0) };
+    return c.HVT_OK;
+}
+/// Return the location of one validated exact-head write start.
+pub export fn hvt_kitty_write_inspect(raw: ?*const c.hvt_terminal, id: u64, out: ?*u8) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = 0;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = locationTag(owner.kittyWriteInspect(constant(value), id) catch |err| return failure(err));
+    return c.HVT_OK;
+}
+/// Apply canonical fallback refusal to the exact retained Kitty packet.
+pub export fn hvt_kitty_decline(raw: ?*c.hvt_terminal, id: u64) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    owner.kittyDecline(mutable(value), id) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Admit opening OK for the caller-selected matching location.
+pub export fn hvt_kitty_read_begin(raw: ?*c.hvt_terminal, id: u64, location: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyLocation(location) catch |err| return failure(err);
+    owner.kittyReadReply(mutable(value), id, .{ .begin = selected }) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Admit one bounded DATA chunk, retaining cursor on failure.
+pub export fn hvt_kitty_read_data(raw: ?*c.hvt_terminal, id: u64, record: ?*const c.hvt_kitty_representation, last: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const chunk = record orelse return c.HVT_INVALID_ARGUMENT;
+    if (last > 1) return c.HVT_INVALID_ARGUMENT;
+    const mime = input(chunk.mime.bytes, chunk.mime.length, c.HVT_KITTY_PACKET_BYTES) catch |err| return failure(err);
+    const bytes = input(chunk.data.bytes, chunk.data.length, c.HVT_KITTY_CHUNK_BYTES) catch |err| return failure(err);
+    owner.kittyReadReply(mutable(value), id, .{ .data = .{ .mime = mime, .bytes = bytes, .last = last == 1 } }) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Admit one complete typed inventory chunk in order.
+pub export fn hvt_kitty_read_list(raw: ?*c.hvt_terminal, id: u64, ptr: ?[*]const c.hvt_kitty_span, count: usize, last: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    if (last > 1) return c.HVT_INVALID_ARGUMENT;
+    const names = kittyNames(ptr, count) catch |err| return failure(err);
+    defer heap.free(names);
+    owner.kittyReadReply(mutable(value), id, .{ .list = .{ .names = names, .last = last == 1 } }) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Complete a started read or refuse an unstarted read.
+pub export fn hvt_kitty_read_status(raw: ?*c.hvt_terminal, id: u64, status: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const reply: Terminal.KittyReadReply = switch (status) {
+        c.HVT_KITTY_DONE => .done,
+        c.HVT_KITTY_ENOSYS => .unavailable,
+        c.HVT_KITTY_EPERM => .denied,
+        c.HVT_KITTY_EBUSY => .busy,
+        else => return c.HVT_INVALID_ARGUMENT,
+    };
+    owner.kittyReadReply(mutable(value), id, reply) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Serialize a complete atomic metadata-only reply.
+pub export fn hvt_kitty_read_inventory(raw: ?*c.hvt_terminal, id: u64, location: u8, ptr: ?[*]const c.hvt_kitty_span, count: usize) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyLocation(location) catch |err| return failure(err);
+    const names = kittyNames(ptr, count) catch |err| return failure(err);
+    defer heap.free(names);
+    owner.kittyReadInventory(mutable(value), id, selected, names) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Serialize one complete small immutable payload response atomically.
+pub export fn hvt_kitty_read_snapshot(raw: ?*c.hvt_terminal, id: u64, location: u8, ptr: ?[*]const c.hvt_kitty_representation, count: usize) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyLocation(location) catch |err| return failure(err);
+    const items = kittyItems(ptr, count, c.HVT_KITTY_SNAPSHOT_BYTES) catch |err| return failure(err);
+    defer heap.free(items);
+    owner.kittyReadSnapshot(mutable(value), id, selected, items) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+
+// The opaque stream owns converted descriptors, not their payloads. Keep the
+// original slice for retirement even when the canonical cursor advances.
+const KittyStream = struct { items: []Terminal.KittyRepresentation, stream: Terminal.KittyReadStream };
+fn streamOwner(raw: *c.hvt_kitty_read_stream) *KittyStream {
+    // zig-audit: acknowledge ptr_cast
+    // reason: Only a completed ABI stream allocation is published as this handle.
+    // zig-audit: acknowledge align_cast
+    // reason: The original allocation preserves the alignment of its concrete owner.
+    return @ptrCast(@alignCast(raw));
+}
+/// Commit a detached stream only after allocation and canonical validation.
+pub export fn hvt_kitty_stream_open(version: u32, raw: ?*c.hvt_terminal, id: u64, location: u8, ptr: ?[*]const c.hvt_kitty_representation, count: usize, out: ?*?*c.hvt_kitty_read_stream) u32 {
+    if (version != c.HVT_NATIVE_VERSION) return c.HVT_VERSION_MISMATCH;
+    const slot = out orelse return c.HVT_INVALID_ARGUMENT;
+    if (slot.* != null) return c.HVT_INVALID_ARGUMENT;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyLocation(location) catch |err| return failure(err);
+    const items = kittyItems(ptr, count, std.math.maxInt(u32)) catch |err| return failure(err);
+    const result = heap.create(KittyStream) catch |err| {
+        heap.free(items);
+        return failure(err);
+    };
+    const stream = owner.kittyReadStream(mutable(value), id, selected, items) catch |err| {
+        heap.destroy(result);
+        heap.free(items);
+        return failure(err);
+    };
+    result.* = .{ .items = items, .stream = stream };
+    // zig-audit: acknowledge ptr_cast
+    // reason: Publish the uniquely owned stream only after complete canonical admission.
+    slot.* = @ptrCast(result);
+    return c.HVT_OK;
+}
+fn overlaps(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    // Both complete logical ranges have already passed checked address admission.
+    return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
+}
+/// Advance one complete-packet window without allocating or touching VT.
+pub export fn hvt_kitty_stream_fill(raw: ?*c.hvt_kitty_read_stream, ptr: ?[*]u8, capacity: usize, written: ?*usize, remaining: ?*usize) u32 {
+    if (written) |count| count.* = 0;
+    if (remaining) |rest| rest.* = 0;
+    const count = written orelse return c.HVT_INVALID_ARGUMENT;
+    const rest = remaining orelse return c.HVT_INVALID_ARGUMENT;
+    const result = streamOwner(raw orelse return c.HVT_INVALID_ARGUMENT);
+    const extent: usize = if (result.stream.remaining == 0) 0 else c.HVT_KITTY_STREAM_WINDOW;
+    const destination = output(ptr, capacity, extent) catch |err| return failure(err);
+    if (extent == 0) return c.HVT_OK;
+    for (result.items) |item| if (overlaps(item.mime, destination) or overlaps(item.bytes, destination)) return c.HVT_INVALID_ARGUMENT;
+    count.* = result.stream.fill(destination[0..c.HVT_KITTY_STREAM_WINDOW]);
+    rest.* = result.stream.remaining;
+    return c.HVT_OK;
+}
+/// Retire only owned descriptor storage after all stream calls end.
+pub export fn hvt_kitty_stream_release(out: ?*?*c.hvt_kitty_read_stream) void {
+    const slot = out orelse return;
+    const result = streamOwner(slot.* orelse return);
+    slot.* = null;
+    heap.free(result.items);
+    heap.destroy(result);
+}
+
+/// Start the selected write transaction without performing provider I/O.
+pub export fn hvt_kitty_write_begin(raw: ?*c.hvt_terminal, id: u64, location: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyLocation(location) catch |err| return failure(err);
+    owner.kittyWriteBegin(mutable(value), id, selected) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Stage exactly one packet, returning canonical continuation progress.
+pub export fn hvt_kitty_write_stage(raw: ?*c.hvt_terminal, id: u64, out: ?*u8) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = 0;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = switch (owner.kittyWriteStage(mutable(value), id) catch |err| return failure(err)) {
+        .ignored => c.HVT_KITTY_IGNORED,
+        .staged => c.HVT_KITTY_STAGED,
+        .ready => c.HVT_KITTY_READY,
+        .aborted => c.HVT_KITTY_ABORTED,
+    };
+    return c.HVT_OK;
+}
+/// Copy prepared metadata without lending live terminal storage.
+pub export fn hvt_kitty_write_prepared(raw: ?*const c.hvt_terminal, id: u64, out: ?*c.hvt_kitty_write_info) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = std.mem.zeroes(c.hvt_kitty_write_info);
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = owner.kittyWritePrepared(constant(value), id) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Move complete payload ownership once before acknowledging success.
+pub export fn hvt_kitty_write_take(version: u32, raw: ?*c.hvt_terminal, id: u64, out: ?*?*c.hvt_kitty_write_data) u32 {
+    if (version != c.HVT_NATIVE_VERSION) return c.HVT_VERSION_MISMATCH;
+    const slot = out orelse return c.HVT_INVALID_ARGUMENT;
+    if (slot.* != null) return c.HVT_INVALID_ARGUMENT;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const result = owner.kittyWriteTake(mutable(value), id, heap) catch |err| return failure(err);
+    // zig-audit: acknowledge ptr_cast
+    // reason: Publish only the independently owned canonical completed payload.
+    slot.* = @ptrCast(result);
+    return c.HVT_OK;
+}
+fn writeData(raw: *const c.hvt_kitty_write_data) *const Terminal.KittyWriteData {
+    // zig-audit: acknowledge ptr_cast
+    // reason: The C handle is the matching moved canonical allocation, lent immutably.
+    // zig-audit: acknowledge align_cast
+    // reason: The constructor allocation preserves the original data-owner alignment.
+    return @ptrCast(@alignCast(raw));
+}
+/// Copy immutable moved-data location and inventory extent.
+pub export fn hvt_kitty_write_info_read(raw: ?*const c.hvt_kitty_write_data, out: ?*c.hvt_kitty_write_info) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = std.mem.zeroes(c.hvt_kitty_write_info);
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = owner.kittyWriteInfo(writeData(value).view());
+    return c.HVT_OK;
+}
+/// Lend one exact immutable moved-data representation until release.
+pub export fn hvt_kitty_write_entry(raw: ?*const c.hvt_kitty_write_data, index: usize, out: ?*c.hvt_kitty_representation) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = std.mem.zeroes(c.hvt_kitty_representation);
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const entry = writeData(value).view().entry(index) orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = .{ .mime = span(entry.mime), .data = span(entry.bytes) };
+    return c.HVT_OK;
+}
+/// Release the independent moved payload and clear the handle slot.
+pub export fn hvt_kitty_write_release(out: ?*?*c.hvt_kitty_write_data) void {
+    const slot = out orelse return;
+    const raw = slot.* orelse return;
+    slot.* = null;
+    // zig-audit: acknowledge const_cast
+    // reason: This exclusive release regains the original mutable allocation after all immutable views end.
+    const value = @constCast(writeData(raw));
+    value.deinit();
+    heap.destroy(value);
+}
+/// Serialize a caller-recorded provider result at the exact final head.
+pub export fn hvt_kitty_write_ack(raw: ?*c.hvt_terminal, id: u64, status: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyWriteStatus(status) catch |err| return failure(err);
+    owner.kittyWriteAck(mutable(value), id, selected) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Reject one validated pending write start.
+pub export fn hvt_kitty_write_reject(raw: ?*c.hvt_terminal, id: u64, status: u8) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyWriteFailure(status) catch |err| return failure(err);
+    owner.kittyWriteReject(mutable(value), id, selected) catch |err| return failure(err);
+    return c.HVT_OK;
+}
+/// Retire write staging and serialize its retained first failure.
+pub export fn hvt_kitty_write_abort(raw: ?*c.hvt_terminal, status: u8, out: ?*u8) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = 0;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyWriteFailure(status) catch |err| return failure(err);
+    result.* = @intFromBool(owner.kittyWriteAbort(mutable(value), selected) catch |err| return failure(err));
+    return c.HVT_OK;
+}
+/// Retire staging on host transport loss without a reply.
+pub export fn hvt_kitty_write_abandon(raw: ?*c.hvt_terminal) u32 {
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    owner.kittyWriteAbandon(mutable(value));
+    return c.HVT_OK;
+}
+/// Install explicit mode-5522 consumer capability; no permission grant.
+pub export fn hvt_set_paste_event_consumer(raw: ?*c.hvt_terminal, enabled: u8) u32 {
+    if (enabled > 1) return c.HVT_INVALID_ARGUMENT;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    owner.setPasteEventConsumer(mutable(value), enabled == 1);
+    return c.HVT_OK;
+}
+/// Copy the canonical reset epoch independently of retained request identity.
+pub export fn hvt_reset_generation(raw: ?*const c.hvt_terminal, out: ?*u64) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = 0;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = owner.observation(constant(value)).resetSequence();
+    return c.HVT_OK;
+}
+/// Copy the active gesture generation, or zero when inactive.
+pub export fn hvt_paste_event_generation(raw: ?*const c.hvt_terminal, out: ?*u64) u32 {
+    const result = out orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = 0;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = owner.pasteEventGeneration(constant(value)) orelse 0;
+    return c.HVT_OK;
+}
+/// Encode complete notification bytes for a still-active generation.
+pub export fn hvt_encode_kitty_paste(raw: ?*const c.hvt_terminal, generation: u64, location: u8, ptr: ?[*]const c.hvt_kitty_span, count: usize, password: ?[*]const u8, password_len: usize, target: ?[*]u8, capacity: usize, required: ?*usize) u32 {
+    const result = required orelse return c.HVT_INVALID_ARGUMENT;
+    result.* = 0;
+    const value = raw orelse return c.HVT_INVALID_ARGUMENT;
+    const selected = kittyLocation(location) catch |err| return failure(err);
+    if (password_len != c.HVT_KITTY_PASSWORD_BYTES) return c.HVT_INVALID_ARGUMENT;
+    const secret = input(password, password_len, c.HVT_KITTY_PASSWORD_BYTES) catch |err| return failure(err);
+    const names = kittyNames(ptr, count) catch |err| return failure(err);
+    defer heap.free(names);
+    const bytes = owner.encodeKittyPaste(constant(value), generation, heap, selected, names, secret[0..c.HVT_KITTY_PASSWORD_BYTES]) catch |err| return failure(err);
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        heap.free(bytes);
+    }
+    const destination = output(target, capacity, bytes.len) catch |err| {
+        if (err == error.BufferTooSmall) result.* = bytes.len;
+        return failure(err);
+    };
+    @memcpy(destination, bytes);
+    result.* = bytes.len;
+    return c.HVT_OK;
+}
+
 /// Supplies a matching pointer query response without retaining caller bytes.
 pub export fn hvt_reply_pointer_shape(raw: ?*c.hvt_terminal, id: u64, ptr: ?[*]const u8, length: usize) u32 {
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;

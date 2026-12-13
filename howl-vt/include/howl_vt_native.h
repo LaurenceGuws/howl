@@ -526,6 +526,95 @@ uint32_t hvt_copy_request_payload(const hvt_terminal *, uint64_t id,
     uint8_t *, size_t capacity, size_t *required);
 uint32_t hvt_consume_request(hvt_terminal *, uint64_t id);
 uint32_t hvt_reply_clipboard(hvt_terminal *, uint64_t id, const uint8_t *, size_t length);
+
+/* Typed OSC 5522 (additive to v2). The caller owns permission, provider data,
+ * clock, gesture and transport order. Exact-head mismatches return REQUEST_MISMATCH,
+ * stale IDs return STALE_REQUEST. Failed reply admission retains the request/cursor;
+ * a started read or owned write cannot be retired via generic consume. */
+#define HVT_KITTY_PACKET_BYTES 8192u
+#define HVT_KITTY_CHUNK_BYTES 4096u
+#define HVT_KITTY_SNAPSHOT_BYTES 12288u
+#define HVT_KITTY_STREAM_WINDOW 65536u
+#define HVT_KITTY_WRITE_BYTES 67108864u
+/* A conservative descriptor ceiling for a single bounded decoded request. */
+#define HVT_KITTY_NAMES 4096u
+#define HVT_KITTY_PASSWORD_BYTES 32u
+enum hvt_kitty_location { HVT_KITTY_CLIPBOARD=1, HVT_KITTY_PRIMARY=2 };
+enum hvt_kitty_status { HVT_KITTY_DONE=1, HVT_KITTY_EIO=2, HVT_KITTY_EINVAL=3, HVT_KITTY_ENOSYS=4, HVT_KITTY_EPERM=5, HVT_KITTY_EBUSY=6, HVT_KITTY_EFBIG=7 };
+enum hvt_kitty_write_progress { HVT_KITTY_IGNORED=1, HVT_KITTY_STAGED=2, HVT_KITTY_READY=3, HVT_KITTY_ABORTED=4 };
+typedef struct hvt_kitty_span { const uint8_t *bytes; size_t length; } hvt_kitty_span;
+typedef struct hvt_kitty_representation { hvt_kitty_span mime, data; } hvt_kitty_representation;
+typedef struct hvt_kitty_read_info {
+    uint32_t routing_bytes;
+    uint8_t location, fits_snapshot, password_present, reserved;
+    uint8_t password_digest[32];
+} hvt_kitty_read_info;
+typedef struct hvt_kitty_write_info {
+    size_t unique_bytes, count;
+    uint8_t location, reserved[7];
+} hvt_kitty_write_info;
+typedef struct hvt_kitty_write_data hvt_kitty_write_data;
+typedef struct hvt_kitty_read_stream hvt_kitty_read_stream;
+
+/* Inspection copies the complete decoded MIME list; on shortage only required
+ * is set. Digest is SHA-256 of a nonempty password with a validated nonempty
+ * name, not an authorization token. No raw password is returned. */
+uint32_t hvt_kitty_read_inspect(const hvt_terminal *, uint64_t id, hvt_kitty_read_info *, uint8_t *, size_t capacity, size_t *required);
+uint32_t hvt_kitty_write_inspect(const hvt_terminal *, uint64_t id, uint8_t *location);
+uint32_t hvt_kitty_decline(hvt_terminal *, uint64_t id);
+uint32_t hvt_kitty_read_begin(hvt_terminal *, uint64_t id, uint8_t location);
+uint32_t hvt_kitty_read_data(hvt_terminal *, uint64_t id, const hvt_kitty_representation *, uint8_t last);
+uint32_t hvt_kitty_read_list(hvt_terminal *, uint64_t id, const hvt_kitty_span *names, size_t count, uint8_t last);
+/* DONE completes an opened read; ENOSYS/EPERM/EBUSY refuse before OK. */
+uint32_t hvt_kitty_read_status(hvt_terminal *, uint64_t id, uint8_t status);
+/* Atomic complete responses; representations match every requested MIME in order.
+ * Empty data slots mean absent/empty types. No caller storage survives a call. */
+uint32_t hvt_kitty_read_inventory(hvt_terminal *, uint64_t id, uint8_t location, const hvt_kitty_span *names, size_t count);
+uint32_t hvt_kitty_read_snapshot(hvt_terminal *, uint64_t id, uint8_t location, const hvt_kitty_representation *items, size_t count);
+/* Irreversibly admit a detached reply after earlier VT replies drain. Open copies
+ * descriptor records, NOT payloads. Keep all MIME/data bytes immutable, valid
+ * and disjoint from output windows until release, even after source destruction.
+ * The caller serializes this stream before later replies/input. The aggregate
+ * canonical detached payload limit is UINT32_MAX; no host-policy limit here.
+ * Open requires matching version and a null slot; failure preserves both.
+ * Fill requires a full STREAM_WINDOW until DONE, returns a whole-packet prefix
+ * and remaining encoded bytes. Completed fill is a zero-byte success.
+ * No allocation or provider access in fill; release accepts both null forms. */
+uint32_t hvt_kitty_stream_open(uint32_t version, hvt_terminal *, uint64_t id, uint8_t location, const hvt_kitty_representation *items, size_t count, hvt_kitty_read_stream **out);
+uint32_t hvt_kitty_stream_fill(hvt_kitty_read_stream *, uint8_t *, size_t capacity, size_t *written, size_t *remaining);
+void hvt_kitty_stream_release(hvt_kitty_read_stream **);
+
+uint32_t hvt_kitty_write_begin(hvt_terminal *, uint64_t id, uint8_t location);
+uint32_t hvt_kitty_write_stage(hvt_terminal *, uint64_t id, uint8_t *progress);
+uint32_t hvt_kitty_write_prepared(const hvt_terminal *, uint64_t id, hvt_kitty_write_info *);
+/* Move completed ownership once. A null out slot is required; no DONE is
+ * emitted by take. Result borrows survive source reset/destruction and end
+ * at release. Alias entries share their exact data address; no payload copy.
+ * Use prepared for pre-move metadata, entry for immutable moved data. */
+uint32_t hvt_kitty_write_take(uint32_t version, hvt_terminal *, uint64_t id, hvt_kitty_write_data **out);
+uint32_t hvt_kitty_write_info_read(const hvt_kitty_write_data *, hvt_kitty_write_info *);
+uint32_t hvt_kitty_write_entry(const hvt_kitty_write_data *, size_t index, hvt_kitty_representation *);
+void hvt_kitty_write_release(hvt_kitty_write_data **);
+/* DONE requires a preceding take; failure statuses do not. Reject applies
+ * to a valid start; abort retires staging without consuming an unrelated head.
+ * If abort hits reply pressure its first failure status is retained for retry.
+ * Abandon retires staging on transport loss, without fabricating a reply. */
+uint32_t hvt_kitty_write_ack(hvt_terminal *, uint64_t id, uint8_t status);
+uint32_t hvt_kitty_write_reject(hvt_terminal *, uint64_t id, uint8_t status);
+uint32_t hvt_kitty_write_abort(hvt_terminal *, uint8_t status, uint8_t *aborted);
+uint32_t hvt_kitty_write_abandon(hvt_terminal *);
+
+/* Explicit mode-5522 consuming-host opt-in. Generation zero means inactive.
+ * Generation fences disable/restore/reset; the caller still binds the actual
+ * gesture and offer and owns one-use permission. Encode is pure input framing,
+ * not a grant. Password must be exactly 32 UTF-8 bytes. On short output only
+ * required is set; the caller must erase credential-bearing output when done. */
+uint32_t hvt_set_paste_event_consumer(hvt_terminal *, uint8_t enabled);
+/* The caller also binds pending consent to this canonical reset epoch. */
+uint32_t hvt_reset_generation(const hvt_terminal *, uint64_t *generation);
+uint32_t hvt_paste_event_generation(const hvt_terminal *, uint64_t *generation);
+uint32_t hvt_encode_kitty_paste(const hvt_terminal *, uint64_t generation, uint8_t location, const hvt_kitty_span *names, size_t count, const uint8_t *password, size_t password_len, uint8_t *, size_t capacity, size_t *required);
+
 uint32_t hvt_reply_pointer_shape(hvt_terminal *, uint64_t id, const uint8_t *, size_t length);
 uint32_t hvt_reply_color_preference(hvt_terminal *, uint64_t id, uint8_t preference);
 uint32_t hvt_reply_container_state(hvt_terminal *, uint64_t id, uint8_t state);

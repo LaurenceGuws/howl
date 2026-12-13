@@ -400,8 +400,233 @@ cleanup:
     return failed;
 }
 
+
+static int kitty_clipboard_proof(void) {
+    int failed=0;
+    hvt_terminal *value=NULL;
+    hvt_kitty_write_data *moved=NULL,*second=NULL;
+    hvt_kitty_read_stream *stream=NULL;
+    const hvt_config config={2,8,4,0,8,16};
+    hvt_request request={0};
+    hvt_kitty_read_info info={0},zero_info={0};
+    hvt_kitty_write_info prepared={0},owned={0};
+    hvt_kitty_representation entry={0},alias={0};
+    hvt_state before={0},after={0};
+    uint8_t location=0,progress=0;
+    size_t count=0,remaining=0;
+    uint64_t generation=0,old_generation=0,id=0,epoch=0,old_epoch=0;
+    static uint8_t wire[HVT_KITTY_STREAM_WINDOW+1],payload[65537],expected[100000];
+    const uint8_t binary[]={0,255};
+    const uint8_t secret[]="0123456789abcdef0123456789abcdef";
+    const hvt_kitty_span names[]={ {(const uint8_t *)"a",1},{(const uint8_t *)"b",1} };
+    const hvt_kitty_representation a={ {(const uint8_t *)"a",1},{binary,1} };
+    const hvt_kitty_representation b={ {(const uint8_t *)"b",1},{binary+1,1} };
+    const hvt_kitty_representation end_a={ {(const uint8_t *)"a",1},{NULL,0} };
+    const hvt_kitty_representation small[]={a,b};
+    const uint8_t digest_abc[]={0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
+    const char *prefix="\033]5522;type=read:status=DATA:id=route:mime=YQ==;";
+    const char *done="\033]5522;type=read:status=DONE:id=route\033\\";
+    const char *opened="\033]5522;type=read:status=OK:loc=primary:id=route\033\\";
+    const char *image="\033]5522;type=read:status=DATA:id=route:mime=Yg==;AP8=\033\\";
+    size_t expected_len=0,offset=0;
+#define HEAD(packet) do { CHECK(feed_all(value,packet)==HVT_OK); CHECK(hvt_request_head(value,&request)==HVT_OK && request.kind==HVT_REQUEST_CLIPBOARD && request.data.clipboard.protocol==HVT_CLIPBOARD_KITTY_5522); id=request.occurrence_id; } while (0)
+#define REPLIES(text) do { const char *want=(text); CHECK(hvt_copy_replies(value,wire,sizeof wire-1,&count)==HVT_OK && count==strlen(want) && memcmp(wire,want,count)==0); CHECK(hvt_consume_replies(value,count)==HVT_OK); } while (0)
+    CHECK(hvt_create(HVT_NATIVE_VERSION,&config,&value)==HVT_OK);
+    CHECK(hvt_paste_event_generation(value,&generation)==HVT_OK && !generation);
+    CHECK(hvt_set_paste_event_consumer(value,2)==HVT_INVALID_ARGUMENT);
+    CHECK(feed_all(value,"\033[?5522h\033[?5522$p")==HVT_OK);
+    REPLIES("\033[?5522;0$y");
+    CHECK(hvt_set_paste_event_consumer(value,1)==HVT_OK);
+    CHECK(feed_all(value,"\033[?5522$p")==HVT_OK);
+    REPLIES("\033[?5522;1$y");
+    CHECK(hvt_paste_event_generation(value,&generation)==HVT_OK && generation);
+    old_generation=generation;
+    memset(wire,0xa5,sizeof wire);
+    CHECK(hvt_encode_kitty_paste(value,generation,HVT_KITTY_PRIMARY,names,2,secret,sizeof secret-1,wire,1,&count)==HVT_BUFFER_TOO_SMALL && count>1 && wire[0]==0xa5);
+    CHECK(hvt_encode_kitty_paste(value,generation,HVT_KITTY_PRIMARY,names,2,secret,sizeof secret-2,wire,sizeof wire,&count)==HVT_INVALID_ARGUMENT && !count && wire[0]==0xa5);
+    CHECK(hvt_encode_kitty_paste(value,generation,HVT_KITTY_PRIMARY,names,2,secret,sizeof secret-1,wire,sizeof wire,&count)==HVT_OK);
+    const char paste[]="\033]5522;type=read:status=OK:loc=primary:pw=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\033\\"
+        "\033]5522;type=read:status=DATA:mime=Lg==:pw=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=;YSBiCg==\033\\"
+        "\033]5522;type=read:status=DONE:pw=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\033\\";
+    CHECK(count==sizeof paste-1 && memcmp(wire,paste,count)==0 && wire[count]==0xa5);
+    CHECK(feed_all(value,"\033[?5522l\033[?5522h")==HVT_OK);
+    CHECK(hvt_paste_event_generation(value,&generation)==HVT_OK && generation && generation!=old_generation);
+    CHECK(hvt_encode_kitty_paste(value,old_generation,HVT_KITTY_PRIMARY,names,2,secret,sizeof secret-1,wire,sizeof wire,&count)==HVT_CONTEXT_CHANGED && !count);
+    CHECK(hvt_set_paste_event_consumer(value,0)==HVT_OK && hvt_paste_event_generation(value,&generation)==HVT_OK && !generation);
+
+    HEAD("\033]5522;type=read:loc=primary:id=a/b+:name=YQ==:pw=YWJj;YSBi\007");
+    CHECK(hvt_observe(value,0,&before)==HVT_OK);
+    memset(wire,0xa5,sizeof wire); memset(&info,0xa5,sizeof info);
+    CHECK(hvt_kitty_read_inspect(value,id,NULL,wire,2,&count)==HVT_INVALID_ARGUMENT && !count);
+    CHECK(hvt_kitty_read_inspect(value,id,&info,wire,2,&count)==HVT_BUFFER_TOO_SMALL && count==3 && wire[0]==0xa5 && memcmp(&info,&zero_info,sizeof info)==0);
+    CHECK(hvt_kitty_read_inspect(value,id+1,&info,wire,sizeof wire,&count)==HVT_STALE_REQUEST && !count && wire[0]==0xa5);
+    CHECK(hvt_kitty_read_inspect(value,id,&info,wire,sizeof wire,&count)==HVT_OK && count==3 && memcmp(wire,"a b",3)==0 && wire[3]==0xa5);
+    CHECK(info.location==HVT_KITTY_PRIMARY && info.routing_bytes==4 && info.fits_snapshot && info.password_present && !info.reserved && memcmp(info.password_digest,digest_abc,32)==0);
+    CHECK(hvt_kitty_write_inspect(value,id,&location)==HVT_REQUEST_MISMATCH && !location);
+    CHECK(hvt_kitty_read_begin(value,id,HVT_KITTY_CLIPBOARD)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_begin(value,id,255)==HVT_INVALID_ARGUMENT);
+    CHECK(hvt_kitty_read_data(value,id,&a,1)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_observe(value,0,&after)==HVT_OK && memcmp(&before,&after,sizeof before)==0);
+    CHECK(hvt_kitty_read_begin(value,id,HVT_KITTY_PRIMARY)==HVT_OK);
+    CHECK(hvt_consume_request(value,id)==HVT_REPLY_REQUIRED && hvt_kitty_decline(value,id)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_EBUSY)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_data(value,id,&a,2)==HVT_INVALID_ARGUMENT);
+    CHECK(hvt_kitty_read_data(value,id,&a,0)==HVT_OK);
+    CHECK(hvt_kitty_read_data(value,id,&b,1)==HVT_REQUEST_MISMATCH && hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_data(value,id,&end_a,1)==HVT_OK);
+    CHECK(hvt_kitty_read_data(value,id,&b,1)==HVT_OK);
+    CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=OK:loc=primary:id=ab+\033\\"
+        "\033]5522;type=read:status=DATA:id=ab+:mime=YQ==;AA==\033\\"
+        "\033]5522;type=read:status=DATA:id=ab+:mime=YQ==\033\\"
+        "\033]5522;type=read:status=DATA:id=ab+:mime=Yg==;/w==\033\\"
+        "\033]5522;type=read:status=DONE:id=ab+\033\\");
+    CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_STALE_REQUEST);
+
+    HEAD("\033]5522;type=read;Lg==\007");
+    CHECK(hvt_kitty_read_begin(value,id,HVT_KITTY_CLIPBOARD)==HVT_OK);
+    CHECK(hvt_kitty_read_list(value,id,NULL,0,0)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_list(value,id,names,1,0)==HVT_OK && hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_list(value,id,names+1,1,1)==HVT_OK && hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=OK\033\\\033]5522;type=read:status=DATA:mime=Lg==;YQo=\033\\\033]5522;type=read:status=DATA:mime=Lg==;Ygo=\033\\\033]5522;type=read:status=DONE\033\\");
+    HEAD("\033]5522;type=read:loc=primary;Lg==\007");
+    CHECK(hvt_kitty_read_inventory(value,id,HVT_KITTY_PRIMARY,NULL,1)==HVT_INVALID_ARGUMENT);
+    CHECK(hvt_kitty_read_inventory(value,id,HVT_KITTY_PRIMARY,names,HVT_KITTY_NAMES+1u)==HVT_RESOURCE_LIMIT);
+    CHECK(hvt_kitty_read_inventory(value,id,HVT_KITTY_PRIMARY,names,2)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=OK:loc=primary\033\\\033]5522;type=read:status=DATA:mime=Lg==;YSBiCg==\033\\\033]5522;type=read:status=DONE\033\\");
+    HEAD("\033]5522;type=read:id=s;YSBi\007");
+    CHECK(hvt_kitty_read_snapshot(value,id,HVT_KITTY_CLIPBOARD,small,1)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_read_snapshot(value,id,HVT_KITTY_CLIPBOARD,small,2)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=OK:id=s\033\\\033]5522;type=read:status=DATA:id=s:mime=YQ==;AA==\033\\\033]5522;type=read:status=DATA:id=s:mime=Yg==;/w==\033\\\033]5522;type=read:status=DONE:id=s\033\\");
+    HEAD("\033]5522;type=read:id=d;YQ==\007");
+    CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_EIO)==HVT_INVALID_ARGUMENT);
+    CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_ENOSYS)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=ENOSYS:id=d\033\\");
+    HEAD("\033]5522;type=read:id=d;YQ==\007");
+    CHECK(hvt_kitty_decline(value,id)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=EPERM:id=d\033\\");
+
+    /* A full queue refuses the exact opening step without consuming it. */
+    for (size_t n=0;n<HVT_KITTY_STREAM_WINDOW/4;++n) CHECK(feed_all(value,"\033[5n")==HVT_OK);
+    HEAD("\033]5522;type=read:id=p;YQ==\007");
+    CHECK(hvt_observe(value,0,&before)==HVT_OK);
+    CHECK(hvt_kitty_read_begin(value,id,HVT_KITTY_CLIPBOARD)==HVT_RESOURCE_LIMIT);
+    CHECK(hvt_observe(value,0,&after)==HVT_OK && memcmp(&before,&after,sizeof before)==0);
+    CHECK(hvt_request_head(value,&request)==HVT_OK && request.occurrence_id==id && !request.reply_required);
+    CHECK(drain(value)==HVT_OK && hvt_kitty_read_status(value,id,HVT_KITTY_EBUSY)==HVT_OK);
+    REPLIES("\033]5522;type=read:status=EBUSY:id=p\033\\");
+
+    /* Write ownership and alias identity remain independent of acknowledgement. */
+    HEAD("\033]5522;type=write:loc=primary:id=a/b+\007");
+    CHECK(hvt_kitty_write_inspect(value,id,&location)==HVT_OK && location==HVT_KITTY_PRIMARY);
+    CHECK(hvt_kitty_write_begin(value,id,HVT_KITTY_CLIPBOARD)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_write_begin(value,id,HVT_KITTY_PRIMARY)==HVT_OK);
+    HEAD("\033]5522;type=walias:mime=YQ==;Yg==\007");
+    CHECK(hvt_consume_request(value,id)==HVT_REPLY_REQUIRED && hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
+    HEAD("\033]5522;type=wdata:mime=YQ==;AA\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
+    HEAD("\033]5522;type=wdata:mime=YQ==;/w=\007");
+    CHECK(hvt_kitty_write_abandon(value)==HVT_OK && hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_IGNORED);
+    HEAD("\033]5522;type=write:loc=primary:id=a/b+\007");
+    CHECK(hvt_kitty_write_begin(value,id,HVT_KITTY_PRIMARY)==HVT_OK);
+    HEAD("\033]5522;type=walias:mime=YQ==;Yg==\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
+    HEAD("\033]5522;type=wdata:mime=YQ==;AP\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
+    HEAD("\033]5522;type=wdata:mime=YQ==;8=\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
+    HEAD("\033]5522;type=wdata\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_READY);
+    CHECK(hvt_kitty_write_prepared(value,id,&prepared)==HVT_OK && prepared.location==HVT_KITTY_PRIMARY && prepared.count==2 && prepared.unique_bytes==2);
+    CHECK(hvt_kitty_write_ack(value,id,HVT_KITTY_DONE)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_kitty_write_take(0,value,id,&moved)==HVT_VERSION_MISMATCH && !moved);
+    CHECK(hvt_kitty_write_take(HVT_NATIVE_VERSION,value,id,&moved)==HVT_OK && moved);
+    CHECK(hvt_kitty_write_take(HVT_NATIVE_VERSION,value,id,&second)==HVT_REQUEST_MISMATCH && !second);
+    CHECK(hvt_kitty_write_prepared(value,id,&prepared)==HVT_REQUEST_MISMATCH && !prepared.count);
+    CHECK(hvt_kitty_write_info_read(moved,&owned)==HVT_OK && owned.count==2 && owned.unique_bytes==2 && owned.location==HVT_KITTY_PRIMARY);
+    CHECK(hvt_kitty_write_entry(moved,0,&entry)==HVT_OK && hvt_kitty_write_entry(moved,1,&alias)==HVT_OK);
+    CHECK(entry.mime.length==1 && alias.mime.length==1 && entry.mime.bytes[0]!=alias.mime.bytes[0]);
+    CHECK(entry.data.length==2 && alias.data.length==2 && entry.data.bytes==alias.data.bytes && memcmp(entry.data.bytes,binary,2)==0);
+    CHECK(hvt_kitty_write_entry(moved,2,&alias)==HVT_INVALID_ARGUMENT && !alias.data.length && !alias.data.bytes);
+    CHECK(hvt_copy_replies(value,wire,sizeof wire,&count)==HVT_OK && !count);
+    for (size_t n=0;n<HVT_KITTY_STREAM_WINDOW/4;++n) CHECK(feed_all(value,"\033[5n")==HVT_OK);
+    CHECK(hvt_kitty_write_ack(value,id,HVT_KITTY_DONE)==HVT_RESOURCE_LIMIT && hvt_consume_request(value,id)==HVT_REPLY_REQUIRED);
+    CHECK(drain(value)==HVT_OK && hvt_kitty_write_ack(value,id,HVT_KITTY_DONE)==HVT_OK);
+    REPLIES("\033]5522;type=write:status=DONE:id=ab+\033\\");
+    CHECK(hvt_reset_generation(value,&old_epoch)==HVT_OK);
+    CHECK(hvt_reset(value)==HVT_OK && memcmp(entry.data.bytes,binary,2)==0);
+    CHECK(hvt_reset_generation(value,&epoch)==HVT_OK && epoch!=old_epoch);
+    HEAD("\033]5522;type=write:id=r\007");
+    CHECK(hvt_kitty_write_reject(value,id,HVT_KITTY_DONE)==HVT_INVALID_ARGUMENT && hvt_kitty_write_reject(value,id,HVT_KITTY_EPERM)==HVT_OK);
+    REPLIES("\033]5522;type=write:status=EPERM:id=r\033\\");
+    HEAD("\033]5522;type=write:id=bad\007");
+    CHECK(hvt_kitty_write_begin(value,id,HVT_KITTY_CLIPBOARD)==HVT_OK);
+    HEAD("\033]5522;type=wdata:mime=YQ==;!\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_ABORTED);
+    REPLIES("\033]5522;type=write:status=EINVAL:id=bad\033\\");
+    HEAD("\033]5522;type=wdata\007");
+    CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_IGNORED);
+    HEAD("\033]5522;type=write:id=abort\007");
+    CHECK(hvt_kitty_write_begin(value,id,HVT_KITTY_CLIPBOARD)==HVT_OK);
+    for (size_t n=0;n<HVT_KITTY_STREAM_WINDOW/4;++n) CHECK(feed_all(value,"\033[5n")==HVT_OK);
+    CHECK(hvt_kitty_write_abort(value,HVT_KITTY_EPERM,&progress)==HVT_RESOURCE_LIMIT && !progress);
+    CHECK(drain(value)==HVT_OK && hvt_kitty_write_abort(value,HVT_KITTY_EBUSY,&progress)==HVT_OK && progress==1);
+    REPLIES("\033]5522;type=write:status=EPERM:id=abort\033\\");
+    CHECK(hvt_kitty_write_abort(value,HVT_KITTY_EIO,&progress)==HVT_OK && !progress);
+
+    /* Detached stream borrows only immutable payload bytes. Descriptor records
+       may be retired immediately; the source terminal may then be destroyed. */
+    memset(payload,255,sizeof payload);
+    hvt_kitty_representation large[]={{{(const uint8_t *)"a",1},{payload,sizeof payload}},{{(const uint8_t *)"x",1},{NULL,0}},{{(const uint8_t *)"b",1},{binary,2}}};
+    CHECK(feed_all(value,"\033[5n")==HVT_OK);
+    HEAD("\033]5522;type=read:loc=primary:id=route;YSB4IGI=\007");
+    CHECK(hvt_kitty_stream_open(0,value,id,HVT_KITTY_PRIMARY,large,3,&stream)==HVT_VERSION_MISMATCH && !stream);
+    CHECK(hvt_kitty_stream_open(HVT_NATIVE_VERSION,value,id,HVT_KITTY_PRIMARY,large,3,&stream)==HVT_RESOURCE_LIMIT && !stream);
+    CHECK(drain(value)==HVT_OK);
+    CHECK(hvt_kitty_stream_open(HVT_NATIVE_VERSION,value,id,HVT_KITTY_CLIPBOARD,large,3,&stream)==HVT_REQUEST_MISMATCH && !stream);
+    CHECK(hvt_kitty_stream_open(HVT_NATIVE_VERSION,value,id,HVT_KITTY_PRIMARY,large,3,&stream)==HVT_OK && stream);
+    CHECK(hvt_request_head(value,&request)==HVT_OK && request.kind==HVT_REQUEST_NONE);
+    memset(large,0,sizeof large);
+    hvt_release(&value);
+    CHECK(memcmp(entry.data.bytes,binary,2)==0);
+    memset(wire,0xa5,sizeof wire);
+    remaining=99; CHECK(hvt_kitty_stream_fill(stream,wire,HVT_KITTY_STREAM_WINDOW,NULL,&remaining)==HVT_INVALID_ARGUMENT && !remaining);
+    CHECK(hvt_kitty_stream_fill(stream,wire,HVT_KITTY_STREAM_WINDOW-1,&count,&remaining)==HVT_BUFFER_TOO_SMALL && !count && !remaining && wire[0]==0xa5);
+    CHECK(hvt_kitty_stream_fill(stream,payload,HVT_KITTY_STREAM_WINDOW,&count,&remaining)==HVT_INVALID_ARGUMENT && !count && !remaining && payload[0]==255);
+#define APPEND_TEXT(text) do { const char *part=(text); const size_t n=strlen(part); CHECK(expected_len+n<=sizeof expected); memcpy(expected+expected_len,part,n); expected_len+=n; } while (0)
+    APPEND_TEXT(opened);
+    for (size_t n=0;n<16;++n) {
+        APPEND_TEXT(prefix);
+        CHECK(expected_len+5460<=sizeof expected);
+        memset(expected+expected_len,'/',5460); expected_len+=5460;
+        APPEND_TEXT("/w==\033\\");
+    }
+    APPEND_TEXT(prefix); APPEND_TEXT("/w==\033\\"); APPEND_TEXT(image); APPEND_TEXT(done);
+    do {
+        memset(wire,0xa5,sizeof wire);
+        CHECK(hvt_kitty_stream_fill(stream,wire,HVT_KITTY_STREAM_WINDOW,&count,&remaining)==HVT_OK);
+        CHECK(count && count<=HVT_KITTY_STREAM_WINDOW && count<=expected_len-offset);
+        CHECK(memcmp(wire,expected+offset,count)==0 && wire[count]==0xa5);
+        offset+=count; CHECK(remaining==expected_len-offset);
+    } while (remaining);
+    CHECK(offset==expected_len && offset>HVT_KITTY_STREAM_WINDOW);
+    CHECK(hvt_kitty_stream_fill(stream,NULL,0,&count,&remaining)==HVT_OK && !count && !remaining);
+    printf("VT C peer: typed OSC 5522 read/write, detached stream, alias lifetime, pressure and paste generation PASS\n");
+cleanup:
+    hvt_kitty_stream_release(&stream);
+    hvt_kitty_stream_release(&stream);
+    hvt_kitty_write_release(&moved);
+    hvt_kitty_write_release(&moved);
+    hvt_kitty_write_release(&second);
+    hvt_release(&value);
+#undef APPEND_TEXT
+#undef REPLIES
+#undef HEAD
+    return failed;
+}
+
 int main(void) {
-    if (program_status_proof()!=0 || functional_key_proof()!=0) return 1;
+    if (program_status_proof()!=0 || functional_key_proof()!=0 || kitty_clipboard_proof()!=0) return 1;
     int failed=0;
     hvt_terminal *value=NULL,*fresh=NULL;
     hvt_observation *source=NULL,*peer=NULL;

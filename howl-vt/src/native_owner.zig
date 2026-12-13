@@ -10,7 +10,7 @@ const source = @import("native_observation.zig");
 /// Canonical failures plus explicit boundary admission/capacity errors.
 pub const Error = Terminal.InitError || Terminal.FeedError || Terminal.ResizeError ||
     Terminal.InputError || Terminal.ReplyConsumeError || Terminal.ConsumeConsequenceError ||
-    Terminal.ClipboardReplyError || Terminal.PointerShapeReplyError ||
+    Terminal.KittyReadReplyError || Terminal.PointerShapeReplyError ||
     Terminal.ColorPreferenceReplyError || Terminal.ContainerReplyError || queries.Error ||
     error{ InvalidArgument, ResourceLimit, BufferTooSmall, StaleRequest, RequestMismatch };
 
@@ -254,6 +254,122 @@ pub fn replyClipboard(value: *Owner, id: u64, bytes: []const u8) Error!void {
     try requireRequest(value, id, .clipboard);
     if (!try state(value).terminal.replyClipboard(id, bytes)) return error.RequestMismatch;
 }
+// Identity precedes family, including the clipboard protocol distinction.
+fn requireKitty(value: *const Owner, id: u64) Error!void {
+    const head = stateConst(value).terminal.consequenceHead() orelse return error.StaleRequest;
+    if (head.id() != id) return error.StaleRequest;
+    if (head != .clipboard or head.clipboard.protocol != .kitty_5522) return error.RequestMismatch;
+}
+
+/// Inspect only the exact validated read. Decoded names borrow caller scratch.
+pub fn kittyReadInspect(value: *const Owner, id: u64, scratch: *Terminal.KittyReadScratch) Error!Terminal.KittyReadRequest {
+    try requireKitty(value, id);
+    return (try stateConst(value).terminal.inspectKittyClipboardRead(id, scratch)) orelse error.RequestMismatch;
+}
+
+/// Inspect only the exact validated write start.
+pub fn kittyWriteInspect(value: *const Owner, id: u64) Error!Terminal.KittyLocation {
+    try requireKitty(value, id);
+    return (try stateConst(value).terminal.inspectKittyClipboardWrite(id)) orelse error.RequestMismatch;
+}
+
+/// Canonical caller-selected read step; no policy or transport here.
+pub fn kittyReadReply(value: *Owner, id: u64, reply: Terminal.KittyReadReply) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.replyKittyClipboardRead(id, reply);
+}
+
+/// Canonical atomic metadata response.
+pub fn kittyReadInventory(value: *Owner, id: u64, location: Terminal.KittyLocation, names: []const []const u8) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.replyKittyClipboardInventory(id, location, names);
+}
+
+/// Canonical atomic complete payload response.
+pub fn kittyReadSnapshot(value: *Owner, id: u64, location: Terminal.KittyLocation, items: []const Terminal.KittyRepresentation) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.replyKittyClipboardPayload(id, location, items);
+}
+
+/// Caller owns the stable item array and bytes until the detached stream retires.
+pub fn kittyReadStream(value: *Owner, id: u64, location: Terminal.KittyLocation, items: []const Terminal.KittyRepresentation) Error!Terminal.KittyReadStream {
+    try requireKitty(value, id);
+    return state(value).terminal.takeKittyClipboardStream(id, location, items);
+}
+
+/// Explicit fallback refusal preserves canonical validation and wire grammar.
+pub fn kittyDecline(value: *Owner, id: u64) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.declineKittyClipboard(id);
+}
+
+/// Explicit caller-selected write start and continuation.
+pub fn kittyWriteBegin(value: *Owner, id: u64, location: Terminal.KittyLocation) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.beginKittyClipboardWrite(id, location);
+}
+/// Apply one exact continuation, preserving canonical retry semantics.
+pub fn kittyWriteStage(value: *Owner, id: u64) Error!Terminal.KittyWriteProgress {
+    try requireKitty(value, id);
+    return state(value).terminal.stageKittyClipboardWrite(id);
+}
+
+/// Copy prepared metadata, without lending mutable-terminal-owned payloads.
+pub fn kittyWritePrepared(value: *const Owner, id: u64) Error!c.hvt_kitty_write_info {
+    try requireKitty(value, id);
+    const view = try stateConst(value).terminal.inspectKittyClipboardWriteData(id);
+    return kittyWriteInfo(view);
+}
+
+/// The completed data owner is independent of the source terminal lifetime.
+pub fn kittyWriteInfo(view: Terminal.KittyWriteView) c.hvt_kitty_write_info {
+    return .{ .unique_bytes = view.bytes.len, .count = view.count(), .location = if (view.location == .clipboard) c.HVT_KITTY_CLIPBOARD else c.HVT_KITTY_PRIMARY, .reserved = @splat(0) };
+}
+/// Allocate a detached result before moving canonical completed ownership.
+pub fn kittyWriteTake(value: *Owner, id: u64, allocator: std.mem.Allocator) Error!*Terminal.KittyWriteData {
+    try requireKitty(value, id);
+    // Validate before allocating the detached owner and before the irreversible move.
+    // zig-audit: acknowledge discard
+    // reason: Only the ready/untransferred state is required; no live payload borrow escapes.
+    _ = try stateConst(value).terminal.inspectKittyClipboardWriteData(id);
+    const result = try allocator.create(Terminal.KittyWriteData);
+    errdefer allocator.destroy(result);
+    result.* = try state(value).terminal.takeKittyClipboardWrite(id);
+    return result;
+}
+/// Serialize the caller-recorded completion status once.
+pub fn kittyWriteAck(value: *Owner, id: u64, status: Terminal.KittyWriteStatus) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.acknowledgeKittyClipboardWrite(id, status);
+}
+/// Refuse a validated start without staging payload data.
+pub fn kittyWriteReject(value: *Owner, id: u64, status: Terminal.KittyWriteFailure) Error!void {
+    try requireKitty(value, id);
+    try state(value).terminal.rejectKittyClipboardWrite(id, status);
+}
+/// Discard staging while retaining any first failure blocked on replies.
+pub fn kittyWriteAbort(value: *Owner, status: Terminal.KittyWriteFailure) Error!bool {
+    return state(value).terminal.abortKittyClipboardWrite(status);
+}
+/// Retire selected staging without fabricating a reply.
+pub fn kittyWriteAbandon(value: *Owner) void {
+    state(value).terminal.abandonKittyClipboardWrite();
+}
+
+/// Mode capability and generation are canonical; the caller owns gesture authority.
+pub fn setPasteEventConsumer(value: *Owner, enabled: bool) void {
+    state(value).terminal.setPasteEventConsumer(enabled);
+}
+/// Report the exact active mode generation, independent of permission.
+pub fn pasteEventGeneration(value: *const Owner) ?u64 {
+    return stateConst(value).terminal.pasteEventGeneration();
+}
+/// Produce caller-owned notification bytes only for an active generation.
+pub fn encodeKittyPaste(value: *const Owner, generation: u64, allocator: std.mem.Allocator, location: Terminal.KittyLocation, names: []const []const u8, password: *const [32]u8) Error![]u8 {
+    if (generation == 0 or pasteEventGeneration(value) != generation) return error.ContextChanged;
+    return Terminal.encodeKittyPaste(allocator, location, names, password);
+}
+
 /// Supplies only one matching pointer query; canonical limits and rollback remain authoritative.
 pub fn replyPointerShape(value: *Owner, id: u64, bytes: []const u8) Error!void {
     try replyBytes(bytes);
