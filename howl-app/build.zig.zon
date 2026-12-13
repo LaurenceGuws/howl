@@ -6,7 +6,7 @@
     .dependencies = .{
         .howl_pty = .{ .path = "../howl-pty" },
         .howl_vt = .{ .path = "../howl-vt" },
-        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#2662502b3518878472008f49a816089a1c5dbb4f", .hash = "wattle-0.1.0-LJ0dhJoorwEpUqpY24PWIgRcjIfE3Bg6q-Yz-hFDqBto" },
+        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#d82089f4c24dfec1dc7d08555b01e9bb7563ce74", .hash = "wattle-0.1.0-LJ0dhJ8xrwEyHxh45vKNX2P2b2zPuy0jiFs8-7qTqFgG" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "install.sh", "test_install.py", "README.md", ".zig-audit.json" },
 }
