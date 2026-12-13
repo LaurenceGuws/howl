@@ -43286,6 +43286,7 @@ reconciliation:
     - howl-vt/src/terminal.zig:pasteEventGeneration
     - howl-vt/src/clipboard.zig:encodePaste
     - howl-app/src/main.zig:pasteEvent
+    - howl-app/src/main.zig:reportClipboardTransfer
     - howl-app/src/clipboard_ui.zig:clipboardSuperseded
     - howl-app/src/terminal.zig:apply
     - howl-app/src/clipboard_broker.zig:matchReadGrant
@@ -43305,6 +43306,9 @@ reconciliation:
     - file: howl-app/src/terminal.zig
       test: Kitty paste event retries atomically behind replies and excludes bracketed paste
       relation: protocol-family
+    - file: howl-app/src/main.zig
+      test: clipboard transfer refusals use the bounded window notice
+      relation: protocol-family
     verified_subset: Private KWin with a raw PTY child verified detection, save and restore, RIS, both
       gestures, binary and 1 MiB reads, no payload from listing, empty inventory, ordinary and bracketed
       fallback. Replay, missing name, wrong selection, altered password, focus round trip, replacement,
@@ -43316,6 +43320,9 @@ reconciliation:
       at 4096 bytes and a separate 4083-byte name plus an 11-byte name with a 1 MiB payload. Excess offers
       at 257 names or 4097 bytes produced EBUSY on query, MimeLimit on gesture, no partial event and no sends.
       Valid replacement recovered. A one-byte payload overflow yielded only EBUSY before the following DSR.
+      With stderr deliberately full, a 257-name offer on either selection previously blocked normal input
+      after an oversized mode-5522 paste gesture. The bounded notice path now refuses the gesture without
+      a partial event or provider send, and the next ordinary key reaches the child while stderr remains full.
     boundary: Synthetic Wayland peers and deterministic worker tests. No persistent credentials or C API change.
     not_full_because: Bounded inventories and payloads. No exhaustive multiplexer, backend or overload matrix.
   applies_to:

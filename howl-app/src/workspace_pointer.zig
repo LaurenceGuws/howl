@@ -268,7 +268,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                     selectionEdge(self);
                     self.selection_tick = self.now;
                 } else if (button == .middle and p.finder == null and self.pointerLocation(p, x, y, false) != null) {
-                    try self.pastePrimarySelection(p);
+                    self.pastePrimarySelection(p);
                 }
                 return;
             };

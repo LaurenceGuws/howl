@@ -786,6 +786,30 @@ pub const App = struct {
         self.setNotice(if (std.mem.eql(u8, @errorName(failure), "InvalidFontFaces")) "Font styles need matching terminal metrics" else @errorName(failure));
     }
 
+    // Expected clipboard and drop refusals must not block the reactor
+    // on stderr. Keep unexpected transport and invariant errors visible.
+    // zig-audit: acknowledge anyerror
+    // reason: Classify only explicit transfer refusals from the composed owners.
+    fn reportClipboardTransfer(self: *App, failure: anyerror) void {
+        switch (failure) {
+            error.ClipboardEmpty => self.setNotice("Clipboard is empty"),
+            error.ClipboardTextUnavailable, error.MimeUnavailable => self.setNotice("Clipboard format is unavailable"),
+            error.ClipboardUnavailable, error.PrimarySelectionUnavailable => self.setNotice("Selection is unavailable"),
+            error.ClipboardSuperseded, error.StaleOffer => self.setNotice("Paste cancelled because the selection changed"),
+            error.NotFocused, error.StaleDataTrigger, error.NoClipboardDestination, error.PaneUnavailable, error.TerminalStopped => self.setNotice("Paste destination or approval is no longer available"),
+            error.Timeout => self.setNotice("Clipboard transfer timed out"),
+            error.LimitExceeded, error.DropLimit => self.setNotice("Clipboard transfer is too large to paste"),
+            error.MimeLimit => self.setNotice("Clipboard offers too many or oversized formats"),
+            error.InvalidClipboardText => self.setNotice("Paste requires valid UTF-8 text without NUL bytes"),
+            error.InvalidDrop => self.setNotice("Drop requires valid nonempty text or local file URLs"),
+            error.StaleDrag, error.StaleDrop => self.setNotice("Drop is no longer available"),
+            error.ReadLimit, error.ReadBudget, error.InputQueueFull => self.setNotice("Clipboard transfer is busy"),
+            error.TextLimit => self.setNotice("Paste exceeds the field capacity"),
+            error.InvalidText => self.setNotice("Paste is not valid for this field"),
+            else => self.report(failure),
+        }
+    }
+
     /// Dispatch the exact common command registry target.
     pub fn dispatch(self: *App, action: bindings_module.Target) !void {
         if (self.chooser != null) return error.FontChooserActive;
@@ -810,7 +834,7 @@ pub const App = struct {
                 .open_settings => try settings_input.toggleSettings(self),
                 else => return error.OverlayUnavailable,
             },
-            .paste_clipboard => try self.beginClipboardPaste(),
+            .paste_clipboard => self.beginClipboardPaste(),
             .copy_selection => {
                 const bytes = try (try self.pane().requireOwner()).copySelection(allocator, selection_clipboard.copy_limit);
                 defer allocator.free(bytes);
@@ -993,22 +1017,24 @@ pub const App = struct {
     }
 
     /// Read only the primary channel into the actual clicked terminal pane.
-    pub fn pastePrimarySelection(self: *App, p: *Pane) !void {
-        const primary = if (self.primary) |*value| value else return error.PrimarySelectionUnavailable;
+    pub fn pastePrimarySelection(self: *App, p: *Pane) void {
+        const primary = if (self.primary) |*value| value else return self.reportClipboardTransfer(error.PrimarySelectionUnavailable);
         if (self.pane() != p or self.overlay() or clipboard_ui.prompt(self) != null) return;
-        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+        const destination = self.clipboardDestination() orelse return self.reportClipboardTransfer(error.NoClipboardDestination);
         if (destination.field) return;
         self.cancelClipboardRead();
-        if (!try self.pasteEvent(destination, .primary)) try primary.begin(destination, self.now);
+        if (self.pasteEvent(destination, .primary) catch |failure| return self.reportClipboardTransfer(failure)) return;
+        primary.begin(destination, self.now) catch |failure| self.reportClipboardTransfer(failure);
     }
 
-    fn beginClipboardPaste(self: *App) !void {
-        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+    fn beginClipboardPaste(self: *App) void {
+        const clipboard = if (self.clipboard) |*value| value else return self.reportClipboardTransfer(error.ClipboardUnavailable);
         self.cancelClipboardRead();
         // Retire composed ink before capturing the committed destination.
         if (self.overlay()) self.localFieldChange();
-        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
-        if (!try self.pasteEvent(destination, .clipboard)) try clipboard.begin(destination, self.now);
+        const destination = self.clipboardDestination() orelse return self.reportClipboardTransfer(error.NoClipboardDestination);
+        if (self.pasteEvent(destination, .clipboard) catch |failure| return self.reportClipboardTransfer(failure)) return;
+        clipboard.begin(destination, self.now) catch |failure| self.reportClipboardTransfer(failure);
     }
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
@@ -1028,7 +1054,7 @@ pub const App = struct {
                 if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
             }
         }
-        if (self.clipboard) |*clipboard| self.dropTurn(clipboard) catch |failure| self.report(failure);
+        if (self.clipboard) |*clipboard| self.dropTurn(clipboard) catch |failure| self.reportClipboardTransfer(failure);
         // Distinct leases and pipe interests, singular complete-paste
         // admission. Failure or absence of one channel cannot service
         // the other channel's payload or prevent its outgoing progress.
@@ -1038,24 +1064,15 @@ pub const App = struct {
                 if (!channel.readingDrop()) {
                     const destination = self.clipboardDestination();
                     const completed = channel.readTurn(destination, self.now) catch |failure| blk: {
-                        // A provider can end a paste while stderr is full.
-                        // Keep expected refusals on the window's notice path.
-                        switch (failure) {
-                            error.ClipboardSuperseded => self.setNotice("Paste cancelled because the selection changed"),
-                            error.Timeout => self.setNotice("Paste timed out"),
-                            error.LimitExceeded => self.setNotice("Text is too large to paste"),
-                            error.MimeLimit => self.setNotice("Clipboard offers too many or oversized formats"),
-                            error.InvalidClipboardText => self.setNotice("Paste requires valid UTF-8 text without NUL bytes"),
-                            else => self.report(failure),
-                        }
+                        self.reportClipboardTransfer(failure);
                         break :blk null;
                     };
                     if (completed) |value| {
                         defer value.deinit();
                         if (destination.?.field) {
                             // Complete payload, not a manufactured physical key.
-                            self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.report(failure);
-                        } else self.pane().submit(.{ .selection_paste = .{ .bytes = value.bytes() } }) catch |failure| self.report(failure);
+                            self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.reportClipboardTransfer(failure);
+                        } else self.pane().submit(.{ .selection_paste = .{ .bytes = value.bytes() } }) catch |failure| self.reportClipboardTransfer(failure);
                         self.window.invalidate();
                     }
                 }
@@ -1129,7 +1146,7 @@ pub const App = struct {
                 return .ignored;
             },
             .paste => {
-                try self.beginClipboardPaste();
+                self.beginClipboardPaste();
                 return .ignored;
             },
             .ignored => if (bytes) |text_bytes| {
@@ -2767,6 +2784,35 @@ test "rename and preedit retire with the exact tab while notices expire once" {
     try std.testing.expectEqualStrings("ready", app.notice[0..app.notice_len]);
     app.expireNotice(5017);
     try std.testing.expectEqual(@as(usize, 0), app.notice_len);
+}
+
+test "clipboard transfer refusals use the bounded window notice" {
+    var cfg = config.Config.defaults(std.testing.allocator);
+    defer cfg.deinit();
+    var display: W.Display = undefined;
+    var window: W.Surface = undefined;
+    var app = try testApp(&display, &window, &cfg);
+    const refusals = .{
+        .{ error.ClipboardEmpty, "Clipboard is empty" },
+        .{ error.ClipboardTextUnavailable, "Clipboard format is unavailable" },
+        .{ error.ClipboardSuperseded, "Paste cancelled because the selection changed" },
+        .{ error.Timeout, "Clipboard transfer timed out" },
+        .{ error.LimitExceeded, "Clipboard transfer is too large to paste" },
+        .{ error.MimeLimit, "Clipboard offers too many or oversized formats" },
+        .{ error.InvalidClipboardText, "Paste requires valid UTF-8 text without NUL bytes" },
+        .{ error.InvalidDrop, "Drop requires valid nonempty text or local file URLs" },
+        .{ error.StaleDrop, "Drop is no longer available" },
+        .{ error.InputQueueFull, "Clipboard transfer is busy" },
+        .{ error.TextLimit, "Paste exceeds the field capacity" },
+        .{ error.InvalidText, "Paste is not valid for this field" },
+    };
+    app.now = 17 * ms;
+    inline for (refusals) |entry| {
+        app.reportClipboardTransfer(entry[0]);
+        try std.testing.expectEqualStrings(entry[1], app.notice[0..app.notice_len]);
+        app.expireNotice(5017);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_len);
+    }
 }
 
 test "clipboard worker preserves ordered replies and revokes consent on focus loss" {

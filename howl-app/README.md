@@ -439,9 +439,10 @@ selection/focus and local destination identity; new edits or input-owner
 retirement cancel a pending paste. Field copy/cut/paste shares checked
 editor policy; terminal paste uses canonical VT framing. Non-text,
 malformed UTF-8, embedded NUL and excess bytes refuse without partial
-delivery. Expected failures during an admitted ordinary paste (selection
-replacement, timeout, payload or MIME inventory limits and invalid text)
-use a bounded visible notice without synchronous stderr output. The Kitty
+delivery. Expected paste admission, transfer, field and copy-drop refusals
+use the same bounded visible notice path without synchronous stderr output.
+Refusal never authorizes a partial payload or a drop finish. Unexpected
+transport and invariant failures retain diagnostic reporting. The Kitty
 clipboard broker owns consent requests. Wattle arms a successfully submitted
 prompt after its frame callback and earlier input drain. A matching
 fresh press/release authorizes only that broker ticket; publication uses
@@ -473,7 +474,7 @@ A focused terminal can request up to 256 distinct formats from either
 the clipboard or primary selection with OSC 5522. Listings and requests
 share a 4096-byte budget including one separator per name. A request
 can use the complete advertised name. If the offer exceeds either limit,
-a paste gesture reports MimeLimit and sends no partial notification.
+a paste gesture refuses with a format-limit notice and sends no partial notification.
 Allow once covers the displayed format count for that exact request and
 offer. With a nonempty name and password, a live offer and room for a
 separate button, the user can choose **Allow same request for 30s**.
