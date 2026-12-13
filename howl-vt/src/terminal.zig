@@ -13336,7 +13336,7 @@ test "ordinary ASCII spans remain exact through TUI edits and skipped ring revol
                         for (span.start..span.end) |col| {
                             const cell = cells[physical * screen.cols + col];
                             var expected = Screen.default_cell;
-                            expected.codepoint = cell.codepoint;
+                            if (!span.erased) expected.codepoint = cell.codepoint;
                             expected.attrs = span.attrs;
                             try std.testing.expectEqualDeep(expected, cell);
                         }

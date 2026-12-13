@@ -8,6 +8,8 @@ const AsciiSpan = struct {
     start: u16 = 0,
     end: u16 = 0,
     attrs: cell_values.CellAttrs = cell_values.default_attrs,
+    // While the span is valid, every codepoint is known to be zero.
+    erased: bool = false,
 };
 // Known ordinary cells with one exact BG source; end == 0 is unknown.
 // This proves ordinary occupancy as well as color, so styled writes can reuse it.
@@ -54,6 +56,11 @@ const RowMetadata = struct {
     ascii: AsciiSpan = .{},
     ordinary: OrdinarySpan = .{},
     background: BackgroundSpan = .{},
+
+    fn rememberErase(self: *RowMetadata, first: u16, after: u16, attrs: cell_values.CellAttrs) void {
+        self.ascii = .{ .start = first, .end = after, .attrs = attrs, .erased = true };
+        self.background.write(first, after, Screen.backgroundSource(&attrs));
+    }
 };
 // A bank-local negative proof over the write rendition and live cells.
 // History admission and reflow explicitly reopen it; no cell carries cache data.
@@ -458,7 +465,7 @@ pub const Screen = struct {
         errdefer if (row_flags) |buf| allocator.free(buf);
         const row_metadata = try allocator.alloc(RowMetadata, rows);
         errdefer allocator.free(row_metadata);
-        for (row_metadata, 1..) |*metadata, value| metadata.* = .{ .generation = value, .background_generation = value, .ascii = .{ .end = cols }, .ordinary = .{ .end = cols }, .background = BackgroundSpan.blank(cols) };
+        for (row_metadata, 1..) |*metadata, value| metadata.* = .{ .generation = value, .background_generation = value, .ascii = .{ .end = cols, .erased = true }, .ordinary = .{ .end = cols }, .background = BackgroundSpan.blank(cols) };
         var tab_stops = try tab_stops_mod.State.init(allocator, cols);
         errdefer tab_stops.deinit(allocator);
         var result = initBase(
@@ -1860,11 +1867,11 @@ pub const Screen = struct {
         if (self.rows == 0 or self.cols == 0) return changed;
         switch (mode) {
             .cursor_to_end => {
-                changed = self.clearDisplayRowRange(
-                    protected,
+                changed = self.eraseRowRange(
                     self.cursor.row,
                     self.cursor.col,
                     self.lineColumnCount(self.cursor.row),
+                    protected,
                 ) or changed;
                 if (self.cursor.col < self.lineColumnCount(self.cursor.row)) {
                     changed = self.clearRowContinuation(self.cursor.row) or changed;
@@ -1879,7 +1886,7 @@ pub const Screen = struct {
                 while (row < self.cursor.row) : (row += 1) {
                     changed = self.eraseFullDisplayRow(row, protected) or changed;
                 }
-                changed = self.clearDisplayRowRange(protected, self.cursor.row, 0, self.cursor.col + 1) or changed;
+                changed = self.eraseRowRange(self.cursor.row, 0, self.cursor.col + 1, protected) or changed;
             },
             .all => {
                 var row: u16 = 0;
@@ -1892,12 +1899,8 @@ pub const Screen = struct {
         return changed;
     }
 
-    fn clearDisplayRowRange(self: *Screen, protected: bool, row: u16, start_col: u16, end_col_exclusive: u16) bool {
-        return self.eraseRowRange(row, start_col, end_col_exclusive, protected);
-    }
-
     fn eraseFullDisplayRow(self: *Screen, row: u16, protected: bool) bool {
-        var changed = self.clearDisplayRowRange(protected, row, 0, self.lineColumnCount(row));
+        var changed = self.eraseRowRange(row, 0, self.lineColumnCount(row), protected);
         changed = self.clearRowContinuation(row) or changed;
         if (self.lineGeometry(row) != .single_width) {
             self.resetLineGeometry(row);
@@ -2894,6 +2897,7 @@ pub const Screen = struct {
                 // reason: Row mutation identities are non-wrapping; this bounded batch reserves exactly one per accepted scalar.
                 @panic("row mutation identity exhausted");
             generations[physical_row].generation = next - 1;
+            generations[physical_row].ascii.erased = false;
             self.next_row_generation = next;
         }
         self.rememberUnicodeOrigin(self.cursor.row, after - 1);
@@ -4085,7 +4089,7 @@ pub const Screen = struct {
                 row.background_generation = row.generation;
                 if (clear_cols != 0) row.background.writeUncovered(0, clear_cols, 0);
             }
-            row.ascii = .{ .end = clear_cols };
+            row.ascii = .{ .end = clear_cols, .erased = true };
             row.ordinary = .{ .end = clear_cols };
         }
         if (history_dropped and self.nonsemantic_clusters_possible) self.clearEvictedLiveFragments();
@@ -5036,12 +5040,7 @@ pub const Screen = struct {
             erase_cell,
         );
         self.markRowChangedRetainingBackground(row, !background_unchanged);
-        if (self.row_metadata) |metadata| {
-            if (self.rowWrapIndex(row)) |physical| {
-                metadata[physical].background.write(start_col, end_col_exclusive, source);
-                metadata[physical].ascii = .{ .start = start_col, .end = end_col_exclusive, .attrs = erase_cell.attrs };
-            }
-        }
+        self.row_metadata.?[self.rowWrapIndex(row).?].rememberErase(start_col, end_col_exclusive, erase_cell.attrs);
     }
 
     // Clear one structural-edit range and its row state, reporting only observable mutation.
@@ -5075,28 +5074,48 @@ pub const Screen = struct {
         selective: bool,
     ) bool {
         const cells = self.cells orelse return false;
-        const start = self.rowStart(row);
+        if (start_col >= end_col_exclusive) return false;
+        const physical = self.rowWrapIndex(row).?;
+        const start = @as(u32, physical) * self.cols;
+        const metadata = &self.row_metadata.?[physical];
         const erase_cell = self.eraseCell();
         const source = backgroundSource(&erase_cell.attrs);
-        const background_unchanged = self.backgroundSpanCovers(row, start_col, end_col_exclusive, source);
+        const background_unchanged = metadata.background.covers(start_col, end_col_exclusive, source);
         var changed = false;
         var ordinary_erased = true;
-        var col = start_col;
-        while (col < end_col_exclusive) : (col += 1) {
-            const cell = &cells[@intCast(start + @as(u32, col))];
-            if (cell.attrs.protected == .iso or (selective and cell.attrs.protected == .dec)) {
-                ordinary_erased = false;
-                continue;
+        const span = &metadata.ascii;
+        if (span.start <= start_col and end_col_exclusive <= span.end and span.attrs.protected == .none) {
+            const range = cells[start + start_col .. start + end_col_exclusive];
+            if (!cell_values.attrsEqual(&span.attrs, &erase_cell.attrs)) {
+                // Every cell differs, with no cluster or scalar tail to retire.
+                @memset(range, erase_cell);
+                changed = true;
+            } else {
+                if (span.erased) return false;
+                for (range) |*cell| {
+                    if (cell.codepoint == 0) continue;
+                    cell.codepoint = 0;
+                    changed = true;
+                }
             }
-            if (cell.width != 1 or cell.height != 1 or cell.x != 0 or cell.y != 0) {
-                ordinary_erased = false;
-                changed = self.clearClusterAt(row, col, false) or changed;
-                continue;
+        } else {
+            var col = start_col;
+            while (col < end_col_exclusive) : (col += 1) {
+                const cell = &cells[@intCast(start + @as(u32, col))];
+                if (cell.attrs.protected == .iso or (selective and cell.attrs.protected == .dec)) {
+                    ordinary_erased = false;
+                    continue;
+                }
+                if (cell.width != 1 or cell.height != 1 or cell.x != 0 or cell.y != 0) {
+                    ordinary_erased = false;
+                    changed = self.clearClusterAt(row, col, false) or changed;
+                    continue;
+                }
+                if (@call(.always_inline, cell_values.cellsEqual, .{ cell, &erase_cell })) continue;
+                clearAcceptedTail(&self.scalars.?, start + col, cell.combining_len);
+                cell.* = erase_cell;
+                changed = true;
             }
-            if (cell_values.cellsEqual(cell, &erase_cell)) continue;
-            clearAcceptedTail(&self.scalars.?, start + col, cell.combining_len);
-            cell.* = erase_cell;
-            changed = true;
         }
         if (changed) {
             self.forgetRowScanEnd(row);
@@ -5105,14 +5124,7 @@ pub const Screen = struct {
             else
                 self.markRowChangedWithBackground(row, !background_unchanged);
         }
-        if (ordinary_erased and start_col < end_col_exclusive) {
-            if (self.row_metadata) |metadata| {
-                if (self.rowWrapIndex(row)) |physical| {
-                    metadata[physical].ascii = .{ .start = start_col, .end = end_col_exclusive, .attrs = erase_cell.attrs };
-                    metadata[physical].background.write(start_col, end_col_exclusive, source);
-                }
-            }
-        }
+        if (ordinary_erased) metadata.rememberErase(start_col, end_col_exclusive, erase_cell.attrs);
         return changed;
     }
 
@@ -10070,4 +10082,45 @@ test "RIS drops the evicted wrapped prefix and retained history before new outpu
     const new_text = try copyOpenOutputLine(std.testing.allocator, &screen, 64);
     defer std.testing.allocator.free(new_text);
     try std.testing.expectEqualStrings("X", new_text);
+}
+
+test "erase distinguishes written and erased spans across rotation, protection and attributes" {
+    const cols = 8;
+    for ([_]u16{ 0, 4 }) |history| {
+        var screen = try Screen.initWithCellsAndHistory(std.testing.allocator, 3, cols, history);
+        defer screen.deinit(std.testing.allocator);
+        for ([_]ScreenProtection{ .none, .dec, .iso }) |protection| {
+            for ([_]bool{ false, true }) |selective| {
+                for ([_]bool{ false, true }) |restyle| {
+                    for (0..cols) |first| for (first + 1..cols + 1) |after| {
+                        screen.scrollUp();
+                        screen.cursor.setPositionByClient(2, 0);
+                        screen.wrap_pending = false;
+                        screen.current_attrs = cell_values.default_attrs;
+                        screen.current_attrs.protected = protection;
+                        try std.testing.expectEqual(cols, screen.writePlainAsciiPrefix("ABCDEFGH"));
+                        const written = screen.current_attrs;
+                        screen.current_attrs.bold = restyle;
+                        screen.current_attrs.link_id = if (restyle) 42 else 0;
+                        const before = screen.next_row_generation;
+                        const background = screen.rowBackgroundGeneration(2);
+                        const allowed = protection == .none or (protection == .dec and !selective);
+                        try std.testing.expectEqual(allowed, screen.eraseRowRange(2, @intCast(first), @intCast(after), selective));
+                        try std.testing.expect(!screen.eraseRowRange(2, @intCast(first), @intCast(after), selective));
+                        try std.testing.expectEqual(before + @as(u64, @intFromBool(allowed)), screen.next_row_generation);
+                        try std.testing.expectEqual(background, screen.rowBackgroundGeneration(2));
+                        for (0..cols) |col| {
+                            var expected: Screen.Cell = .{ .codepoint = @intCast('A' + col), .attrs = written };
+                            if (allowed and first <= col and col < after) {
+                                expected = cell_values.blank;
+                                expected.attrs.bold = restyle;
+                                expected.attrs.link_id = if (restyle) 42 else 0;
+                            }
+                            try std.testing.expectEqualDeep(expected, screen.cellInfoAt(2, @intCast(col)));
+                        }
+                    };
+                }
+            }
+        }
+    }
 }
