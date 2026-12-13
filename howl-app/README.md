@@ -455,6 +455,14 @@ Each approved Kitty write can carry up to 64 MiB of unique payload. Each selecti
 up to 128 MiB across four sources so a full replacement can coexist
 with the previous offer. It allocates on demand. VT staging has its own
 64 MiB bound. Source or byte contention returns EBUSY. DONE acknowledges local queue admission.
+
+Each selection can serve four outgoing transfers at once. An extra reader gets EOF.
+Replacing or clearing an offer leaves admitted readers on their original bytes.
+A reader that closes or exceeds the one-second idle or five-second total deadline
+releases its own slot. A timed-out reader can still drain bytes already in its pipe.
+Howl skips synchronous warnings for these outcomes so a full stderr cannot hold up
+other transfers when a reader goes away.
+
 Local text copy still caps each offer at 1 MiB. Focused period-only
 queries copy MIME names from the requested selection without fetching
 payloads. Oversized inventories return EBUSY without granting authority.

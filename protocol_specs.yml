@@ -42984,11 +42984,19 @@ reconciliation:
       in a 4096-byte inventory. Direct, alias and later-entry overflows returned EINVAL before DSR, as did
       4097 metadata bytes. A 257th name returned EFBIG. Both previous selections stayed readable after
       every refusal. A fresh write replaced each on the original connection.
+      A private KWin data-control reader on each selection verified that a pending 3145745-byte send preserved
+      its original bytes through replacement, approved clear or external withdrawal while a sibling closed.
+      Fresh reads followed the current offer. Four blocked pipes per selection left the fifth at immediate EOF.
+      Across 32 rounds, 192 reader cancellations and 128 complete reads returned descriptors to baseline.
+      An idle reader expired after one second while its sibling completed. A trickling reader received only
+      the correct prefix before the five-second total deadline. With stderr full, reader closure and timeout
+      still allowed the other selection to progress. Wattle 9f59636 also exercises stale send identities
+      during slot reuse and exact retained-byte accounting after cancellation.
     boundary: Each selection has four sources sharing 128 MiB of retained payload allocated on demand. This permits capture
       before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
       maps to EBUSY. DONE still guarantees only local acceptance.
-    not_full_because: The live cases do not exhaust simultaneous slow receivers, allocation failure, transfer cancellation,
-      metadata combinations or backend combinations.
+    not_full_because: The tested schedules do not exhaust cancellation races, allocation failures,
+      metadata combinations or compositor and backend combinations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

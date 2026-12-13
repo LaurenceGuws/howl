@@ -425,6 +425,10 @@ fn Selection(comptime primary: bool) type {
                 // zig-audit: acknowledge discard
                 // reason: The Platform owner records exact job retirement, not peer receipt.
                 _ = self.owner.stepSend(interest.id, now, try ready(interest.poll)) catch |failure| {
+                    // The peer may stop reading at any time. Platform has
+                    // retired this send. Synchronous logging here can block
+                    // every other pipe on a full stderr.
+                    if (failure == error.PeerClosed or failure == error.Timeout) continue;
                     std.log.warn("Howl clipboard send: {s}", .{@errorName(failure)});
                     continue;
                 };
