@@ -4876,6 +4876,34 @@ test "Kitty malformed write releases transaction and ignores stale continuations
     }
 }
 
+test "Kitty write accepts independently padded packets and binds repeated locations to the start" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    try feed(&terminal, "\x1b]5522;type=write:loc=primary:id=x\x07");
+    try terminal.beginKittyClipboardWrite(terminal.consequenceHead().?.id(), .primary);
+    for ([_][]const u8{
+        "\x1b]5522;type=wdata:loc=primary:mime=YQ==;AA==\x07",
+        "\x1b]5522;mime=YQ==:type=wdata:loc=primary;Af8=\x07",
+        "\x1b]5522;loc=primary:type=walias:mime=YQ==;Yg==\x07",
+        "\x1b]5522;type=wdata:id=x:mime=YQ==;A\x07",
+        "\x1b]5522;type=wdata:mime=YQ==;g==\x07",
+    }) |packet| {
+        try feed(&terminal, packet);
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+    }
+    try feed(&terminal, "\x1b]5522;type=wdata:loc=primary\x07");
+    const end = terminal.consequenceHead().?.id();
+    try std.testing.expectEqual(Terminal.KittyWriteProgress.ready, try terminal.stageKittyClipboardWrite(end));
+    var completed = try terminal.takeKittyClipboardWrite(end);
+    defer completed.deinit();
+    const view = completed.view();
+    try std.testing.expectEqual(Terminal.KittyLocation.primary, view.location);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 255, 2 }, view.get("a").?);
+    try std.testing.expectEqual(view.get("a").?.ptr, view.get("b").?.ptr);
+    try terminal.acknowledgeKittyClipboardWrite(end, .DONE);
+    try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=x\x1b\\", terminal.replyBytes());
+}
+
 test "Kitty write concatenation accepts every split of a padded binary value" {
     const sample = "AAEC/w==";
     for (1..sample.len) |split| {
@@ -4915,6 +4943,11 @@ test "Kitty write aborts incomplete groups alias conflicts and cancelled or over
         .{ .prior = alias_b, .bad = alias_a },
         .{ .prior = alias_b, .bad = data_b },
         .{ .prior = data_a ++ data_b, .bad = alias_b },
+        .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:loc=primary:mime=YQ==;Qg==\x07" },
+        .{ .prior = data_a, .bad = "\x1b]5522;type=walias:loc=primary:mime=YQ==;Yg==\x07" },
+        .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:loc=primary\x07" },
+        .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:mime=YQ==;Qg==Q\x07" },
+        .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:mime=YQ==;Qh==\x07" },
         .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:id=other:mime=YQ==;QQ==\x07" },
         .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:mime=YQ==;AAAA\x18" },
         .{ .prior = data_a, .bad = "\x1b]5522;type=wdata:mime=YQ==;AAAA\x1a" },

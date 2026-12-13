@@ -1789,3 +1789,14 @@ the existing deliberate security choices: no persisted passwords, no
 reusable write authority, exact one-use paste credentials and scoped
 short-lived read consent. Qualify source requirements individually before
 promoting assessment status. Installation remains separately admitted.
+
+## OSC 5522 write packet boundaries (13 December 2026)
+
+> Accept both encodings at packet boundaries, with strict validation inside every packet
+
+Kitty documents a concatenated Base64 stream per MIME type. Its clipboard
+kitten also sends independently padded chunks of up to 4096 decoded bytes.
+Accept both through the same VT writer. Carry incomplete quartets across
+packets. A padded quartet may end a packet, never precede more data in
+that packet. Preserve the existing MIME order, size limits and atomic
+failure semantics.

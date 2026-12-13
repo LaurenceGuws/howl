@@ -531,7 +531,7 @@ static int kitty_clipboard_proof(void) {
     CHECK(hvt_kitty_write_begin(value,id,HVT_KITTY_PRIMARY)==HVT_OK);
     HEAD("\033]5522;type=walias:mime=YQ==;Yg==\007");
     CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
-    HEAD("\033]5522;type=wdata:mime=YQ==;AP\007");
+    HEAD("\033]5522;type=wdata:loc=primary:mime=YQ==;AP\007");
     CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);
     HEAD("\033]5522;type=wdata:mime=YQ==;8=\007");
     CHECK(hvt_kitty_write_stage(value,id,&progress)==HVT_OK && progress==HVT_KITTY_STAGED);

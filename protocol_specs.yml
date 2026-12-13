@@ -42538,7 +42538,7 @@ reconciliation:
     proofs; no clipboard permission or full exchange claim.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: Selected OSC5522 exact transport, host refusal and unsupported-mode detection
     intent: target
     status: PARTIAL
@@ -42575,7 +42575,8 @@ reconciliation:
       verifies default unsupported mode and exact typed refusal through the canonical owner.
     boundary: Covers fallback refusal and detection. The selected host handles writes to both selections, focused inventory
       and approved payload requests under separate decisions.
-    not_full_because: This assessment covers the fallback only. See kitty-clipboard-paste-events for the selected host.
+    not_full_because: The fallback tests sample malformed fields and framing. They do not exhaust duplicate
+      metadata, control-byte splits and maximum routed refusal under combined allocation and reply pressure.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42669,7 +42670,8 @@ reconciliation:
     boundary: The stream caller supplies data and permission and must service the pending read before later
       reply-generating input. The host uses separate admission policies for kitty-clipboard-focused-native-inventory
       and kitty-clipboard-focused-payload-read.
-    not_full_because: Remaining complete framing, invalid-input and allocator combination qualification is open.
+    not_full_because: Not every routing length and MIME transition has been crossed with packet splits,
+      invalid input, reply pressure and allocation failure at each response step.
       Paste gestures and desktop consent are independently assessed, not caller-stream obligations.
   applies_to:
     clauses:
@@ -42693,7 +42695,9 @@ reconciliation:
       group completion before switch/end. Enforce64MiB unique decoded payload,256 distinct names,4096 bytes/name and <=4096
       decoded bytes per packet. Alias names reference direct byte ranges, can reserve forward targets, reject unresolved
       targets, conflicting names or chains/cycles; identical alias repetition idempotent. Optional continuation id must
-      exactly match original raw id; reply sanitizes original start identity. Exact no-mime/no-data wdata marks prepared
+      exactly match original raw id. A single loc=primary on a continuation is valid only for an approved primary
+      start. Preserve split quartets across packets and allow a new encoded chunk after padding at a packet boundary.
+      Reject data after padding inside a packet. Reply sanitizes original start identity. No-mime/no-data wdata marks prepared
       result. Keep the final FIFO head while the caller takes the prepared allocation once and then acknowledges
       the provider outcome under kitty-clipboard-host-write-broker. Invalid, cancelled or overflowing recognized input
       and allocation failure abort staging. Error admission retry retains route and status. Stale continuations cannot
@@ -42705,11 +42709,15 @@ reconciliation:
   reason: Author specifies concatenated padded Base64 per MIME, sequential groups, aliases to original data, no-data final
     packet, DONE only on success and minimum64MB acceptance. Use shared response/FIFO and one bounded transient decoded
     owner, hand completed data to caller without copying or performing host I/O. Local stricter alias/metadata and routing
-    rules, conservative cancellation on captured OSC loss/feed failure, and 64MiB cap are explicit scope choices rather
-    than complete author implementation parity.
+    rules, conservative cancellation on captured OSC loss/feed failure, and 64MiB cap remain explicit choices.
+    The pinned kitten writer and installed kitten 0.51.1 encode 4096-byte blocks independently and repeat
+    loc=primary on data, alias and final packets. Captain accepted both Base64 forms at packet boundaries
+    on 2026-12-13. The approved destination remains fixed. This extends the documented concatenation rule.
   evidence_basis: Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 docs/clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9
     lines12-45,104-173,194-198,242-252; kitty/clipboard.py262-367,384-477,521-565. Compile-negative new caller API baseline,
-    deterministic wire and actual decoded-owner 64MiB capacity tests. No actual clipboard access.
+    deterministic wire and actual decoded-owner 64MiB capacity tests. The original proofs used no desktop.
+    See also kittens/clipboard/write.go make_metadata and write_chunk at the same pin and a private PTY
+    capture of kitten 0.51.1 for 4096, 4096 and 1 byte with both destinations.
   implementation_policy: targeted
   implementation_assessment:
     as_of: '2026-12-13'
@@ -42753,13 +42761,21 @@ reconciliation:
     - file: howl-vt/test/native_owner.zig
       test: native Kitty moved write allocation failure retains prepared ownership and aliases outlive source
       relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty write accepts independently padded packets and binds repeated locations to the start
+      relation: protocol-family
+    - file: howl-vt/src/clipboard.zig
+      test: Kitty primary continuations reject duplicate and invalid locations
+      relation: protocol-family
     verified_subset: Caller-selected primary/clipboard start, forward aliases share exact bytes, split binary Base64, exact
       final acceptance and DONE retry, malformed/incomplete/alias/cancellation/overflow abort, stale suppression, actual64MiB
       direct owner acceptance and plus-one rejection,256-name capacity, allocation and reply-pressure error recovery, reset
       revocation and independent completed ownership. The C peer verifies forward aliases, split padded Base64,
       prepared metadata, once-only move, exact alias pointer identity, DONE refusal before move, retry after reply
       pressure, abort first failure, reject/abandon and retired source. Injected detached-owner allocation failure
-      preserves the prepared result, head and revisions.
+      preserves the prepared result, head and revisions. Independent 4096-byte padded chunks reach 64 MiB.
+      Mixed packet boundaries preserve binary data and alias identity. Repeated primary metadata is checked
+      against the start. Duplicate, conflicting and empty locations fail, as does in-packet data after padding.
     boundary: Synthetic decoded owner proof, current move before provider outcome under kitty-clipboard-host-write-broker;
       actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. C ABI
       delegates to the same owner. The direct capacity tests cover decoded ownership. Private end-to-end 64 MiB
@@ -42851,8 +42867,8 @@ reconciliation:
       clipboard bytes. Complete cross-thread stress remains open. Reusable write permission is intentionally excluded;
       caller-side C transaction helpers are assessed separately.
       Inventory and approved payload reads have separate assessments.
-    not_full_because: Synthetic handoff tests cover the write broker. They do not establish desktop delivery, read
-      consent or paste interoperability.
+    not_full_because: The synthetic broker tests cover selected event orders. Concurrent focus loss,
+      expiry, owner retirement and provider completion under reply pressure lack complete schedule coverage.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42924,7 +42940,9 @@ reconciliation:
       EPERM and stale continuations left the new offer intact. An unanswered prompt returned EPERM before the following
       DSR at 30.03 seconds and left the selection empty. Changing the other selection preserved the displayed
       consent in both directions. Replacing primary revoked pending primary reads and writes before approval.
-    boundary: The live trials used a synthetic PTY client and private input. They cover a single host and compositor.
+      With kitten 0.51.1, private pointer denial on either selection preserved the previous 64 MiB offer on
+      write and returned no payload on read. A fresh decision then allowed the next operation.
+    boundary: Synthetic and kitten PTY clients with private input on one host and compositor.
     not_full_because: Concurrent expiry and presentation races and other backends remain open.
   applies_to:
     clauses:
@@ -43015,6 +43033,11 @@ reconciliation:
       the correct prefix before the five-second total deadline. With stderr full, reader closure and timeout
       still allowed the other selection to progress. Wattle 9f59636 also exercises stale send identities
       during slot reuse and exact retained-byte accounting after cancellation.
+      On e8addbe kitten 0.51.1 wrote 4096 ordinary bytes but failed at 4097 and on a small primary write.
+      After the VT continuation fix, wl-paste verified 7, 4096, 4097 and 67108864 bytes on each selection.
+      One excess byte in the same or a second format elicited the size error, preserved the previous offer
+      and allowed a fresh write. Separate 2097411-byte binary and 13-byte UTF-8 text representations
+      round-tripped together. Both wl-paste and kitten retrieved the exact text through its alias.
     boundary: Each selection has four sources sharing 128 MiB of retained payload allocated on demand. This permits capture
       before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
       maps to EBUSY. DONE still guarantees only local acceptance.
@@ -43107,9 +43130,12 @@ reconciliation:
       The primary-capable host listed a private peer offer, then direct, alias and empty MIME types and finally
       an empty inventory after clear. Each primary OK included the location. DATA and DONE omitted it.
       A separate client retrieved the original bytes from a one-shot primary source after listing and denial.
+      On both selections, kitten 0.51.1 listed the external binary offer without a gesture, then retrieved
+      the exact set of direct binary, text and alias names after an approved multi-format write.
     boundary: An oversized offer identifies the focused error recipient only. It cannot authorize a write, payload
       transfer or metadata prefix. The Wattle inventory bound applies before transport marker filtering.
-    not_full_because: No exhaustive race or backend matrix. Payload reads and paste events remain separate.
+    not_full_because: Offer replacement, focus loss and reset while retrying a maximum inventory under
+      combined allocation and reply pressure have incomplete coverage. Payload and gesture policies are separate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43257,7 +43283,7 @@ reconciliation:
       under pressure, exact byte accounting and queue order. Private KWin with an independent SDL 3.4.22 Wayland
       provider observed no fetch before consent. Earlier single and multi-format trials covered 256 names,
       unanswered prompt expiry, replacement before admission, duplicate refusal and a five-second total deadline.
-      At the new bound, 524289 plus 524287 bytes succeeded. Adding a byte returned only EBUSY before DSR.
+      At the former 1 MiB bound, 524289 plus 524287 bytes succeeded. Adding a byte returned only EBUSY before DSR.
       An empty next format succeeded at the exact limit. A second stalled format returned EBUSY and focus loss
       returned EPERM. Replacing the offer after OK while the child paused preserved the complete original 1 MiB
       and ordered DSR with one provider callback. A separate mid-response child exit retired pending writes.
@@ -43283,10 +43309,16 @@ reconciliation:
       OK while the child paused preserved all original bytes. Exact descriptor counts recovered. Unit proofs cover
       on-progress growth, two full batches sharing 128 MiB, refusal/reuse, initial and remap allocation failure,
       and release after detached worker completion, hangup or close. The former 1 MiB measurements above are historical.
-    boundary: Synthetic private Wayland selections only. No persistent grant or external delivery acknowledgement.
+      In one private Howl process two PTY workers paused after OK on distinct 64 MiB clipboard and primary
+      reads. A third tab received only EBUSY then DSR on each selection. Draining the first freed capacity
+      for a full third-tab stream while the second remained paused. The second child exited. The third
+      stream and a fresh primary read completed with exact bytes, 16384 DATA packets each, DONE then DSR.
+      Unmodified kitten 0.51.1 read each 64 MiB wl-copy offer byte for byte. It also retrieved an alias
+      followed by the binary representation from a multi-format Howl offer on both selections.
+    boundary: Private KWin and synthetic payloads. No persistent grant or external delivery acknowledgement.
       The shared capacity counts mapped payload bytes, not other app or provider memory.
-    not_full_because: Actual simultaneous detached-worker exhaustion and recovery, broader routing/allocator schedules
-      and real-client interoperability remain open. Paste gestures have a separate assessment.
+    not_full_because: Maximum routing overhead combined with allocation failure, offer revocation and
+      concurrent worker retirement remains incompletely tested. Paste gestures have a separate assessment.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43370,7 +43402,8 @@ reconciliation:
       complete primary notification framing, short-buffer preservation and stale generation refusal. The C facade
       delegates encoding to VT and grants no gesture or provider permission.
     boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
-    not_full_because: Bounded inventories and payloads. No exhaustive multiplexer, backend or overload matrix.
+    not_full_because: Mode cycling, offer replacement and expiry across stalled delivery have incomplete
+      combined coverage. No real multiplexer paste-event routing proof.
   applies_to:
     clauses:
     - kitty_clipboard.password

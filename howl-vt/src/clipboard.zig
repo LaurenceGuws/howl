@@ -692,13 +692,14 @@ const WritePacket = struct {
     data: []const u8,
 };
 
-fn parseWritePacket(raw: []const u8, route: []const u8, scratch: *KittyReadScratch) ?WritePacket {
+fn parseWritePacket(raw: []const u8, route: []const u8, location: KittyLocation, scratch: *KittyReadScratch) ?WritePacket {
     const separator = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
     const data = if (separator == raw.len) "" else raw[separator + 1 ..];
     var fields = std.mem.splitScalar(u8, raw[0..separator], ':');
     var kind: ?WritePacketKind = null;
     var mime: ?[]const u8 = null;
     var seen_id = false;
+    var seen_location = false;
     while (fields.next()) |field| {
         const equals = std.mem.indexOfScalar(u8, field, '=') orelse return null;
         const key = field[0..equals];
@@ -713,6 +714,11 @@ fn parseWritePacket(raw: []const u8, route: []const u8, scratch: *KittyReadScrat
         } else if (std.mem.eql(u8, key, "id")) {
             if (seen_id or !std.mem.eql(u8, value, route)) return null;
             seen_id = true;
+        } else if (std.mem.eql(u8, key, "loc")) {
+            // kitten repeats the start location even on aliases and the end.
+            // A continuation can confirm, never select, its destination.
+            if (seen_location or location != .primary or !std.mem.eql(u8, value, "primary")) return null;
+            seen_location = true;
         } else return null;
     }
     const operation = kind orelse return null;
@@ -738,7 +744,6 @@ pub const KittyWrite = struct {
     current: ?u16 = null,
     tail: [3]u8 = undefined,
     tail_len: u2 = 0,
-    padded: bool = false,
     ready: bool = false,
     transferred: bool = false,
     failure: ?KittyWriteStatus = null,
@@ -774,7 +779,6 @@ pub const KittyWrite = struct {
         self.contents.deinit();
         self.current = null;
         self.tail_len = 0;
-        self.padded = false;
         self.ready = false;
         self.failure = status;
     }
@@ -802,7 +806,6 @@ pub const KittyWrite = struct {
     fn closeGroup(self: *KittyWrite) WriteStageError!void {
         if (self.tail_len != 0) return error.InvalidClipboardResponse;
         self.current = null;
-        self.padded = false;
     }
 
     fn appendData(self: *KittyWrite, mime: []const u8, data: []const u8) WriteStageError!void {
@@ -814,7 +817,6 @@ pub const KittyWrite = struct {
             item.range = .{ .start = self.contents.bytes.items.len, .len = 0 };
             self.current = index;
         }
-        if (self.padded and data.len != 0) return error.InvalidClipboardResponse;
         var encoded: [consequences.retained_packet_bytes_max + 3]u8 = undefined;
         const prefix: usize = self.tail_len;
         @memcpy(encoded[0..prefix], self.tail[0..prefix]);
@@ -823,8 +825,9 @@ pub const KittyWrite = struct {
         const complete_len = all.len - all.len % 4;
         const complete = all[0..complete_len];
         const tail = all[complete_len..];
-        const padded = std.mem.endsWith(u8, complete, "=");
-        if (padded and tail.len != 0) return error.InvalidClipboardResponse;
+        // A padded quartet can close a packet (kitten pads each chunk).
+        // Only unfinished quartets carry over. The decoder rejects interior padding.
+        if (tail.len != 0 and std.mem.endsWith(u8, complete, "=")) return error.InvalidClipboardResponse;
         for (tail, 0..) |byte, position| {
             if (!alphabetByte(byte) and !(byte == '=' and position == 2)) return error.InvalidClipboardResponse;
         }
@@ -837,7 +840,6 @@ pub const KittyWrite = struct {
         self.contents.entries.items[index].range.?.len += size;
         @memcpy(self.tail[0..tail.len], tail);
         self.tail_len = @intCast(tail.len);
-        self.padded = self.padded or padded;
     }
 
     fn addAliases(self: *KittyWrite, target_name: []const u8, encoded: []const u8) WriteStageError!void {
@@ -870,7 +872,7 @@ pub const KittyWrite = struct {
     pub fn stage(self: *KittyWrite, raw: []const u8) WriteStageError!KittyWriteProgress {
         std.debug.assert(self.failure == null and !self.ready and raw.len <= consequences.retained_packet_bytes_max);
         var scratch: KittyReadScratch = undefined;
-        const packet = parseWritePacket(raw, self.route, &scratch) orelse return error.InvalidClipboardResponse;
+        const packet = parseWritePacket(raw, self.route, self.contents.location, &scratch) orelse return error.InvalidClipboardResponse;
         switch (packet.kind) {
             .data => try self.appendData(packet.mime, packet.data),
             .alias => try self.addAliases(packet.mime, packet.data),
@@ -994,12 +996,24 @@ test "OSC 52 query failures preserve prior reply bytes" {
     try std.testing.expectEqualStrings("kept", output.bytes());
 }
 
+test "Kitty primary continuations reject duplicate and invalid locations" {
+    const writer = try KittyWrite.init(std.testing.allocator, "type=write:loc=primary", .primary);
+    defer writer.deinit();
+    for ([_][]const u8{
+        "type=wdata:loc=primary:loc=primary",
+        "type=wdata:loc=clipboard",
+        "type=wdata:loc=",
+        "type=walias:loc=primary:mime=YQ==:loc=primary;Yg==",
+    }) |packet| try std.testing.expectError(error.InvalidClipboardResponse, writer.stage(packet));
+    try std.testing.expect(!writer.ready and writer.contents.entries.items.len == 0);
+}
+
 test "Kitty decoded write accepts the full 64 MiB byte budget without alias duplication" {
     const allocator = std.testing.allocator;
     const writer = try KittyWrite.init(allocator, "type=write:id=large", .clipboard);
     defer writer.deinit();
     const prefix = "type=wdata:mime=YXBwbGljYXRpb24vb2N0ZXQtc3RyZWFt;";
-    const raw: [4095]u8 = @splat(0xa5);
+    const raw: [4096]u8 = @splat(0xa5);
     const encoder = std.base64.standard.Encoder;
     var packet: [prefix.len + encoder.calcSize(raw.len)]u8 = undefined;
     @memcpy(packet[0..prefix.len], prefix);
@@ -1041,7 +1055,7 @@ test "Kitty decoded write refuses the first byte beyond its actual 64 MiB budget
         try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(packet[0 .. prefix.len + encoded.len]));
         remaining -= count;
     }
-    // Use another MIME: the first group's final padding is already complete.
+    // Aggregate capacity is shared even across distinct MIME groups.
     try std.testing.expectError(error.ClipboardLimit, writer.stage("type=wdata:mime=Yg==;QQ=="));
     try std.testing.expectEqual(max_write_bytes, writer.contents.bytes.items.len);
     writer.fail(.EFBIG);
