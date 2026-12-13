@@ -928,13 +928,16 @@ fn feed(terminal: *Terminal, bytes: []const u8) !void {
     try std.testing.expect((try terminal.feed(bytes)).stateChanged());
 }
 
-fn prepare(broker: *Broker, terminal: *Terminal, now: u64) !Ticket {
+fn prepare(broker: *Broker, terminal: *Terminal, location: Terminal.KittyLocation, now: u64) !Ticket {
     const owner = terminal.observation().occurrenceIdentity();
-    broker.setFocus(owner, now);
-    try feed(terminal, start_packet);
+    // zig-audit: acknowledge discard
+    // reason: Direct proof callers service subsequent turns without a host wake.
+    _ = broker.updateFocus(owner, .{ .primary = .ready }, now);
+    try feed(terminal, if (location == .primary) "\x1b]5522;type=write:loc=primary:id=route\x07" else start_packet);
     try std.testing.expectEqual(Service.waiting, try broker.service(terminal, now));
     const ticket = broker.prompt(now).?.ticket;
     try std.testing.expectEqual(owner, ticket.owner);
+    try std.testing.expectEqual(location, ticket.location);
     try std.testing.expect(broker.decide(ticket, .once, now));
     try std.testing.expectEqual(Service.progressed, try broker.service(terminal, now));
     try feed(terminal, data_packet ++ alias_packet ++ end_packet);
@@ -945,46 +948,86 @@ fn prepare(broker: *Broker, terminal: *Terminal, now: u64) !Ticket {
 }
 
 test "clipboard broker moves one complete offer and retries acknowledgement without replaying publication" {
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    var broker = Broker.init(threaded.io());
-    defer broker.deinit();
-    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
-    defer terminal.deinit();
-    const ticket = try prepare(&broker, &terminal, 1);
-    const end = terminal.consequenceHead().?.id();
-    try std.testing.expectEqualStrings("", terminal.replyBytes());
-    // A synthetic provider is deliberately selected only on the main side.
-    var publication = broker.takePublication(ticket, 2).?;
-    defer publication.data.deinit();
-    const view = publication.data.view();
-    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, view.get("text/plain").?);
-    try std.testing.expectEqual(view.get("text/plain").?.ptr, view.get("text/html").?.ptr);
-    try std.testing.expectEqual(end, publication.completion.end);
-    try std.testing.expect(broker.takePublication(ticket, 2) == null);
-    try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardWrite(end));
-    try std.testing.expectError(error.ReplyRequired, terminal.consumeConsequence(end));
-    // Saturate the real reply queue before recording the provider result.
-    while (terminal.replyBytes().len < 65532) {
-        const before = terminal.replyBytes().len;
-        const summary = try terminal.feed("\x1b[5n");
-        try std.testing.expect(!summary.titleChanged());
-        try std.testing.expectEqual(before + 4, terminal.replyBytes().len);
-    }
-    try std.testing.expectEqual(@as(usize, 65532), terminal.replyBytes().len);
-    try std.testing.expect(!broker.recordOutcome(.{ .ticket = ticket, .end = end + 1 }, .DONE));
-    try std.testing.expect(broker.recordOutcome(publication.completion, .DONE));
-    try std.testing.expect(!broker.recordOutcome(publication.completion, .EIO));
-    try std.testing.expectError(error.ReplyLimit, broker.service(&terminal, 3));
-    try std.testing.expectEqual(end, terminal.consequenceHead().?.id());
-    try std.testing.expect(broker.takePublication(ticket, 3) == null);
-    try terminal.consumeReplyBytes(terminal.replyBytes().len);
-    // Focus loss after the admitted effect cannot falsify its outcome.
-    broker.setFocus(null, 4);
-    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 4));
-    try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=route\x1b\\", terminal.replyBytes());
-    try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
-    try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, 4));
+    for (std.enums.values(Terminal.KittyLocation)) |location| for (std.enums.values(Terminal.KittyWriteStatus)) |status| {
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        var terminal = try Terminal.init(a, 3, 8);
+        defer terminal.deinit();
+        const ticket = try prepare(&broker, &terminal, location, 1);
+        const end = terminal.consequenceHead().?.id();
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+        // The main owner may take the exact publication only once.
+        try std.testing.expect(!broker.recordOutcome(.{ .ticket = ticket, .end = end }, status));
+        var publication = broker.takePublication(ticket, 2).?;
+        defer publication.data.deinit();
+        const view = publication.data.view();
+        try std.testing.expectEqual(location, view.location);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, view.get("text/plain").?);
+        try std.testing.expectEqual(view.get("text/plain").?.ptr, view.get("text/html").?.ptr);
+        try std.testing.expectEqual(end, publication.completion.end);
+        try std.testing.expect(broker.takePublication(ticket, 2) == null);
+        try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardWrite(end));
+        try std.testing.expectError(error.ReplyRequired, terminal.consumeConsequence(end));
+        // Retain actual earlier replies, exactly one byte short of admission
+        // of this provider status. The final acknowledgement is atomic.
+        while (terminal.replyBytes().len < 65536) {
+            const before = terminal.replyBytes().len;
+            const summary = try terminal.feed("\x1b[5n");
+            try std.testing.expect(!summary.titleChanged());
+            try std.testing.expectEqual(before + 4, terminal.replyBytes().len);
+        }
+        var expected: [128]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&expected, "\x1b]5522;type=write:status={s}:id=route\x1b\\", .{@tagName(status)});
+        try terminal.consumeReplyBytes(reply.len - 1);
+        const prefix = try a.dupe(u8, terminal.replyBytes());
+        defer a.free(prefix);
+        const revision = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        try std.testing.expect(!broker.recordOutcome(.{ .ticket = ticket, .end = end + 1 }, status));
+        for (std.enums.values(Terminal.KittyWriteStatus)) |other| {
+            var wrong = ticket;
+            wrong.owner +%= 1;
+            try std.testing.expect(!broker.recordOutcome(.{ .ticket = wrong, .end = end }, other));
+            wrong = ticket;
+            wrong.epoch +%= 1;
+            try std.testing.expect(!broker.recordOutcome(.{ .ticket = wrong, .end = end }, other));
+            wrong = ticket;
+            wrong.start +%= 1;
+            try std.testing.expect(!broker.recordOutcome(.{ .ticket = wrong, .end = end }, other));
+            wrong = ticket;
+            wrong.location = if (location == .primary) .clipboard else .primary;
+            try std.testing.expect(!broker.recordOutcome(.{ .ticket = wrong, .end = end }, other));
+        }
+        try std.testing.expect(broker.recordOutcome(publication.completion, status));
+        for (std.enums.values(Terminal.KittyWriteStatus)) |other|
+            try std.testing.expect(!broker.recordOutcome(publication.completion, other));
+        try std.testing.expectError(error.ReplyLimit, broker.service(&terminal, 3));
+        try std.testing.expectEqual(end, terminal.consequenceHead().?.id());
+        try std.testing.expectEqual(revision, terminal.semanticSequence());
+        try std.testing.expectEqual(content, terminal.contentSequence());
+        try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+        try std.testing.expect(broker.takePublication(ticket, 3) == null);
+        // Focus loss and expiry after admission cannot falsify its outcome.
+        broker.setFocus(null, 4);
+        try std.testing.expect(broker.supersede(location));
+        try std.testing.expectError(error.ReplyLimit, broker.service(&terminal, 1 + deadline_ns));
+        try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+        try std.testing.expectEqual(revision, terminal.semanticSequence());
+        try terminal.consumeReplyBytes(1);
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 1 + deadline_ns));
+        try std.testing.expectEqual(@as(usize, 65536), terminal.replyBytes().len);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes()[0 .. prefix.len - 1]);
+        try std.testing.expectEqualStrings(reply, terminal.replyBytes()[prefix.len - 1 ..]);
+        try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
+        try std.testing.expect(broker.slot == null);
+        try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, 1 + deadline_ns));
+        try std.testing.expect(!broker.recordOutcome(publication.completion, status));
+        try std.testing.expectEqual(view.get("text/plain").?.ptr, view.get("text/html").?.ptr);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, view.get("text/html").?);
+    };
 }
 
 test "clipboard broker never restarts an approved write after blocked allocation refusal" {
@@ -1132,7 +1175,7 @@ test "clipboard broker expires pending and prepared writes before provider admis
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, prompt_value.expires_ns));
     try terminal.consumeReplyBytes(terminal.replyBytes().len);
     const now = 2 * deadline_ns;
-    const ticket = try prepare(&broker, &terminal, now);
+    const ticket = try prepare(&broker, &terminal, .clipboard, now);
     try std.testing.expect(broker.takePublication(ticket, now + deadline_ns) == null);
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, now + deadline_ns));
     try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EPERM:id=route\x1b\\", terminal.replyBytes());
@@ -1144,15 +1187,17 @@ test "clipboard broker expires pending and prepared writes before provider admis
 test "clipboard broker preserves a single provider outcome across focus expiry and retirement orders" {
     const Event = enum { focus_loss, expiry, completion, retire };
     const Finish = enum { retry, reset, stop };
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    for ([_]Terminal.KittyWriteStatus{ .DONE, .EIO }) |status| for ([_]Finish{ .retry, .reset, .stop }) |finish| for (0..24) |order| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    for (std.enums.values(Terminal.KittyLocation)) |location| for (std.enums.values(Terminal.KittyWriteStatus)) |status| for (std.enums.values(Finish)) |finish| for (0..24) |order| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
         var terminal = try Terminal.init(failing.allocator(), 3, 8);
-        defer terminal.deinit();
+        var live = true;
+        defer if (live) terminal.deinit();
         var broker = Broker.init(threaded.io());
         defer broker.deinit();
-        const ticket = try prepare(&broker, &terminal, 1);
+        const ticket = try prepare(&broker, &terminal, location, 1);
         var offer = broker.takePublication(ticket, 2).?;
         defer offer.data.deinit();
         const original = offer.data.view().get("text/plain").?.ptr;
@@ -1161,7 +1206,8 @@ test "clipboard broker preserves a single provider outcome across focus expiry a
         var now: u64 = 2;
         var retired = false;
         var completed = false;
-        // Select one of 4, then 3, then 2 remaining events in each order.
+        // Each of the 24 orders represents the observable serialized
+        // transitions under the broker lock, not a timing-based stress test.
         var pending = [_]Event{ .focus_loss, .expiry, .completion, .retire };
         var code = order;
         for (0..pending.len) |i| {
@@ -1175,16 +1221,20 @@ test "clipboard broker preserves a single provider outcome across focus expiry a
                 .expiry => now = 1 + deadline_ns,
                 .completion => {
                     try std.testing.expect(broker.recordOutcome(offer.completion, status));
-                    try std.testing.expect(!broker.recordOutcome(offer.completion, .EINVAL));
+                    try std.testing.expect(!broker.recordOutcome(offer.completion, if (status == .EIO) .DONE else .EIO));
                     completed = true;
                 },
                 .retire => switch (finish) {
-                    .retry => try std.testing.expect(broker.supersede(.clipboard)),
+                    .retry => try std.testing.expect(broker.supersede(location)),
                     .reset => {
                         terminal.hardReset();
                         retired = true;
                     },
                     .stop => {
+                        broker.revokeOwner(ticket.owner);
+                        try std.testing.expectEqualStrings("", terminal.replyBytes());
+                        terminal.deinit();
+                        live = false;
                         broker.retireOwner(ticket.owner);
                         retired = true;
                     },
@@ -1192,22 +1242,52 @@ test "clipboard broker preserves a single provider outcome across focus expiry a
             }
             try std.testing.expect(broker.takePublication(ticket, now) == null);
             if (!retired) {
+                const before = terminal.semanticSequence();
+                const content = terminal.contentSequence();
                 if (completed) {
                     try std.testing.expectError(error.OutOfMemory, broker.service(&terminal, now));
+                    try std.testing.expect(failing.has_induced_failure);
+                    try std.testing.expectEqual(status, broker.slot.?.phase.outcome.status);
                 } else try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, now));
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
             } else if (finish == .reset) try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, now));
             try std.testing.expectEqual(retired and completed, broker.slot == null);
-            try std.testing.expectEqualStrings("", terminal.replyBytes());
-            try std.testing.expectEqual(offer.completion.end, terminal.consequenceHead().?.id());
+            if (retired and !completed) try std.testing.expect(broker.slot.?.retired);
+            if (live) {
+                try std.testing.expectEqualStrings("", terminal.replyBytes());
+                try std.testing.expectEqual(offer.completion.end, terminal.consequenceHead().?.id());
+            }
+            try std.testing.expectEqual(original, offer.data.view().get("text/html").?.ptr);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, offer.data.view().get("text/html").?);
         }
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         if (!retired) {
             try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, now));
-            const expected = if (status == .DONE) "\x1b]5522;type=write:status=DONE:id=route\x1b\\" else "\x1b]5522;type=write:status=EIO:id=route\x1b\\";
-            try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+            var expected: [128]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "\x1b]5522;type=write:status={s}:id=route\x1b\\", .{@tagName(status)}), terminal.replyBytes());
             try std.testing.expect(terminal.consequenceHead() == null);
+        } else if (finish == .reset) {
+            try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
+            try std.testing.expectEqualStrings("", terminal.replyBytes());
         }
+        try std.testing.expect(broker.slot == null);
+        try std.testing.expect(!broker.recordOutcome(offer.completion, status));
+        // An unrelated successor can neither inherit approval nor accept an
+        // old completion. Its fresh occurrence acquires the released slot.
+        var successor = try Terminal.init(a, 3, 8);
+        defer successor.deinit();
+        try std.testing.expect(broker.updateFocus(successor.observation().occurrenceIdentity(), .{ .primary = .ready }, now));
+        try feed(&successor, if (location == .primary) "\x1b]5522;type=write:loc=primary:id=next\x07" else "\x1b]5522;type=write:id=next\x07");
+        try std.testing.expectEqual(Service.waiting, try broker.service(&successor, now));
+        const fresh = broker.prompt(now).?.ticket;
+        try std.testing.expect(fresh.owner != ticket.owner);
+        try std.testing.expect(!broker.decide(ticket, .once, now));
+        try std.testing.expect(!broker.recordOutcome(offer.completion, status));
+        try std.testing.expect(broker.decide(fresh, .deny, now));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&successor, now));
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EPERM:id=next\x1b\\", successor.replyBytes());
         try std.testing.expect(broker.slot == null);
         try std.testing.expectEqual(original, offer.data.view().get("text/html").?.ptr);
         try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, offer.data.view().get("text/html").?);
@@ -1221,12 +1301,12 @@ test "clipboard broker reset and retired provider outcomes cannot authorize a su
     defer broker.deinit();
     var terminal = try Terminal.init(std.testing.allocator, 3, 8);
     defer terminal.deinit();
-    const ticket = try prepare(&broker, &terminal, 1);
+    const ticket = try prepare(&broker, &terminal, .clipboard, 1);
     terminal.hardReset();
     try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, 2));
     try std.testing.expect(broker.takePublication(ticket, 2) == null);
     try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
-    const fresh = try prepare(&broker, &terminal, 3);
+    const fresh = try prepare(&broker, &terminal, .clipboard, 3);
     try std.testing.expect(fresh.epoch != ticket.epoch);
     var publication = broker.takePublication(fresh, 4).?;
     defer publication.data.deinit();
@@ -1238,7 +1318,7 @@ test "clipboard broker reset and retired provider outcomes cannot authorize a su
     terminal.hardReset();
     try std.testing.expectError(error.InvalidClipboardResponse, terminal.acknowledgeKittyClipboardWrite(publication.completion.end, .DONE));
     try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
-    const successor = try prepare(&broker, &terminal, 5);
+    const successor = try prepare(&broker, &terminal, .clipboard, 5);
     try std.testing.expect(!broker.decide(fresh, .once, 5));
     try std.testing.expect(broker.takePublication(fresh, 5) == null);
     var next = broker.takePublication(successor, 5).?;
@@ -1278,27 +1358,70 @@ test "clipboard supersession revokes prepared data without changing focus or rep
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    var broker = Broker.init(threaded.io());
-    defer broker.deinit();
-    var terminal = try Terminal.init(a, 3, 8);
-    defer terminal.deinit();
-    const ticket = try prepare(&broker, &terminal, 1);
-    try std.testing.expect(broker.supersede(.clipboard));
-    try std.testing.expectEqual(@as(?u64, ticket.owner), broker.focusedOwner());
-    try std.testing.expect(broker.takePublication(ticket, 2) == null);
-    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
-    try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EPERM:id=route\x1b\\", terminal.replyBytes());
-    try terminal.consumeReplyBytes(terminal.replyBytes().len);
-    try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
-    try std.testing.expect(broker.noticeFor(ticket.owner) == null);
-    const fresh = try prepare(&broker, &terminal, 3);
-    var publication = broker.takePublication(fresh, 3).?;
-    defer publication.data.deinit();
-    try std.testing.expect(broker.supersede(.clipboard));
-    try std.testing.expect(broker.recordOutcome(publication.completion, .DONE));
-    try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 4));
-    try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=route\x1b\\", terminal.replyBytes());
-    try std.testing.expect(broker.takePublication(fresh, 4) == null);
+    for (std.enums.values(Terminal.KittyLocation)) |location| for ([_]bool{ false, true }) |take_first| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        const ticket = try prepare(&broker, &terminal, location, 1);
+        const end = terminal.consequenceHead().?.id();
+        const other: Terminal.KittyLocation = if (location == .clipboard) .primary else .clipboard;
+        const prepared = &broker.slot.?.phase.prepared.data;
+        var owned_bytes = prepared.bytes.capacity + prepared.entries.capacity * @sizeOf(@TypeOf(prepared.entries.items[0]));
+        for (prepared.entries.items) |entry| owned_bytes += entry.name.len;
+        const original = prepared.view().get("text/plain").?.ptr;
+        const before_free = failing.freed_bytes;
+        try std.testing.expect(!broker.supersede(other));
+        try std.testing.expectEqual(before_free, failing.freed_bytes);
+        try std.testing.expectEqualDeep(ticket, broker.noticeFor(ticket.owner).?.prepared);
+        var publication = if (take_first) broker.takePublication(ticket, 2).? else null;
+        defer if (publication) |*offer| offer.data.deinit();
+        try std.testing.expect(broker.supersede(location));
+        try std.testing.expectEqual(@as(?u64, ticket.owner), broker.focusedOwner());
+        try std.testing.expectEqual(before_free + if (take_first) @as(usize, 0) else owned_bytes, failing.freed_bytes);
+        try std.testing.expect(broker.takePublication(ticket, 2) == null);
+        try std.testing.expect(broker.noticeFor(ticket.owner) == null);
+        if (publication) |*offer| {
+            try std.testing.expectEqual(original, offer.data.view().get("text/html").?.ptr);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, offer.data.view().get("text/html").?);
+            try std.testing.expect(broker.recordOutcome(offer.completion, .DONE));
+        } else {
+            try std.testing.expect(!broker.recordOutcome(.{ .ticket = ticket, .end = end }, .DONE));
+        }
+        const before = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        try std.testing.expectError(error.OutOfMemory, broker.service(&terminal, 2));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqual(content, terminal.contentSequence());
+        try std.testing.expectEqual(end, terminal.consequenceHead().?.id());
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+        try std.testing.expect(!broker.recordOutcome(.{ .ticket = ticket, .end = end }, .EIO));
+        try std.testing.expect(broker.takePublication(ticket, 2) == null);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
+        try std.testing.expectEqualStrings(if (take_first) "\x1b]5522;type=write:status=DONE:id=route\x1b\\" else "\x1b]5522;type=write:status=EPERM:id=route\x1b\\", terminal.replyBytes());
+        try std.testing.expect(broker.slot == null);
+        if (!take_first) {
+            try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
+        }
+        try std.testing.expect(terminal.consequenceHead() == null);
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        const fresh = try prepare(&broker, &terminal, location, 4);
+        try std.testing.expect(fresh.start != ticket.start);
+        try std.testing.expect(!broker.decide(ticket, .once, 4));
+        try std.testing.expect(!broker.recordOutcome(.{ .ticket = ticket, .end = end }, .DONE));
+        var next = broker.takePublication(fresh, 4).?;
+        defer next.data.deinit();
+        try std.testing.expect(broker.recordOutcome(next.completion, .DONE));
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 5));
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=route\x1b\\", terminal.replyBytes());
+        try std.testing.expect(broker.takePublication(fresh, 5) == null);
+    };
 }
 
 const inventory_packet = "\x1b]5522;type=read:id=list;Lg==\x07";

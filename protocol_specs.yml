@@ -43110,7 +43110,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Selected synthetic host write broker and pre-acknowledgement owned handoff
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:takeKittyClipboardWrite
     - howl-vt/src/terminal.zig:acknowledgeKittyClipboardWrite
@@ -43154,6 +43154,9 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: clipboard broker preserves a single provider outcome across focus expiry and retirement orders
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard supersession revokes prepared data without changing focus or replaying a provider
+      relation: protocol-family
     verified_subset: Single-use prepared ownership move before DONE; synthetic binary/alias identity; exact recorded outcome
       with full reply queue and retry; focus, missing primary manager, background and busy refusals; stale consent, denial, prompt and prepared
       expiry; reset service and retired provider result; selected consequence drain preserves OSC52 and idle waiting; malformed
@@ -43173,15 +43176,28 @@ reconciliation:
       prefix and revision. No revoked publication escapes. Both successor approvals commit exactly once. Across
       six live scenarios, 24 routed outcomes include six DONE, four EBUSY and fourteen EPERM. Independent readers
       verify both selections and every successful alias; six actual set-selection requests match six DONE outcomes.
-    boundary: Synthetic broker and live two-pane pre-admission contention, including a disposable cancellation-fault probe;
-      real worker/main scheduling under kitty-clipboard-selected-host-lifecycle; native local provider under
-      kitty-clipboard-native-local-submission. Shared slot limits staging, not total provider-owned
-      clipboard bytes. Complete cross-thread stress remains open. Reusable write permission is intentionally excluded;
-      caller-side C transaction helpers are assessed separately.
-      Inventory and approved payload reads have separate assessments.
-    not_full_because: Qualify the two legal lock orders of selected-selection supersession versus takePublication on prepared
-      data, and the complete recorded provider failure-status set on the admitted side. Retain exact ownership and one outcome
-      across reset/retirement and blocked acknowledgement. Two-pane pre-admission contention is already qualified.
+      The maintained supersession proof covers both selections and both serialized admission orders. Opposite
+      replacement leaves the prepared ticket and allocations intact. Selected replacement before take frees all
+      moved data, name and entry capacity immediately, retains routed EPERM under failed acknowledgement
+      allocation, and cannot publish. Take before selected replacement preserves provider-owned bytes and alias
+      addresses, records one DONE and retries only that status. Fresh successor consent succeeds independently.
+      The expanded outcome matrix exercises all seven status tags on both selections. Fourteen real reply queues
+      are filled, then drained to exactly one byte short of the selected status; wrong owner, epoch, start,
+      destination and final identities cannot fix the outcome. Duplicate outcomes cannot replace it. Focus loss,
+      selected replacement and expiry preserve its prefix, head and revisions until one more reply byte retires.
+      Exact-fit recovery emits the selected status once. Another 1008 deterministic schedules enumerate all 24
+      orders of focus loss, expiry, completion and selected supersession, reset or worker retirement for each
+      selection and status. Failed acknowledgement allocation preserves the recorded outcome and VT state.
+      Reset suppresses old delivery; stopped-worker cases destroy the actual terminal before retiring its owner.
+      An admitted provider retains its independent allocation until completion even after VT destruction.
+      Every schedule checks the provider alias bytes and addresses, exact slot retirement, and a fresh unrelated
+      successor that cannot inherit approval or accept the old completion. These are finite serialized lock-order
+      proofs, not a new timing-based stress or external provider campaign. Production behavior is unchanged.
+    boundary: FULL applies to the selected host write broker's focus-bound, allow-once admission and owned
+      publication handoff, including pre-take revocation, post-take ownership, retained first failures, reset and
+      worker retirement. The shared slot limits staging, not all provider-owned clipboard bytes. Host presentation
+      and scheduling, actual local provider publication, caller-side C transactions, inventory and approved reads
+      have separate assessments. No reusable write authority or unselected backend is claimed.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
