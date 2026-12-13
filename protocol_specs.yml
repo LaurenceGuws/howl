@@ -43695,10 +43695,23 @@ reconciliation:
       recovers each suppressed event; every accepted notification authorizes the exact subsequent 17-byte named
       read without a new prompt. Final replay on each channel requires consent and returns EPERM. All 16 live cases
       passed, with precisely 28 payload callbacks for the explicit reads, none for notifications or replay.
+      A bidirectional, credential-redacted PTY witness compares direct Howl with installed tmux 3.8a and
+      Zellij 0.46.1 in private KWin seats. Native tmux mode queries return unsupported zero; Zellij leaves
+      those queries unanswered while answering DSR. Neither forwards native OSC 5522 inventory requests.
+      Both deliver exact ordinary and primary bracketed text paste after mode-2004 negotiation. The tmux
+      mouse option is on in the tested installation; Shift plus middle paste bypasses mouse reporting.
+      With explicit tmux DCS passthrough enabled in one isolated pane, both two-format synthetic
+      MIME inventories return sanitized route IDs unchanged across reply packets. An explicitly wrapped mode
+      enable yields complete unrouted paste notifications, and each credential redeems through a wrapped
+      named read for the exact binary representation on its original selection. Wrapped mode disable restores
+      bracketed fallback. This is opt-in single-pane transport, not native tmux mode negotiation or multipane
+      routing support. All 36 final case executions pass, with 12 payload callbacks for explicit reads and
+      bracketed text paste only. No product code changes.
     boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
     not_full_because: Stalled delivery with mode cycling, replacement and expiry is qualified in the tested
-      worker and real PTY schedules. Other concurrent delivery/permission schedules and real multiplexer
-      paste-event routing remain unqualified.
+      worker and real PTY schedules. Direct and opt-in single-pane tmux transport are qualified; native
+      tmux and Zellij MIME negotiation are not supported in the tested releases. Multipane routing belongs
+      to the multiplexer and is not qualified. Other concurrent delivery/permission schedules remain open.
   applies_to:
     clauses:
     - kitty_clipboard.password
