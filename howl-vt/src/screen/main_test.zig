@@ -525,7 +525,7 @@ test "screen: DECCRA copies overlapping rectangles without allocation" {
     apply(&s, Action{ .write_text = "MNOP" });
 
     failing.fail_index = failing.alloc_index;
-    try std.testing.expect(s.copyRect(.{
+    try std.testing.expect(try s.copyRect(.{
         .area = .{ .top = 0, .left = 0, .bottom = 2, .right = 2 },
         .source_page = 1,
         .dest_top = 1,
@@ -535,7 +535,7 @@ test "screen: DECCRA copies overlapping rectangles without allocation" {
 
     try expectRows(&s, "ABCDEABCIEFGMIJK");
 
-    try std.testing.expect(s.copyRect(.{
+    try std.testing.expect(try s.copyRect(.{
         .area = .{ .top = 1, .left = 1, .bottom = 3, .right = 3 },
         .source_page = 1,
         .dest_top = 0,

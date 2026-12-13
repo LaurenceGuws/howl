@@ -2262,7 +2262,9 @@ pub const Screen = struct {
     ///
     /// Unsupported pages and missing storage leave the destination unchanged.
     /// Returns exact destination-cell or pending-wrap mutation.
-    pub fn copyRect(self: *Screen, request: RectCopy) bool {
+    pub fn copyRect(self: *Screen, request: RectCopy) error{ OutOfMemory, ScalarCapacity }!bool {
+        const pending = self.wrap_pending;
+        errdefer self.wrap_pending = pending;
         var changed = self.cancelPendingWrap();
         const cells = self.cells orelse return changed;
         if (request.source_page != 1 or request.dest_page != 1) return changed;
@@ -2275,14 +2277,45 @@ pub const Screen = struct {
         const copy_height = @min(height, origin.bottom - dest_top + 1);
         const copy_width = @min(width, origin.right - dest_left + 1);
         if (copy_height == 0 or copy_width == 0) return changed;
-        var source_row = source.top;
-        while (source_row < source.top + copy_height) : (source_row += 1) {
-            var source_col = source.left;
-            while (source_col < source.left + copy_width) : (source_col += 1) {
-                const source_cell = cells[@intCast(self.rowStart(source_row) + source_col)];
-                if (source_cell.width != 1 or source_cell.height != 1 or
-                    source_cell.x != 0 or source_cell.y != 0)
-                    return changed;
+        if (dest_top == source.top and dest_left == source.left) return changed;
+        var tail_count: usize = 0;
+        var different = false;
+        for (0..copy_height) |offset| {
+            const row: u16 = @intCast(offset);
+            const from = self.rowStart(source.top + row) + source.left;
+            const to = self.rowStart(dest_top + row) + dest_left;
+            for (0..copy_width) |col| {
+                const src = &cells[from + col];
+                if (src.width != 1 or src.height != 1 or src.x != 0 or src.y != 0) return changed;
+                if (src.combining_len >= scalar_storage.inline_scalars) tail_count += 1;
+                if (!different and !@call(.always_inline, cell_values.cellsEqual, .{ &cells[to + col], src })) different = true;
+            }
+        }
+        if (!different and tail_count == 0) return changed;
+        changed = changed or different;
+        // Reserve independent tails before clearing any destination. Growth
+        // can move scalar pages, so borrow each source only for its reservation.
+        const storage = &self.scalars.?;
+        const tails = try storage.allocator.alloc(scalar_storage.Prepared, tail_count);
+        var reserved: usize = 0;
+        defer {
+            for (tails[0..reserved]) |*tail| tail.deinit();
+            storage.allocator.free(tails);
+        }
+        if (tail_count != 0) {
+            for (0..copy_height) |offset| {
+                const row: u16 = @intCast(offset);
+                const from = self.rowStart(source.top + row) + source.left;
+                const to = self.rowStart(dest_top + row) + dest_left;
+                for (0..copy_width) |col| {
+                    const count = cells[from + col].combining_len;
+                    if (count < scalar_storage.inline_scalars) continue;
+                    const values = acceptedTail(storage, from + col, count);
+                    const old = acceptedTail(storage, to + col, cells[to + col].combining_len);
+                    if (!std.mem.eql(u32, values, old)) changed = true;
+                    tails[reserved] = try storage.prepareGrowing(values);
+                    reserved += 1;
+                }
             }
         }
         changed = self.clearClustersIntersecting(
@@ -2292,23 +2325,32 @@ pub const Screen = struct {
             dest_left + copy_width,
         ) or changed;
 
-        var copied_rows: u16 = 0;
-        while (copied_rows < copy_height) : (copied_rows += 1) {
-            const row = if (dest_top > source.top) copy_height - copied_rows - 1 else copied_rows;
-            const source_start = self.rowStart(source.top + row) + source.left;
-            const dest_start = self.rowStart(dest_top + row) + dest_left;
-            const source_cells = cells[@intCast(source_start)..@intCast(source_start + copy_width)];
-            const dest_cells = cells[@intCast(dest_start)..@intCast(dest_start + copy_width)];
-            for (dest_cells, source_cells) |dest, source_cell| {
-                if (std.meta.eql(dest, source_cell)) continue;
-                changed = true;
-            }
-            if (dest_start > source_start) {
-                std.mem.copyBackwards(Cell, dest_cells, source_cells);
-            } else {
-                std.mem.copyForwards(Cell, dest_cells, source_cells);
+        // Reverse both axes together so the same order also consumes the
+        // reserved tails from the correct end across the physical row ring.
+        const reverse = dest_top > source.top or (dest_top == source.top and dest_left > source.left);
+        var next: usize = if (reverse) reserved else 0;
+        for (0..copy_height) |y| {
+            const row: u16 = @intCast(if (reverse) copy_height - 1 - y else y);
+            const from = self.rowStart(source.top + row) + source.left;
+            const to = self.rowStart(dest_top + row) + dest_left;
+            for (0..copy_width) |x| {
+                const col = if (reverse) copy_width - 1 - x else x;
+                const src = &cells[from + col];
+                const dst = &cells[to + col];
+                if (src.combining_len >= scalar_storage.inline_scalars) {
+                    if (reverse) next -= 1;
+                    tails[next].commit(to + col, dst.combining_len) catch
+                        // zig-audit: acknowledge panic
+                        // reason: This destination is visited once and its old count still owns its exact range.
+                        @panic("accepted rectangle destination scalar mismatch");
+                    if (!reverse) next += 1;
+                } else if (dst.combining_len >= scalar_storage.inline_scalars) {
+                    clearAcceptedTail(storage, to + col, dst.combining_len);
+                }
+                dst.* = src.*;
             }
         }
+        std.debug.assert(next == if (reverse) @as(usize, 0) else reserved);
         return self.noteAllRowsChange(changed);
     }
 

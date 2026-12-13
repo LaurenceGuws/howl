@@ -4239,7 +4239,11 @@ fn applySemantic(vt: *Terminal, event: SemanticEvent) SemanticEventError!bool {
             const changed = screen.fillRect(request.area, request.ch);
             return eraseGraphicsRect(vt, screen, request.area) or changed;
         },
-        .rect_copy => |request| return vt.screen_state.active().copyRect(request),
+        .rect_copy => |request| return vt.screen_state.active().copyRect(request) catch |failure| {
+            std.debug.assert(vt.stream_state.pending_input == null);
+            vt.stream_state.pending_input = .{ .work = .{ .rect_copy = request }, .failure = failure };
+            return false;
+        },
         .rect_attrs_change => |request| return vt.screen_state.active().changeRectAttrs(
             request.area,
             request.operands,
@@ -4937,6 +4941,11 @@ const TerminalStream = struct {
                     self.terminal.stream_state.pending_input = null;
                     summary.mutations.merge(try self.applyRecordedAction(action));
                     return self.terminal.inputBlockReason();
+                },
+                .rect_copy => |request| self.terminal.screen_state.active().copyRect(request) catch |failure| blocked: {
+                    self.terminal.stream_state.pending_input.?.failure = failure;
+                    input_blocked = failure;
+                    break :blocked false;
                 },
                 .codepoint => |value| self.terminal.screen_state.active().writeCodepointGrowing(value) catch |failure| blocked: {
                     self.terminal.stream_state.pending_input.?.failure = failure;
@@ -11038,7 +11047,7 @@ test "OSC 66 rectangular copy rejects cluster source without destination mutatio
     try std.testing.expect((try terminal.feed("\x1b]66;s=2:w=2;Hi\x07")).stateChanged());
     const screen = terminal.screen_state.active();
     const before = screen.cellInfoAt(3, 6);
-    try std.testing.expect(!screen.copyRect(.{
+    try std.testing.expect(!try screen.copyRect(.{
         .area = .{ .top = 0, .left = 0, .bottom = 1, .right = 3 },
         .source_page = 1,
         .dest_top = 2,
@@ -15730,4 +15739,79 @@ test "configured indexed URL color owns slot 254 independently across banks and 
     failing.resize_fail_index = std.math.maxInt(usize);
     try std.testing.expect((try terminal.feed("\x1b_Ga=T,i=7,C=1,q=2,f=8,s=1,v=1;/g==\x1b\\")).stateChanged());
     try std.testing.expectEqualSlices(u8, &.{ 44, 55, 66, 255 }, plane.image(0).?.pixels);
+}
+
+test "rectangle copy retains independent combining tails through overlap and erase" {
+    var terminal = try Terminal.init(std.testing.allocator, 2, 4);
+    defer terminal.deinit();
+    const screen = terminal.screen_state.active();
+    const text = "a\u{301}\u{302}\u{303}\u{304}\u{305}";
+    try std.testing.expect((try terminal.feed(text)).stateChanged());
+    try std.testing.expect((try terminal.feed("\x1b[1;1;1;1;1;2;2;1$v")).stateChanged());
+    var buffer: [@import("scalar_storage.zig").maximum_scalars]u32 = undefined;
+    const scalars = [_]u32{ 'a', 0x301, 0x302, 0x303, 0x304, 0x305 };
+    try std.testing.expectEqualSlices(u32, &scalars, screen.cellScalarsAt(1, 1, &buffer));
+    try std.testing.expect((try terminal.feed("\x1b[1;1;2;2;1;1;2;1$v")).stateChanged());
+    try std.testing.expect((try terminal.feed("\x1b[H\x1b[X")).stateChanged());
+    try std.testing.expectEqualSlices(u32, &scalars, screen.cellScalarsAt(0, 1, &buffer));
+    try std.testing.expectEqualSlices(u32, &scalars, screen.cellScalarsAt(1, 2, &buffer));
+    try std.testing.expectEqual(@as(u21, 0), screen.cellAt(1, 1));
+    try std.testing.expect((try terminal.feed("\x1b[2J")).stateChanged());
+    try std.testing.expect(!screen.scalars.?.hasAllocatedRanges());
+}
+
+test "rectangle copy compares overflow values even when every inline field matches" {
+    var terminal = try Terminal.init(std.testing.allocator, 2, 8);
+    defer terminal.deinit();
+    const prefix = "a\u{301}\u{302}\u{303}";
+    try std.testing.expect((try terminal.feed(prefix ++ "\u{304}" ++ prefix ++ "\u{305}")).stateChanged());
+    const copy = "\x1b[1;2;1;2;1;1;1;1$v";
+    try std.testing.expect((try terminal.feed(copy)).stateChanged());
+    try std.testing.expect(!(try terminal.feed(copy)).stateChanged());
+    try std.testing.expect((try terminal.feed("\x1b[1;3;1;3;1;1;2;1$v")).stateChanged());
+    const screen = terminal.screen_state.active();
+    var buffer: [@import("scalar_storage.zig").maximum_scalars]u32 = undefined;
+    try std.testing.expectEqualSlices(u32, &.{ 'a', 0x301, 0x302, 0x303, 0x305 }, screen.cellScalarsAt(0, 0, &buffer));
+    try std.testing.expectEqual(@as(usize, 0), screen.cellScalarsAt(0, 1, &buffer).len);
+}
+
+test "rectangle copy rolls back reservations and pending wrap then resumes once" {
+    for (0..2) |offset| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 2, 64);
+        defer terminal.deinit();
+        const screen = terminal.screen_state.active();
+        for (0..64) |_| {
+            try std.testing.expect((try terminal.feed("a")).stateChanged());
+            for (0..23) |_| try std.testing.expect((try terminal.feed("\u{301}")).stateChanged());
+        }
+        try std.testing.expect(screen.wrap_pending);
+        const before = screen.next_row_generation;
+        const copy = "\x1b[1;1;1;64;1;2;1;1$v";
+        // Fail the reservation table, then page growth after earlier reservations.
+        failing.fail_index = failing.alloc_index + offset;
+        const failed = try terminal.feedAtServiceBoundary(copy ++ "Z", 1);
+        try std.testing.expectEqual(copy.len, failed.consumed);
+        try std.testing.expect(failed.input_blocked.? == error.OutOfMemory);
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expect(!failed.summary.stateChanged());
+        try std.testing.expect(screen.wrap_pending);
+        try std.testing.expectEqual(before, screen.next_row_generation);
+        for (0..64) |col| try std.testing.expectEqual(@as(u21, 0), screen.cellAt(1, @intCast(col)));
+        failing.fail_index = std.math.maxInt(usize);
+        const resumed = try terminal.feedAtServiceBoundary("", 2);
+        try std.testing.expectEqual(@as(usize, 0), resumed.consumed);
+        try std.testing.expect(resumed.input_blocked == null and resumed.summary.stateChanged());
+        try std.testing.expect(!screen.wrap_pending);
+        try std.testing.expect(!(try terminal.feedAtServiceBoundary("", 3)).summary.stateChanged());
+        var buffer: [@import("scalar_storage.zig").maximum_scalars]u32 = undefined;
+        for (0..2) |row| for (0..64) |col| {
+            const values = screen.cellScalarsAt(@intCast(row), @intCast(col), &buffer);
+            try std.testing.expectEqual(@as(usize, 24), values.len);
+            try std.testing.expectEqual(@as(u32, 'a'), values[0]);
+            for (values[1..]) |value| try std.testing.expectEqual(@as(u32, 0x301), value);
+        };
+        try std.testing.expect((try terminal.feed("\x1b[2J")).stateChanged());
+        try std.testing.expect(!screen.scalars.?.hasAllocatedRanges());
+    }
 }

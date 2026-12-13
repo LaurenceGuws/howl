@@ -271,6 +271,7 @@ pub const PendingInput = struct {
         repeat: u16,
         scroll_up: u16,
         archive_display: u16,
+        rect_copy: @import("screen.zig").RectCopy,
         sized_text: struct { payload: []const u8, offset: usize },
         line_feed: LineFeed,
         kitty_packet,
