@@ -1273,3 +1273,30 @@ test "Kitty write MIME metadata count is bounded independently of payload bytes"
     try std.testing.expectEqual(max_write_mimes, writer.contents.entries.capacity);
     try std.testing.expectEqual(@as(usize, 0), writer.contents.bytes.items.len);
 }
+
+test "Kitty notification encoding frees every partial allocation before retry" {
+    const a = std.testing.allocator;
+    const password = "0123456789abcdef0123456789abcdef";
+    const longest: [4095]u8 = @splat('a');
+    for (std.enums.values(KittyLocation)) |location| {
+        for ([_][]const []const u8{ &.{}, &.{"a"}, &.{&longest} }) |names| {
+            var control = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+            const expected = try encodePaste(control.allocator(), location, names, password);
+            defer control.allocator().free(expected);
+            const allocations = control.alloc_index;
+            try std.testing.expect(allocations > 0);
+            for (0..allocations) |index| {
+                var failure = std.testing.FailingAllocator.init(a, .{ .fail_index = index, .resize_fail_index = 0 });
+                try std.testing.expectError(error.OutOfMemory, encodePaste(failure.allocator(), location, names, password));
+                try std.testing.expect(failure.has_induced_failure);
+                try std.testing.expectEqual(index, failure.alloc_index);
+                try std.testing.expectEqual(failure.allocated_bytes, failure.freed_bytes);
+                failure.fail_index = std.math.maxInt(usize);
+                const retry = try encodePaste(failure.allocator(), location, names, password);
+                try std.testing.expectEqualStrings(expected, retry);
+                failure.allocator().free(retry);
+                try std.testing.expectEqual(failure.allocated_bytes, failure.freed_bytes);
+            }
+        }
+    }
+}

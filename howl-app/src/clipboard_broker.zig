@@ -649,6 +649,17 @@ pub const Broker = struct {
         return event;
     }
 
+    /// Retire only this unsubmitted notification. A newer reservation or
+    /// an already delivered event cannot be cancelled by a stale caller.
+    pub fn cancelPaste(self: *Broker, event: Paste) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const stored = self.pastes.getPtr(event.location);
+        if (stored.*) |pending| {
+            if (!pending.delivered and std.meta.eql(event, pending.event)) stored.* = null;
+        }
+    }
+
     /// Check before input and arm only once the complete notification
     /// has entered the ordered PTY queue.
     pub fn pasteDelivery(self: *Broker, event: Paste, now: u64, stage: enum { check, commit }) bool {
@@ -2451,5 +2462,32 @@ test "Kitty paste permission cannot cross focus offer location mode reset or dea
         try feed(&terminal, request);
         try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, now));
         try std.testing.expect(broker.prompt(now) != null);
+    }
+}
+
+test "Kitty failed notification submission retires only the exact unarmed reservation" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = Broker.init(threaded.io());
+    defer broker.deinit();
+    broker.payload_reads = true;
+    broker.paste_events = true;
+    try std.testing.expect(broker.updateFocus(1, .{ .primary = .ready }, 0));
+    for (std.enums.values(Terminal.KittyLocation)) |location| {
+        const opposite: Terminal.KittyLocation = if (location == .primary) .clipboard else .primary;
+        const other = broker.reservePaste(1, 1, opposite, paste_secret, 1).?;
+        const failed = broker.reservePaste(1, 1, location, paste_secret, 1).?;
+        broker.cancelPaste(failed);
+        try std.testing.expect(broker.pastes.get(location) == null);
+        try std.testing.expect(!broker.pasteDelivery(failed, 2, .commit));
+        try std.testing.expect(broker.pasteDelivery(other, 2, .check));
+        const next = broker.reservePaste(1, 1, location, "fedcba9876543210fedcba9876543210", 2).?;
+        broker.cancelPaste(failed);
+        try std.testing.expect(broker.pasteDelivery(next, 2, .check));
+        try std.testing.expect(broker.pasteDelivery(next, 2, .commit));
+        broker.cancelPaste(next);
+        try std.testing.expect(broker.pastes.get(location).?.delivered);
+        try std.testing.expect(broker.pasteDelivery(other, 2, .commit));
     }
 }

@@ -43809,7 +43809,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Wattle Wayland host with clipboard reads and optional primary selection
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:pasteEventGeneration
     - howl-vt/src/clipboard.zig:encodePaste
@@ -43839,6 +43839,12 @@ reconciliation:
       relation: protocol-family
     - file: howl-app/src/main.zig
       test: clipboard transfer refusals use the bounded window notice
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty failed notification submission retires only the exact unarmed reservation
+      relation: protocol-family
+    - file: howl-vt/src/clipboard.zig
+      test: Kitty notification encoding frees every partial allocation before retry
       relation: protocol-family
     verified_subset: Private KWin with a raw PTY child verified detection, save and restore, RIS, both
       gestures, binary and 1 MiB reads, no payload from listing, empty inventory, ordinary and bracketed
@@ -43890,11 +43896,33 @@ reconciliation:
       instead reach only the newly active pane. This is observed incorrect request-origin routing by
       opt-in tmux passthrough, not successful native multipane support. The outer host owns one PTY and
       cannot independently identify tmux's internal panes. Do not treat passthrough as pane isolation.
-    boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
-    not_full_because: Qualify replacement between the worker's pasteDelivery check and commit, when the listing enters
-      ordered input but the credential must stay powerless. Qualify notification allocation failure and startup capability
-      with the ordinary clipboard provider absent but primary available. The tested native mux limitations are external;
-      neither arbitrary passthrough pane isolation nor native support by those multiplexers is a Howl obligation.
+      A disposable archived-source worker pauses after actual ordered PTY input admission and before password
+      commitment. Independent real Wayland peers replace either selection during that interval. Both ordinary
+      and primary notifications remain complete, but selected replacement denies the credential commit;
+      the subsequent named read requires fresh consent and can be denied without a provider callback.
+      Opposite replacement preserves the exact one-use authority. Fresh gestures recover both selections,
+      and all replays require new consent. Four live race schedules complete with four explicit payload
+      callbacks and no unintended receives. The existing ordinary-provider prerequisite is verified with
+      the Wattle ordinary device disabled at startup while the primary owner is actually attached. Mode
+      query and set both report unsupported zero; ordinary read yields ENOSYS, primary middle paste keeps
+      bracketed text, and a primary payload read still requires an explicit fresh decision. No positive
+      mode support is claimed for this configuration.
+      Actual notification encoder and worker queue-copy allocation failure on both selections originally
+      stalled ordinary input behind a full blocking stderr pipe. Classify OutOfMemory through the existing
+      bounded transfer notice, and retire the exact unarmed reservation and saved offer on failed submit.
+      All four corrected live allocation cases retain a full 4096-byte stderr pipe while the following key
+      reaches the child; no partial notification or provider access occurs, and fresh gestures recover.
+      A maintained encoder test fails every allocation with remap refused in six selection/list-size
+      shapes, compares exact successful retry bytes and verifies balanced cleanup. The maintained broker
+      test proves failed submission cannot cancel a newer or delivered event or the opposite selection.
+      No persistent fault control or changed capability prerequisite.
+    boundary: FULL applies to the selected Wattle host paste-event consumer with the ordinary clipboard
+      provider and payload reads, and optional primary selection. It includes the exact startup fallback,
+      atomic metadata notification admission, one-use credential lifetime, selection and focus fencing,
+      allocation refusal and ordered PTY delivery. The C facade remains caller-owned and grants no host
+      authority. The primary-only startup proof disables the ordinary Wattle device, not the compositor's
+      advertised global. Native tmux/Zellij negotiation and internal pane routing are external limitations;
+      generic passthrough is not pane isolation. No persistent credential or reusable write consent.
   applies_to:
     clauses:
     - kitty_clipboard.password

@@ -803,7 +803,7 @@ pub const App = struct {
             error.InvalidClipboardText => self.setNotice("Paste requires valid UTF-8 text without NUL bytes"),
             error.InvalidDrop => self.setNotice("Drop requires valid nonempty text or local file URLs"),
             error.StaleDrag, error.StaleDrop => self.setNotice("Drop is no longer available"),
-            error.ReadLimit, error.ReadBudget, error.InputQueueFull, error.InputBackpressured, error.SourceBudget, error.SourceLimit => self.setNotice("Clipboard transfer is busy"),
+            error.OutOfMemory, error.ReadLimit, error.ReadBudget, error.InputQueueFull, error.InputBackpressured, error.SourceBudget, error.SourceLimit => self.setNotice("Clipboard transfer is busy"),
             error.CopyLimit => self.setNotice("Selection exceeds copy capacity"),
             error.NoSelection => self.setNotice("No text selected"),
             error.StaleSelection, error.SelectionContextChanged, error.SelectionEvicted => self.setNotice("Selection is no longer available"),
@@ -1016,6 +1016,10 @@ pub const App = struct {
         defer std.crypto.secureZero(u8, bytes);
         const event = broker.reservePaste(destination.worker, mode, location, &password, self.clipboardNow()) orelse return error.NoClipboardDestination;
         self.paste_offers.set(location, .{ .digest = event.digest, .offer = offer });
+        errdefer {
+            broker.cancelPaste(event);
+            self.paste_offers.set(location, null);
+        }
         try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
         return true;
     }
@@ -2807,6 +2811,7 @@ test "clipboard transfer refusals use the bounded window notice" {
         .{ error.InvalidDrop, "Drop requires valid nonempty text or local file URLs" },
         .{ error.StaleDrop, "Drop is no longer available" },
         .{ error.InputQueueFull, "Clipboard transfer is busy" },
+        .{ error.OutOfMemory, "Clipboard transfer is busy" },
         .{ error.SourceBudget, "Clipboard transfer is busy" },
         .{ error.CopyLimit, "Selection exceeds copy capacity" },
         .{ error.NoSelection, "No text selected" },
