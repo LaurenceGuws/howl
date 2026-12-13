@@ -300,34 +300,68 @@ test "reverse history selects the exact bounded current semantic line" {
 
 test "clear scrollback drops cells but preserves bounded current output evidence" {
     const allocator = std.testing.allocator;
-    var terminal = try Terminal.initWithHistory(allocator, 2, 2, 2);
-    defer terminal.deinit();
+    for ([_][]const u8{ "\x1b[3J", "\x9b?3J" }) |clear| {
+        var terminal = try Terminal.initWithHistory(allocator, 2, 2, 2);
+        defer terminal.deinit();
 
-    try feedChanged(&terminal, "abcdefghijkl");
-    try feedChanged(&terminal, "\x1b[3J");
-    const cleared = terminal.semanticView(0);
-    try std.testing.expectEqual(@as(u32, 0), cleared.history_count);
-    try std.testing.expectEqual(@as(u21, 'i'), cleared.cellAt(0, 0));
-    try std.testing.expectEqual(@as(u21, 'l'), cleared.cellAt(1, 1));
+        try feedChanged(&terminal, "old\r\nabcdefghijkl");
+        const before = terminal.semanticView(0);
+        try std.testing.expectEqual(@as(u32, 2), before.history_count);
+        const frontier = before.history_row_base + before.history_count;
+        const old_point: Terminal.TextRange = .{
+            .start = .{ .row = @intCast(before.history_row_base), .col = 0 },
+            .end = .{ .row = @intCast(before.history_row_base), .col = 0 },
+        };
+        const live_point: Terminal.TextRange = .{
+            .start = .{ .row = @intCast(frontier), .col = 0 },
+            .end = .{ .row = @intCast(frontier), .col = 0 },
+        };
+        const prior_copy = try terminal.copyText(allocator, old_point, 64);
+        defer allocator.free(prior_copy);
+        try std.testing.expectEqualStrings("e", prior_copy);
+        try feedChanged(&terminal, clear);
+        const cleared = terminal.semanticView(0);
+        try std.testing.expectEqual(frontier, cleared.history_row_base);
+        try std.testing.expectError(error.InvalidRange, terminal.copyText(allocator, old_point, 64));
+        const live_copy = try terminal.copyText(allocator, live_point, 64);
+        defer allocator.free(live_copy);
+        try std.testing.expectEqualStrings("i", live_copy);
+        try std.testing.expectEqual(@as(u32, 0), cleared.history_count);
+        try std.testing.expectEqual(@as(u21, 'i'), cleared.cellAt(0, 0));
+        try std.testing.expectEqual(@as(u21, 'l'), cleared.cellAt(1, 1));
 
-    var output = switch (try terminal.copyLogicalOutput(allocator, 0, 4, 64)) {
-        .output => |value| value,
-        else => return error.UnexpectedOutputResult,
-    };
-    defer output.deinit();
-    try std.testing.expectEqualStrings("abcdefghijkl", output.open_line);
+        var output = switch (try terminal.copyLogicalOutput(allocator, 0, 4, 64)) {
+            .output => |value| value,
+            else => return error.UnexpectedOutputResult,
+        };
+        defer output.deinit();
+        try std.testing.expectEqualStrings("old", output.text);
+        try std.testing.expectEqualStrings("abcdefghijkl", output.open_line);
 
-    try terminal.resize(2, 8);
-    const widened = terminal.semanticView(0);
-    try std.testing.expectEqual(@as(u21, 'i'), widened.cellAt(0, 0));
-    try std.testing.expectEqual(@as(u21, 'l'), widened.cellAt(0, 3));
-    try std.testing.expectEqual(@as(u21, 0), widened.cellAt(0, 4));
-    var wide_output = switch (try terminal.copyLogicalOutput(allocator, 0, 4, 64)) {
-        .output => |value| value,
-        else => return error.UnexpectedOutputResult,
-    };
-    defer wide_output.deinit();
-    try std.testing.expectEqualStrings("abcdefghijkl", wide_output.open_line);
+        try terminal.resize(2, 8);
+        const widened = terminal.semanticView(0);
+        try std.testing.expectEqual(@as(u21, 'i'), widened.cellAt(0, 0));
+        try std.testing.expectEqual(@as(u21, 'l'), widened.cellAt(0, 3));
+        try std.testing.expectEqual(@as(u21, 0), widened.cellAt(0, 4));
+        var wide_output = switch (try terminal.copyLogicalOutput(allocator, 0, 4, 64)) {
+            .output => |value| value,
+            else => return error.UnexpectedOutputResult,
+        };
+        defer wide_output.deinit();
+        try std.testing.expectEqualStrings("old", wide_output.text);
+        try std.testing.expectEqualStrings("abcdefghijkl", wide_output.open_line);
+        try std.testing.expectError(error.InvalidRange, terminal.copyText(allocator, old_point, 64));
+        try std.testing.expectEqual(frontier, widened.history_row_base);
+        // Reverse-scroll on an empty store cannot reconstruct an erased row
+        // from independent output evidence.
+        try feedChanged(&terminal, "\x1b[+T");
+        const restored = terminal.semanticView(0);
+        try std.testing.expectEqual(frontier, restored.history_row_base);
+        try std.testing.expectEqual(@as(u32, 0), restored.history_count);
+        try std.testing.expectEqual(@as(u21, 0), restored.cellAt(0, 0));
+        try std.testing.expectEqual(@as(u21, 'i'), restored.cellAt(1, 0));
+        try std.testing.expectError(error.InvalidRange, terminal.copyText(allocator, old_point, 64));
+    }
 }
 
 test "evicted external scalar cells remain output evidence but never reflow" {

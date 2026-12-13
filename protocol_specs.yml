@@ -36311,25 +36311,73 @@ reconciliation:
   same_wire_conflict_winner: none
   id: ed-ps3-extension
   implementation_assessment:
-    as_of: '2026-11-23'
+    as_of: '2026-12-13'
     scope: CSI Ps J / CSI ? Ps J, Ps=3; erase retained scrollback, not visible cells
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:decodeCsi
     - howl-vt/src/terminal.zig:decodePrivateCsi
     - howl-vt/src/screen.zig:eraseDisplay
+    - howl-vt/src/terminal.zig:csiProcess
+    - howl-vt/src/screen.zig:clearScrollback
+    - howl-vt/src/history_store.zig:dropOldest
+    - howl-vt/src/graphics.zig:evictBefore
     tests:
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: 'terminal: libvterm ED3 callback gate differs from native scrollback clearing'
     - file: howl-vt/src/screen/history_test.zig
       test: 'screen history: ED 3 clears scrollback history'
-    verified_subset: Ordinary and DEC-private Ps=3 dispatch to the same VT-owned history-clearing action. Existing end-to-end
-      tests assert visible text survives and no-repeat is inert.
-    not_full_because: Original xterm/DEC parameter and bank/graphics/history lifecycle requirements have not been exhaustively
-      enumerated and proven against all relevant boundaries.
-    boundary: Current canonical VT only; app/render/backend conformance and broad discovery inventory have not been assessed.
+    - file: howl-vt/src/terminal.zig
+      test: "ED3 clears only active-bank retained rows across exact scalar grammar and splits"
+    - file: howl-vt/src/terminal.zig
+      test: "ED3 retires expired placements and anonymous bytes without touching surviving resources"
+    - file: howl-vt/src/terminal.zig
+      test: "ED3 empty history preserves cells and follows existing pending-wrap cancellation"
+    - file: howl-vt/src/terminal.zig
+      test: "Kitty image tail survives bounded history eviction and ED3 without changing source geometry"
+    - file: howl-vt/test/unit/terminal_test.zig
+      test: "clear scrollback drops cells but preserves bounded current output evidence"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: pinned Kitty ED EL reject extra operands before text or graphics mutation"
+    verified_subset: >-
+      Preserved xterm ctlseqs (SHA-256 8c62d6c9f72af9f53c4744526132fee39630f465fd8d431766929faf1454e47f,
+      lines 608-619) documents ordinary and selective Ps=3 saved-line erasure as an
+      xterm extension rather than a DEC standard parameter. Pinned xterm
+      5afc76e089167da6d07c49334d0bf350377f6c0a charproc.c CASE_ED/CASE_DECSED and
+      util.c do_erase_display (1956-2018) share saved-line erasure without clearing
+      the visible cells; eraseSavedLines is a host resource defaulting true
+      (charproc.c 443, xterm.man 3710-3713). Its scalar controls reject subparameters
+      at charproc.c 3490-3537. A red regression reproduced unintended history erasure
+      from CSI 3 : J. The shared ED/EL admission now rejects colon subparameters;
+      existing trailing-semicolon, scalar arity and selector policies remain.
+      Six ordinary/private valid spellings and 51 malformed or unsupported forms,
+      both banks and both incoming CSI framings independently, every split, give
+      144 valid-command and 1270 negative schedules. Verify exact visible cells and
+      row generations in both banks, cursor/savepoints/mode, history contents and
+      frontier, earlier replies, image identity and independent output range.
+      Primary ED3 advances the retention frontier by exactly the dropped count;
+      alternate ED3 cannot reach hidden primary history. No bounded-history loss
+      signal or attempted allocation/remap. Empty repeat is inert; eight explicit
+      empty-history/pending-wrap cases preserve the existing common erase cancellation
+      behavior without changing visible cells or history identity.
+      Ordinary and selective composed graphics controls retire only fully expired
+      primary placements, reclaim the unreachable anonymous decoded allocation,
+      preserve named content, surviving crossing/live placements and the hidden
+      bank, and leave their original source geometry unchanged. Existing tail proof
+      extends through later eviction. Exact old selection coordinates become invalid
+      and live coordinates remain accessible. Both spellings retain finalized and
+      incomplete logical-output evidence independently; resize and reverse history
+      scroll never reconstitute erased cells. No new erase or storage owner.
+    boundary: >-
+      FULL applies to the selected canonical Howl ED3 and DECSED3 extension with
+      existing active-bank saved-line lifetime and common erase pending-wrap policy,
+      not xterm's complete global saved-line/resource configuration, DECSED generally
+      or the competing Kitty visible-display erase. Retained logical-output evidence,
+      named image resources and reusable storage are independent of projected history;
+      ED3 is not secure memory wiping or a guarantee of deleting every transcript.
+      Host selection presentation and other ED/EL selectors remain separate scopes.
   applies_to:
     clauses:
     - dec_vt240.sed
