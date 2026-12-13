@@ -445,8 +445,13 @@ fresh press/release authorizes only that broker ticket; publication uses
 the release's exact one-use selection authority, retired on newer input,
 focus loss, replacement of that selection or expiry. Each prompt names
 the requested selection. Approval can publish an opaque MIME bundle
-or clear that selection. Aliases share a captured blob. Each approved Kitty
-write can carry up to 64 MiB of unique payload. Each selection retains
+or clear that selection. Aliases share a captured blob. Each direct name
+and alias must fit one Wayland offer (4083 bytes per name). The complete
+inventory can contain 256 names and 4096 bytes including one terminator
+per name. An oversized name or byte total returns EINVAL. A 257th type
+returns EFBIG. These refusals preserve the previous selection.
+
+Each approved Kitty write can carry up to 64 MiB of unique payload. Each selection retains
 up to 128 MiB across four sources so a full replacement can coexist
 with the previous offer. It allocates on demand. VT staging has its own
 64 MiB bound. Source or byte contention returns EBUSY. DONE acknowledges local queue admission.

@@ -42922,7 +42922,10 @@ reconciliation:
       no guarantee of compositor selection or client receipt. Require exact consent and trigger, capture immutable
       bytes per distinct blob and retain shared aliases. An observed replacement or local copy revokes only uncommitted
       work on that selection. Check the exact release trigger on the corresponding Wattle owner. Record an admitted
-      outcome once even under reply pressure. Publication grants no read, token or paste advertisement.
+      outcome once even under reply pressure. Check each direct name and alias against the Wattle offer
+      message bound before creating a source. A name exceeding that limit or the aggregate metadata
+      budget produces EINVAL. A 257th distinct name exceeds VT staging capacity and produces EFBIG.
+      Publication grants no read, token or paste advertisement.
   selects:
     kitty.clipboard.native-local-submission: effect
   reason: The originating implementation commits locally. The earlier SDL probe also showed that provider return
@@ -42933,7 +42936,9 @@ reconciliation:
     local commit without external acknowledgement. Installed SDL3.4.20 native private-seat probe receipt 902394710de71637767366b19a25936cbf3fe7b168f92b0d6ee8623c028082a7
     records false registration with externally readable offer and true return/owner event without external selection.
     The 2026-11-27 adapter fault tests and private Wayland client checks used SDL. For the Wattle host, compare
-    howl-app/src/clipboard.zig with wattle-platform/src/clipboard.zig at the build.zig.zon pin 1de4ce5b.
+    howl-app/src/clipboard.zig with wattle-platform/src/clipboard.zig at the build.zig.zon pin 2662502b.
+    The Wattle zoo publication preflight test injects allocation refusal on both transports and selections.
+    It verifies that an unencodable offer leaves the prior source, queue and trigger intact.
     Kitty docs/clipboard.rst lines 129-154 require acceptance of at least 64MB.
   implementation_policy: targeted
   implementation_assessment:
@@ -42974,11 +42979,16 @@ reconciliation:
       request returned EFBIG before DSR and the peer still retrieved the complete second offer.
       An independent private Wayland peer also verified consecutive 64 MiB primary offers, EFBIG on the first
       excess byte, preservation of the second offer and an approved clear. The ordinary bytes stayed unchanged.
+      On Howl 5278131 a 4084-byte direct name or primary alias broke the Wayland connection. At the new pin,
+      both selections accepted 4083-byte names and aliases. Independent readers verified each of 256 types
+      in a 4096-byte inventory. Direct, alias and later-entry overflows returned EINVAL before DSR, as did
+      4097 metadata bytes. A 257th name returned EFBIG. Both previous selections stayed readable after
+      every refusal. A fresh write replaced each on the original connection.
     boundary: Each selection has four sources sharing 128 MiB of retained payload allocated on demand. This permits capture
       before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
       maps to EBUSY. DONE still guarantees only local acceptance.
     not_full_because: The live cases do not exhaust simultaneous slow receivers, allocation failure, transfer cancellation,
-      metadata limits or backend combinations.
+      metadata combinations or backend combinations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43012,7 +43022,7 @@ reconciliation:
     Kitty a79f376b85fd95e3dfd0589877123996bacd4184 clipboard.rst SHA256 a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9
     lines50-102 and clipboard.py650-682; author bare period listing without a double prompt, OK/DATA/DONE and opening
     errors. The 2026-11-27 private Wayland provider observed zero payload callbacks on the SDL host. The Wattle host
-    uses selection and inventory in wattle-platform/src/clipboard.zig at the build.zig.zon pin 1de4ce5b.
+    uses selection and inventory in wattle-platform/src/clipboard.zig at the build.zig.zon pin 2662502b.
   implementation_policy: targeted
   implementation_assessment:
     as_of: '2026-12-13'
