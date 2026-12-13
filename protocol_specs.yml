@@ -43240,7 +43240,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: PTY worker scheduling, Wattle host consent and revocation for both selections
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-app/src/terminal.zig:Terminal
     - howl-app/src/terminal.zig:State
@@ -43288,11 +43288,28 @@ reconciliation:
       publication. One incomplete resize recovery exposed absent KWin motion at a stationary screen point;
       the old surface-local coordinate was outside the new hitbox. Both targeted refreshed-motion controls
       passed, with conservative stationary-click refusal preserved. No source behavior changed.
-    boundary: Synthetic and kitten PTY clients with private input on one host and compositor, including trace-only
-      actual expiry and presentation interleavings. No inferred surface-local pointer coordinate after resize.
-    not_full_because: Qualify actual input arriving before the first prompt frame callback and a held pre-arm press released
-      after arming; neither may decide the prompt. Qualify the fail-closed minimum geometry boundary with a fresh recovery.
-      Held press through expiry, replacement and reconfiguration is already qualified on the selected host.
+      The remaining frame-admission boundary is qualified by a disposable trace-only archived app and a private
+      libwayland event-queue witness. Hold the exact actual surface frame callback on a separate queue while default
+      pointer events continue. No callback or input serial is fabricated; the original dispatcher receives its real
+      done event when released. Both selections exercise a complete fresh click before callback delivery and a press
+      before delivery held through prompt arming. The trace proves the exact candidate and frame count, valid
+      pre-arm press with no displayed consent, and no retained press on release. In the held case an independent
+      opposite-selection event wakes transport before the original release; the armed prompt still cannot decide
+      from that release. Only a fresh separate gesture produces DONE. Both normal and traced builds deny at
+      actual logical extents 299x188 and 300x187, and fresh requests succeed at 300x188 on both selections.
+      The trace verifies no candidate or armed prompt at either too-small extent. Twelve final live scenarios
+      yield twelve exact fresh publications and eight geometry EPERM responses; no premature publication.
+      Independent readers verify binary data and aliases. An initial held-press fixture used a blocked PTY title
+      update as its wake; delivery and release reached the same turn before arming. That safe but incomplete
+      ordering is excluded from final cases. The corrected opposite-selection wake proves the intended order.
+      No runtime code changed. The callback is a client-delivered frame receipt, not a claim of physical scanout.
+    boundary: FULL applies to the selected Wattle host consent and PTY worker lifecycle on the admitted
+      host path. Exact prompt occurrence, frame callback and input-drain fences, current geometry/focus,
+      explicit fresh pointer decision, deadlines, revocation, hangup and ordered retirement are qualified.
+      Live controls use private KWin and real selected provider paths; deterministic worker proofs cover
+      exact scheduling and failure boundaries. No inferred pointer position, unselected backend, reusable
+      write consent, payload grant or paste gesture policy is claimed. Actual provider submission remains
+      a separate assessment.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
