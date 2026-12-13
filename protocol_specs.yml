@@ -43706,12 +43706,22 @@ reconciliation:
       named read for the exact binary representation on its original selection. Wrapped mode disable restores
       bracketed fallback. This is opt-in single-pane transport, not native tmux mode negotiation or multipane
       routing support. All 36 final case executions pass, with 12 payload callbacks for explicit reads and
-      bracketed text paste only. No product code changes.
+      bracketed text paste only. No product code changes. In a separate private tmux server with passthrough
+      enabled and two actual panes, both selections and both pane origins exercised stable and switched
+      recipient controls. All eight unrouted notifications reached only the pane active at gesture delivery.
+      Hold the explicit named read's provider pipe open, select the other pane if required, then complete
+      the synthetic 17-byte transfer. All eight outer replies preserve the sanitized original request ID
+      and exact payload. All four stable-pane replies reach their origin; all four switched-pane replies
+      instead reach only the newly active pane. This is observed incorrect request-origin routing by
+      opt-in tmux passthrough, not successful native multipane support. The outer host owns one PTY and
+      cannot independently identify tmux's internal panes. Do not treat passthrough as pane isolation.
     boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
     not_full_because: Stalled delivery with mode cycling, replacement and expiry is qualified in the tested
       worker and real PTY schedules. Direct and opt-in single-pane tmux transport are qualified; native
-      tmux and Zellij MIME negotiation are not supported in the tested releases. Multipane routing belongs
-      to the multiplexer and is not qualified. Other concurrent delivery/permission schedules remain open.
+      tmux and Zellij MIME negotiation are not supported in the tested releases. Actual tmux 3.8a passthrough
+      delivers delayed replies to the active rather than originating pane; this external routing limitation
+      is not a missing outer-terminal mechanism. Native multipane routing is not claimed. Other concurrent
+      delivery/permission schedules remain open.
   applies_to:
     clauses:
     - kitty_clipboard.password
