@@ -7286,7 +7286,8 @@ pub const Terminal = struct {
     allocator: std.mem.Allocator,
     stream_state: TerminalStreamState,
     screen_state: ScreenSet,
-    graphics: graphics_mod.Plane,
+    // Keep the fixed placement table out of by-value Terminal construction.
+    graphics: *graphics_mod.Plane,
     modes: modes_mod.State = .{},
     view_visibility: Visibility = .potentially_visible,
     saved_all_modes: SavedAllModes = .{},
@@ -7330,49 +7331,12 @@ pub const Terminal = struct {
             @panic("terminal mutation during prepared resize");
     }
 
-    fn initWithScreensInto(
-        terminal: *Terminal,
-        allocator: std.mem.Allocator,
-        stream_state: TerminalStreamState,
-        state: Screen,
-        alt_state: Screen,
-    ) void {
-        terminal.* = .{
-            .occurrence_identity = allocateOccurrenceIdentity(),
-            .allocator = allocator,
-            .stream_state = stream_state,
-            .screen_state = ScreenSet.init(state, alt_state),
-            .graphics = graphics_mod.Plane.init(allocator),
-            .properties = properties.State.init(allocator),
-            .reply_buffer = replies.Buffer.init(allocator),
-            .consequences = consequences.State.init(allocator),
-        };
-    }
-
-    fn initWithScreens(
-        allocator: std.mem.Allocator,
-        stream_state: TerminalStreamState,
-        state: Screen,
-        alt_state: Screen,
-    ) Terminal {
-        var terminal: Terminal = undefined;
-        initWithScreensInto(&terminal, allocator, stream_state, state, alt_state);
-        return terminal;
-    }
-
     /// Initialize terminal state with owned primary and alternate cell storage.
     ///
     /// Both dimensions must be nonzero. The caller owns the returned terminal
     /// and must call `deinit`.
     pub fn init(allocator: std.mem.Allocator, rows: u16, cols: u16) InitError!Terminal {
-        try validateDimensions(rows, cols);
-        var stream_state = try TerminalStreamState.init(allocator);
-        errdefer stream_state.deinit();
-        var state = try Screen.initWithCells(allocator, rows, cols);
-        errdefer state.deinit(allocator);
-        var alt_state = try Screen.initWithCells(allocator, rows, cols);
-        errdefer alt_state.deinit(allocator);
-        return initWithScreens(allocator, stream_state, state, alt_state);
+        return initWithHistory(allocator, rows, cols, 0);
     }
 
     /// Initialize terminal state with owned cells and bounded primary history.
@@ -7408,7 +7372,20 @@ pub const Terminal = struct {
         errdefer state.deinit(allocator);
         var alt_state = try Screen.initWithCells(allocator, rows, cols);
         errdefer alt_state.deinit(allocator);
-        initWithScreensInto(terminal, allocator, stream_state, state, alt_state);
+        const graphics = try allocator.create(graphics_mod.Plane);
+        // Initialize directly in owned storage. Returning Plane by value
+        // materializes its full placement table on the debug stack.
+        graphics.* = .{ .allocator = allocator };
+        terminal.* = .{
+            .occurrence_identity = allocateOccurrenceIdentity(),
+            .allocator = allocator,
+            .stream_state = stream_state,
+            .screen_state = ScreenSet.init(state, alt_state),
+            .graphics = graphics,
+            .properties = properties.State.init(allocator),
+            .reply_buffer = replies.Buffer.init(allocator),
+            .consequences = consequences.State.init(allocator),
+        };
     }
 
     /// Release Terminal resources.
@@ -7417,6 +7394,7 @@ pub const Terminal = struct {
         const allocator = self.allocator;
         self.discardKittyWrite();
         self.graphics.deinit();
+        allocator.destroy(self.graphics);
         self.consequences.deinit();
         self.properties.deinit();
         self.reply_buffer.deinit();
@@ -8527,7 +8505,7 @@ pub const Terminal = struct {
         return .{
             // zig-audit: acknowledge ptr_cast
             // reason: This boundary owns or proves the concrete pointee layout; the cast only adapts it to the C/opaque ABI without changing address or lifetime.
-            .plane = @ptrCast(&self.graphics),
+            .plane = @ptrCast(self.graphics),
             .bank = bank,
             .view = view,
             .visible_row_start = if (view.is_alternate_screen)

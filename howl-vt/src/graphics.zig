@@ -450,8 +450,8 @@ pub const Plane = struct {
     // Construction, teardown, and command dispatch
     // -------------------------------------------------------------------------
 
-    /// Initializes an empty plane borrowing `allocator` through `deinit`.
-    pub fn init(allocator: std.mem.Allocator) Plane {
+    // Standalone graphics tests own a local plane.
+    fn init(allocator: std.mem.Allocator) Plane {
         return .{ .allocator = allocator };
     }
 

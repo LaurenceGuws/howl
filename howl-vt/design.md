@@ -59,6 +59,11 @@ cannot make its cells return. Finalized output and the bounded semantic line at
 the cursor are retained independently as byte evidence. A successful terminal
 owns every allocation made through its initialization allocator until `deinit`.
 
+The terminal allocates its fixed graphics plane once during construction.
+This keeps the 16,384 placement slots out of by-value terminal copies.
+All constructors share the same in-place initialization and failure cleanup.
+Borrowed image views still expire at the next terminal mutation.
+
 ## Borrows and allocations
 
 Borrowed cells, history, metadata, graphics, reply bytes, and consequence
