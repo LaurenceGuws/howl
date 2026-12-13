@@ -43352,7 +43352,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Wattle Wayland clipboard and primary publication under the provider-local guarantee
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/clipboard.zig:KittyWriteData
     - howl-app/src/clipboard.zig:publishKitty
@@ -43404,12 +43404,26 @@ reconciliation:
       One excess byte in the same or a second format elicited the size error, preserved the previous offer
       and allowed a fresh write. Separate 2097411-byte binary and 13-byte UTF-8 text representations
       round-tripped together. Both wl-paste and kitten retrieved the exact text through its alias.
-    boundary: Each selection has four sources sharing 128 MiB of retained payload allocated on demand. This permits capture
-      before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
-      maps to EBUSY. DONE still guarantees only local acceptance.
-    not_full_because: Qualify Howl's composed provider allocation failure after the prepared move, retaining the previous
-      selection and mapping the real failure to EIO without replay when acknowledgement allocation or capacity blocks.
-      Wattle's independent capture tests cover its own three allocation sites and preflight. No unselected backend mandate.
+      A disposable archived-source Howl build supplies the actual pinned Wattle owners with a stable per-channel
+      allocator wrapper, without changing Wattle source or provider admission. Both selections publish an initial
+      binary offer and alias. After a fresh real presented consent and the exact prepared ownership move, each
+      of the three capture allocations is individually refused (source, representation ranges and immutable
+      payload). All six failures are actual OutOfMemory and map through publishKitty to EIO. The provider's
+      retained payload charge and metadata extent are unchanged; every temporary allocation is freed.
+      Independent readers retrieve the previous binary and alias on both selections during failed acknowledgement
+      admission. Thirty actual EIO serializer allocation failures preserve exact final head, reply prefix and
+      semantic/content revisions. Removing the provider fault while the acknowledgement remains blocked cannot
+      replay publication. Each recovered EIO precedes the later DSR exactly once, and every fresh successor
+      publication succeeds. Eight successful captures use three allocations each; eight source creations and
+      set-selection requests match the eight DONE outcomes. No failed publication creates a source. Both
+      provider allocators balance at close and the exact 46-descriptor baseline recovers. The previous broker
+      proof independently covers exact reply-capacity shortage. No production code changed.
+    boundary: FULL applies only to selected Wattle Wayland ordinary and primary provider-local submission.
+      Each selection has four sources sharing 128 MiB of retained payload allocated on demand, so replacement
+      can be captured before previous source retirement; VT staging is separately bounded at 64 MiB.
+      Source or budget contention maps to EBUSY. DONE guarantees local acceptance, not compositor selection
+      or external-client consumption. No grant of read, paste or reusable write authority. Other backends
+      and host payload admission remain separate scopes.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
