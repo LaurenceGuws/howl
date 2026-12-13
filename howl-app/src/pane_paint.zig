@@ -11,6 +11,16 @@ const colors = @import("colors.zig");
 /// Host focus/blink composition over one immutable cursor frame.
 pub const CursorDisplay = enum { shown, hidden, outline };
 
+/// Only a solid covering the entire surface can replace the black matte.
+pub fn opaqueBackground(snapshot: *const Snapshot) bool {
+    const base = switch (snapshot.background) {
+        .solid => |solid| solid,
+        else => return false,
+    };
+    return base.color.a == 255 and base.rect.x == 0 and base.rect.y == 0 and
+        base.rect.width == snapshot.surface.width and base.rect.height == snapshot.surface.height;
+}
+
 /// Check the dense resource identities before any backend mutation.
 pub fn validateResources(snapshot: *const Snapshot) !void {
     if (snapshot.graphics.images.len > output_limits.maximum_output_images) return error.ResourceLimit;
@@ -50,12 +60,12 @@ pub const Damage = struct {
     // reason: The concrete selected backend owns its checked target and synchronous repair submission.
     pub fn repair(self: *Damage, snapshot: *const Snapshot, sink: anytype) !void {
         errdefer self.invalidate();
-        const opaque_background = snapshot.background == .solid and snapshot.background.solid.color.a == 255;
+        const opaque_background = opaqueBackground(snapshot);
         if (self.content_revision != snapshot.content_revision) {
             const full = self.content_revision == null or self.visual_context != snapshot.visual_context or self.row_origin != snapshot.row_origin or self.row_count != snapshot.rows or
                 (self.text_blink_visible != null and self.text_blink_visible.? != snapshot.text_blink_visible);
             if (full) {
-                try sink.repairRange(0, snapshot.rows, null, false, true);
+                try sink.repairRange(0, snapshot.rows, null, false, !opaque_background);
             } else {
                 const consecutive = if (self.content_revision) |previous|
                     snapshot.content_revision > previous and snapshot.content_revision - previous == 1
@@ -109,7 +119,7 @@ pub const Damage = struct {
                     .y = @intCast(@as(u32, first) * snapshot.cell_height),
                     .width = snapshot.surface.width,
                     .height = (row - first) * snapshot.cell_height,
-                }, false, true);
+                }, false, !opaque_background);
             }
         }
         self.text_blink_visible = snapshot.text_blink_visible;

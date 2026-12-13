@@ -279,7 +279,7 @@ pub const Terminal = opaque {
             owned.frame_mutex.unlock(owned.io);
             // A producer may have skipped this short transfer mutex while credit was ready.
             // Retiring the pin must not strand a pending projection in the idle poll.
-            if (owned.credit.load(.acquire)) owned.wake();
+            if (owned.credit.load(.acquire) == .available) owned.wake();
         }
         try owned.projection.release(lease);
     }
@@ -401,7 +401,7 @@ const State = struct {
     // protected by the existing intent FIFO mutex, not the projection flag.
     visibility_admitted: bool = true,
     visibility_retry: bool = false,
-    credit: std.atomic.Value(bool) = .init(true),
+    credit: std.atomic.Value(enum(u8) { available, spent, waiting }) = .init(.available),
     new_frame: std.atomic.Value(bool) = .init(false),
     output_gate: OutputGate = .{},
     // Block only the content/viewport which failed; canonical service remains independent.
@@ -515,7 +515,7 @@ const State = struct {
         self.frame_mutex.lockUncancelable(self.io);
         defer {
             self.frame_mutex.unlock(self.io);
-            if (self.credit.load(.acquire)) self.wake();
+            if (self.credit.load(.acquire) == .available) self.wake();
         }
         if (!self.new_frame.load(.acquire)) return null;
         const lease = try self.projection.replaceWithDamage(if (previous) |lease| lease.* else null, hint, budget);
@@ -632,7 +632,7 @@ const State = struct {
             self.status.presentation_failure = null;
             self.mutex.unlock(self.io);
             self.output_gate.pending = true;
-            self.credit.store(true, .release);
+            self.credit.store(.available, .release);
             self.completeConfiguration(request, app_presentation.Geometry{
                 .cell_size = .{ .width = @intCast(geometry.cell_size.width), .height = @intCast(geometry.cell_size.height) },
                 .rows = geometry.rows,
@@ -851,7 +851,15 @@ const State = struct {
 
     /// Called only after successful presentation, or an explicit reveal.
     fn requestFrame(self: *State) void {
-        if (!self.credit.swap(true, .acq_rel)) self.wake();
+        if (self.credit.swap(.available, .acq_rel) == .waiting) self.wake();
+    }
+
+    // Only the worker spends credit. Arm a wake only when a publishable
+    // cut needs it. A concurrent grant either observes waiting or wins
+    // the race and is observed here before the worker can sleep.
+    fn projectionReady(self: *State) bool {
+        const observed = self.credit.cmpxchgStrong(.spent, .waiting, .acq_rel, .acquire) orelse return false;
+        return observed == .available;
     }
 
     fn pop(self: *State) ?Work {
@@ -1035,7 +1043,7 @@ const State = struct {
                 self.status.presentation_failure = null;
                 self.mutex.unlock(self.io);
                 self.output_gate.pending = true;
-                self.credit.store(true, .release);
+                self.credit.store(.available, .release);
             },
         }
     }
@@ -1156,16 +1164,16 @@ const State = struct {
         else
             false;
         if (!blocked and self.output_gate.pending and self.visible.load(.acquire) and
-            self.output_gate.released(observation.synchronizedOutput()) and self.credit.load(.acquire))
+            self.output_gate.released(observation.synchronizedOutput()) and self.projectionReady())
         {
             // Projection may skip a stalled GUI transfer; canonical service never waits for it.
             if (!self.frame_mutex.tryLock()) return result;
             defer self.frame_mutex.unlock(self.io);
-            std.debug.assert(self.credit.swap(false, .acq_rel));
+            std.debug.assert(self.credit.swap(.spent, .acq_rel) == .available);
             self.projection.prepare(self.viewport.offset) catch |failure| {
                 if (failure == error.PresentationBusy) {
                     self.store_busy = true;
-                    self.credit.store(true, .release);
+                    self.credit.store(.available, .release);
                     return result;
                 }
                 self.blocked_presentation = .{ .content_sequence = observation.contentSequence(), .history_offset = self.viewport.offset };
@@ -1278,7 +1286,7 @@ const State = struct {
                     const ms = remaining / std.time.ns_per_ms + @intFromBool(remaining % std.time.ns_per_ms != 0);
                     break :retry @as(i32, @intCast(@min(ms, std.math.maxInt(i32))));
                 } else null,
-                if (self.store_busy and self.visible.load(.acquire) and self.credit.load(.acquire)) @as(i32, 1) else null,
+                if (self.store_busy and self.visible.load(.acquire) and self.credit.load(.acquire) == .available) @as(i32, 1) else null,
                 // Hidden panes have no pixels to animate. A reveal wakes the
                 // worker and services current phase before publication.
                 if (self.visible.load(.acquire)) if (result.animation_wait_ms) |ms| @as(i32, @intCast(@min(ms, std.math.maxInt(i32)))) else null else null,
@@ -1447,6 +1455,29 @@ test "hidden presentation still drains one MiB and semantic input to the sole ca
     try std.testing.expectError(error.BorrowedKeyText, owner.submit(.{ .input = .{ .key = .{ .key = .{ .named = .enter }, .legacy_text = "borrowed" } } }));
 }
 
+test "projection credit wakes only a waiting worker in either grant order" {
+    const fd = try host_wake.open();
+    defer host_wake.close(fd);
+    // Only the credit and its descriptor participate in this handshake.
+    var state: State = undefined;
+    state.wake_fd = fd;
+    state.credit = .init(.spent);
+
+    // A grant before there is work stays available without a service turn.
+    state.requestFrame();
+    try std.testing.expect(state.projectionReady());
+    try std.testing.expectEqual(@as(u64, 0), try host_wake.drain(fd));
+
+    // Repeated service turns and grants still need exactly one wake.
+    state.credit.store(.spent, .release);
+    try std.testing.expect(!state.projectionReady());
+    try std.testing.expect(!state.projectionReady());
+    state.requestFrame();
+    state.requestFrame();
+    try std.testing.expectEqual(@as(u64, 1), try host_wake.drain(fd));
+    try std.testing.expect(state.projectionReady());
+}
+
 test "projection retry clears only worker output blockage and restores a credit" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -1470,14 +1501,14 @@ test "projection retry clears only worker output blockage and restores a credit"
         .status = .{ .presentation_failure = error.HostNotification },
         .blocked_presentation = .{ .content_sequence = 9, .history_offset = 2 },
         .output_gate = .{ .pending = false },
-        .credit = .init(false),
+        .credit = .init(.spent),
     };
     defer state.program_status_index.deinit();
     try state.apply(.retry_projection);
     try std.testing.expect(state.blocked_presentation == null);
     try std.testing.expect(state.status.presentation_failure == null);
     try std.testing.expect(state.output_gate.pending);
-    try std.testing.expect(state.credit.load(.acquire));
+    try std.testing.expect(state.credit.load(.acquire) == .available);
     try std.testing.expect(!state.new_frame.load(.acquire));
     try std.testing.expectEqual(before, core.terminal.observation().semanticSequence());
 }

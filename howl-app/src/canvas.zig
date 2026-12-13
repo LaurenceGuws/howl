@@ -43,8 +43,15 @@ const RetentionAdmission = enum {
     favorable,
     denied,
 
-    fn wantsDamage(self: RetentionAdmission) bool {
-        return self == .compare or self == .favorable;
+    // The diff counts commands in both cuts. Once narrow repairs have
+    // proved useful, allow one command per cell in each cut. Keep cold
+    // comparisons at one grid so dense replay does not pay twice.
+    fn damageBudget(self: RetentionAdmission, cells: usize) usize {
+        return switch (self) {
+            .replay, .denied => 0,
+            .compare => cells,
+            .favorable => 2 * cells,
+        };
     }
 };
 
@@ -70,8 +77,12 @@ const RepairWork = struct {
         }
     }
 
+    fn fullReplay(snapshot: *const Snapshot) u64 {
+        return range(snapshot, 0, snapshot.rows) + @intFromBool(!policy.opaqueBackground(snapshot));
+    }
+
     fn assess(self: RepairWork, resident: bool) RetentionAdmission {
-        const full = range(self.snapshot, 0, self.snapshot.rows) + 1;
+        const full = fullReplay(self.snapshot);
         const pixels = @as(u64, self.snapshot.surface.width) * self.snapshot.surface.height;
         // R54/R56: require one saved visit per 256 pixels to seed a
         // target. Below that many total visits even perfect damage
@@ -152,11 +163,12 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pub fn update(self: *Self, owner: *terminal.Terminal) !void {
             if (self.owner != null and self.owner != owner) return error.WrongTerminal;
             const previous = if (self.lease) |*held| held else null;
-            // The last cut can qualify for comparison before allocation.
-            // Bound comparison under the lock to one grid across both cuts.
-            const compare = if (!cpu and self.retention.admission.wantsDamage()) previous else null;
-            const cut = (if (compare) |held|
-                try owner.replaceFrameWithDamage(held, &self.selection_paint, @as(usize, held.snapshot.cols) * held.snapshot.rows)
+            const budget = if (cpu) 0 else if (previous) |held|
+                self.retention.admission.damageBudget(@as(usize, held.snapshot.cols) * held.snapshot.rows)
+            else
+                0;
+            const cut = (if (budget != 0)
+                try owner.replaceFrameWithDamage(previous.?, &self.selection_paint, budget)
             else
                 try owner.replaceFrame(previous, &self.selection_paint)) orelse return;
             self.lease = null;
@@ -504,9 +516,9 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                     .filter = .nearest,
                 });
             } else {
-                // Same opaque black matte and painter order as CPU repair.
+                // Keep the same matte policy as CPU and retained repair.
                 const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
-                try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
+                if (!policy.opaqueBackground(snapshot)) try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
                 try policy.content(Sink{ .owner = self, .canvas = content }, snapshot, 0, snapshot.rows, false);
             }
             try policy.selected(sink, snapshot, &self.selection_paint);
@@ -1022,6 +1034,20 @@ test "Wattle independent pixels prove depth order selection ink cursor and clipp
     try expectPixel(&pixels, snap.surface, 10, 10, 0x000000ff);
 }
 
+test "only an opaque background covering the pane replaces its matte" {
+    var snap = fixtureSnapshot();
+    try std.testing.expect(policy.opaqueBackground(&snap));
+    try std.testing.expectEqual(@as(u64, 1), RepairWork.fullReplay(&snap));
+    snap.background.solid.rect.width -= 1;
+    try std.testing.expect(!policy.opaqueBackground(&snap));
+    snap.background.solid.rect.width += 1;
+    snap.background.solid.rect.x = 1;
+    try std.testing.expect(!policy.opaqueBackground(&snap));
+    snap.background.solid.rect.x = 0;
+    snap.background.solid.color.a = 254;
+    try std.testing.expectEqual(@as(u64, 2), RepairWork.fullReplay(&snap));
+}
+
 test "Wattle translucent repair and text blink phase reconstruct without accumulated ink" {
     const a = std.testing.allocator;
     const renderer = try testRenderer(a, 4096);
@@ -1487,7 +1513,8 @@ test "active pane retention follows damage admits one target and returns to repl
         } else if (step <= 3) {
             // Touch most rows before and after admission, changing only
             // one resident glyph per row. Whole rows cannot qualify.
-            for (1..22) |row| try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};9H{s}", .{ row, if (step == 2) "a" else "D" }));
+            const after: usize = if (step == 3) 25 else 22;
+            for (1..after) |row| try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};9H{s}", .{ row, if (step == 2) "a" else "D" }));
         } else if (step == 4) {
             // Cursor-only changes may retain the same content target.
             try owner.feed("\x1b[12;12H");
@@ -1504,11 +1531,12 @@ test "active pane retention follows damage admits one target and returns to repl
         // Keep the previous cut pinned for the same comparison as the worker.
         var hint: state.HeldDamage = .{};
         if (step >= 1 and step <= 3) {
-            try std.testing.expect(candidate.retention.admission.wantsDamage());
+            const cells = 24 * 80;
             try std.testing.expectEqual(.budget, owner.damageFromHeld(0).status);
-            hint = owner.damageFromHeld(24 * 80);
+            if (step == 3) try std.testing.expectEqual(.budget, owner.damageFromHeld(cells).status);
+            hint = owner.damageFromHeld(candidate.retention.admission.damageBudget(cells));
             try std.testing.expectEqual(.ready, hint.status);
-            try std.testing.expectEqual(@as(usize, 21), hint.compared_rows);
+            try std.testing.expectEqual(@as(usize, if (step == 3) 24 else 21), hint.compared_rows);
         }
         if (owner.leased) owner.release();
         const cut = try owner.hold();
@@ -1521,7 +1549,7 @@ test "active pane retention follows damage admits one target and returns to repl
         try candidate.prepareRetainedCut(&supplied);
         if (step == 0) {
             // One visit short of cold admission still repays a resident target.
-            const full = RepairWork.range(snap, 0, snap.rows) + 1;
+            const full = RepairWork.fullReplay(snap);
             const pixels = @as(u64, snap.surface.width) * snap.surface.height;
             const work: RepairWork = .{ .snapshot = snap, .visits = full - (pixels - 1) / 256 };
             try std.testing.expectEqual(.compare, work.assess(false));

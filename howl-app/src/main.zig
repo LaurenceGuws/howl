@@ -1935,24 +1935,28 @@ pub const App = struct {
         // zig-audit: acknowledge catch_unreachable
         // reason: Exact frame borrow ends at successful completion.
         errdefer drawing.abort() catch unreachable;
-        try drawing.clear(rgb(colors.window));
-        try self.paintScene(try drawing.canvas(), colors);
+        try self.paintScene(drawing, colors);
         try drawing.end();
     }
-    fn paintScene(self: *App, root: DrawingCanvas, colors: Palette.Palette) !void {
+    fn paintScene(self: *App, drawing: if (compute) gpu.Frame else render.Frame, colors: Palette.Palette) !void {
+        const root = try drawing.canvas();
         const sink = Chrome{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
-        try self.header.draw(self, sink);
         self.cursor_deadline = null;
         self.painted_context = null;
         self.field_used = false;
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
+        // A single full-window panel can supply the frame clear directly.
+        const full_panel = result.panes == 1 and self.headerHeight() == 0 and
+            std.meta.eql(physical(places[0].rect, self.scale), render.FractionalRect.fromRect(root.bounds));
+        try drawing.clear(rgb(if (full_panel) colors.panel else colors.window));
+        try self.header.draw(self, sink);
         for (places[0..result.panes]) |place| {
             const p = self.tab().panes[place.pane].?;
             const status = p.snapshot();
             const rect = gestures.terminalContent(place.rect, status.closed);
-            try sink.fill(place.rect, colors.panel);
+            if (!full_panel) try sink.fill(place.rect, colors.panel);
             if (p.canvas.frame()) |cut| {
                 const placed = pointer.placement(rect, cut.surface, self.scale);
                 const focused = self.focused and place.pane == self.tab().tree.active and !self.overlay() and clipboard_ui.prompt(self) == null and !status.closed and p.graphics_failure == null;
@@ -2205,8 +2209,7 @@ const Presentation = struct {
         // reason: Exact recording lease until completion.
         errdefer drawing.abort() catch unreachable;
         const colors = try app.uiPalette();
-        try drawing.clear(rgb(colors.window));
-        try app.paintScene(try drawing.canvas(), colors);
+        try app.paintScene(drawing, colors);
         try drawing.end();
     }
 
