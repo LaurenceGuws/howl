@@ -1552,9 +1552,13 @@ test "top-margin multi-row scroll resumes history and keeps fixed image" {
     try feed(&terminal, &row);
     try terminal.setCellPixelSize(1, 1);
     try feed(&terminal, "\x1b[2;1H\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1;AQIDBA==\x1b\\" ++
-        "\x1b[3;1H\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1;AQIDBA==\x1b\\\x1b[1;2r\x1b[2");
+        "\x1b[3;1H\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1;AQIDBA==\x1b\\" ++
+        "\x1b[2;2H\x1b_Ga=T,f=32,s=1,v=2,i=9,C=1,q=2;AQIDBAUGBwg=\x1b\\\x1b[1;2r\x1b[2");
     try std.testing.expect(terminal.images(0).placement(0) != null);
     try std.testing.expect(terminal.images(0).placement(1) != null);
+    const crossing = terminal.images(0).placement(2).?;
+    const image_generation = terminal.images(0).content_generation;
+
     failing.fail_index = failing.alloc_index + 2;
     const blocked = try terminal.feedAtServiceBoundary("SX", 1);
     try std.testing.expectEqual(@as(usize, 1), blocked.consumed);
@@ -1563,6 +1567,8 @@ test "top-margin multi-row scroll resumes history and keeps fixed image" {
     try std.testing.expectEqual(@as(u32, 1), terminal.semanticView(0).history_count);
     try std.testing.expectEqual(@as(u16, 0), terminal.images(0).placement(0).?.row);
     try std.testing.expectEqual(@as(u16, 2), terminal.images(0).placement(1).?.row);
+    try std.testing.expectEqualDeep(crossing, terminal.images(0).placement(2).?);
+    try std.testing.expectEqual(image_generation, terminal.images(0).content_generation);
     failing.fail_index = std.math.maxInt(usize);
     const resumed = try terminal.feedAtServiceBoundary("X", 2);
     try std.testing.expectEqual(@as(usize, 1), resumed.consumed);
@@ -1572,6 +1578,8 @@ test "top-margin multi-row scroll resumes history and keeps fixed image" {
     try std.testing.expectEqual(@as(u21, 'B'), terminal.semanticView(2).cellAt(1, 0));
     try std.testing.expectEqual(@as(u16, 0), terminal.images(1).placement(0).?.row);
     try std.testing.expectEqual(@as(u16, 2), terminal.images(0).placement(1).?.row);
+    try std.testing.expectEqualDeep(crossing, terminal.images(0).placement(2).?);
+    try std.testing.expectEqual(image_generation, terminal.images(0).content_generation);
     try std.testing.expectEqual(@as(u21, 'X'), terminal.semanticView(0).cellAt(0, 0));
 }
 
@@ -1613,9 +1621,13 @@ test "multi-row OSC 66 keeps partial-margin images across history retry" {
     try feed(&terminal, &row);
     try terminal.setCellPixelSize(1, 1);
     try feed(&terminal, "\x1b[2;1H\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1;AQIDBA==\x1b\\" ++
-        "\x1b[4;1H\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1;AQIDBA==\x1b\\\x1b[1;3r\x1b[3;1H\x1b]66;s=3;X");
+        "\x1b[4;1H\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1;AQIDBA==\x1b\\" ++
+        "\x1b[3;2H\x1b_Ga=T,f=32,s=1,v=2,i=9,C=1,q=2;AQIDBAUGBwg=\x1b\\\x1b[1;3r\x1b[3;1H\x1b]66;s=3;X");
     try std.testing.expect(terminal.images(0).placement(0) != null);
     try std.testing.expect(terminal.images(0).placement(1) != null);
+    const crossing = terminal.images(0).placement(2).?;
+    const image_generation = terminal.images(0).content_generation;
+
     failing.fail_index = failing.alloc_index + 2;
     const blocked = try terminal.feedAtServiceBoundary("\x07Z", 1);
     try std.testing.expectEqual(@as(usize, 1), blocked.consumed);
@@ -1623,6 +1635,8 @@ test "multi-row OSC 66 keeps partial-margin images across history retry" {
     try std.testing.expectEqual(@as(u32, 1), terminal.semanticView(0).history_count);
     try std.testing.expectEqual(@as(u16, 0), terminal.images(0).placement(0).?.row);
     try std.testing.expectEqual(@as(u16, 3), terminal.images(0).placement(1).?.row);
+    try std.testing.expectEqualDeep(crossing, terminal.images(0).placement(2).?);
+    try std.testing.expectEqual(image_generation, terminal.images(0).content_generation);
     failing.fail_index = std.math.maxInt(usize);
     const resumed = try terminal.feedAtServiceBoundary("Z", 2);
     try std.testing.expectEqual(@as(usize, 1), resumed.consumed);
@@ -1630,6 +1644,8 @@ test "multi-row OSC 66 keeps partial-margin images across history retry" {
     try std.testing.expectEqual(@as(u32, 2), terminal.semanticView(0).history_count);
     try std.testing.expectEqual(@as(u16, 0), terminal.images(1).placement(0).?.row);
     try std.testing.expectEqual(@as(u16, 3), terminal.images(0).placement(1).?.row);
+    try std.testing.expectEqualDeep(crossing, terminal.images(0).placement(2).?);
+    try std.testing.expectEqual(image_generation, terminal.images(0).content_generation);
     try std.testing.expectEqual(@as(u21, 'X'), terminal.semanticView(0).cellAt(0, 0));
     try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(0, 3));
 }

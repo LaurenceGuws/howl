@@ -42265,24 +42265,102 @@ reconciliation:
       generalizes whole-placement containment to horizontal margins.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: Selected partial erasure and in-place horizontal-margin vertical row scroll
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/graphics.zig:selectErasedPlacements
     - howl-vt/src/graphics.zig:scrollColumnRows
+    - howl-vt/src/graphics.zig:compensateHistoryOrigin
     - howl-vt/src/terminal.zig:applySemantic
     tests:
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: Kitty partial text erasures preserve physical placements and remove only erased placeholder projections
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: Kitty row scrolls keep horizontal margin crossing image stationary
-    verified_subset: Selected wire cases preserve physical identity and data, remove erased virtual projection, and preserve
-      horizontal-crossing physical geometry while an inside placement moves. Existing Sixel geometry remains tested.
-    not_full_because: Top-anchored partial-region history origin compensation, viewport-edge extent, exact author ED2
-      geometry and remaining horizontal column-edit/protected erase behavior not exhaustively reconciled.
-    boundary: Canonical VT and selected native observation, no physical application or complete Kitty parity claim.
+    - file: howl-vt/src/terminal.zig
+      test: "Kitty top anchored history scroll compensates lower margin crossing roots"
+    - file: howl-vt/src/terminal.zig
+      test: "Kitty viewport right edge is not an interior horizontal margin"
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty ED2 retires every nonhistory physical root including offviewport references"
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty margin scroll leaves initially boundary-crossing placements stationary"
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty fitted placement margin clipping consumes padding before source pixels"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: Kitty margin scroll clips image source and geometric deletion coordinates"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: DEC selective ED clears placeholder projection without erasing unrelated physical images"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: selective ED retains DEC-protected projected image and retires only unprotected placeholder"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "Kitty ordinary ED2 reclaims local unreferenced data and keeps history and virtual prototypes"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "Kitty blank ordinary display clear releases unplaced data without canceling pending upload"
+    - file: howl-vt/test/unit/terminal_test.zig
+      test: "top-margin multi-row scroll resumes history and keeps fixed image"
+    - file: howl-vt/test/unit/terminal_test.zig
+      test: "multi-row OSC 66 keeps partial-margin images across history retry"
+    - file: howl-app/src/canvas.zig
+      test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
+    - file: howl-app/src/canvas.zig
+      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+    verified_subset: >-
+      Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 graphics-protocol.rst
+      1320-1337, screen.c 3188-3251, graphics.c 2535-2589 and 2626-2645 establish
+      independent physical image lifetime, whole-placement margin containment
+      and the ordinary complete-clear filter. Pinned Ghostty
+      5813c9461d5af78b6307a1254d00b1bc190eaccd
+      src/terminal/kitty/graphics_storage.zig 557-755 distinguishes in-place
+      and window-shift scrolling and clamps horizontal containment to the
+      physical right page edge. Preserve the established November 20 Howl
+      top-anchored history policy: contained roots retain absolute history
+      coordinates; fixed viewport rows compensate for committed origin motion.
+      Red tests reproduced three defects: crossing roots inside the lower
+      margin followed the history origin rather than remaining stationary;
+      page-right offviewport columns falsely prevented admitted scrolling;
+      ordinary ED2 missed nonhistory Kitty roots beyond viewport edges.
+      The existing row-scroll owner now compensates stationary Kitty crossing
+      roots as well as fixed rows and distinguishes interior right margins from
+      the physical page edge. The existing complete-clear selection includes
+      all nonhistory Kitty physical roots, preserving fully historical roots,
+      virtual prototypes, pending uploads and other banks. Non-Kitty selection
+      and scrolling behavior remain unchanged.
+      Fourteen partial erase/fill forms, both banks, both CSI input encodings,
+      none/DEC/ISO protection and every split give 1092 exact schedules with
+      unchanged physical placements, decoded bytes and graphics generations.
+      Virtual projection follows erased or protected cells; repeat idempotence
+      and exact earlier replies verified with allocator/remap denial.
+      Eight top-region history cases cross LF, NEL and both SU framings with
+      two history capacities and two scroll steps, preserving contained history
+      anchors, crossing/fixed viewport geometry, alternate identity and bytes.
+      Four right-edge cases cover both banks and scroll directions without
+      allocation, while true interior crossings remain stationary. Existing
+      source clipping, fit-padding, geometric deletion and named-image retention
+      tests remain green. The two real history allocation-retry proofs now include
+      exact lower-margin crossing placements through partial SU and sized-text
+      admission. ED2 owner test removes crossing-history/live and offviewport
+      roots while retaining historical and virtual resources, alternate bank
+      and offviewport non-Kitty data without allocation.
+      Four new actual pane cuts independently verify background-only partial
+      EL, stationary crossing and fixed pixels, admitted history motion and
+      blank live ED2. Retained CPU equals full repaint; actual RTX 3060 Vulkan
+      readback equals CPU at four clip geometries and three cursor presentations
+      per cut. All 394 pane comparisons pass, including 48 added here.
+    boundary: >-
+      FULL applies only to the selected independent physical Kitty text-erasure
+      and vertical row-scroll ownership, including ordinary ED2 selection and
+      existing DEC/ISO protection semantics. Keep the established local
+      top-anchored history retention policy for contained roots, rather than
+      claiming complete author behavior for scrolling into history. Exact
+      offviewport ED2 root admission is an owner-level witness, not a claim
+      every such anchor can be reached through a current visible cursor.
+      No change to selective complete erase policy, ED3, RIS, independent
+      horizontal column-edit policy, other graphics origins, quota, Wattle pin
+      or public ABI. No general relative/virtual placement family or physical
+      desktop acceptance claim.
   applies_to:
     clauses:
     - kitty_graphics.terminal-interaction

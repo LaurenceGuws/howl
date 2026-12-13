@@ -4408,9 +4408,9 @@ fn applyDisplayArchive(vt: *Terminal, count: u16) ScrollUpProgress {
     return progress;
 }
 
-// Primary top-anchored full-width rows are admitted one at a time. Their
-// image anchors remain in history coordinates; fixed rows below the margin move
-// with the screen origin. Eviction is applied at the feed boundary.
+// Primary top-anchored full-width rows are admitted one at a time. Contained
+// image anchors remain in history coordinates; stationary Kitty crossings and
+// fixed rows compensate for origin motion. Eviction occurs at the feed boundary.
 fn applyInputScrollUp(vt: *Terminal, count: u16) ScrollUpProgress {
     const screen = vt.screen_state.active();
     var progress: ScrollUpProgress = .{};
@@ -4433,8 +4433,8 @@ fn applyInputScrollUp(vt: *Terminal, count: u16) ScrollUpProgress {
     return progress;
 }
 
-// History moves the viewport origin; rows below a scrolling top region stay
-// fixed on screen, so only their absolute graphics anchors need translation.
+// History moves the viewport origin. Compensate stationary image roots using
+// the actual admitted row count, not a second history-eligibility rule.
 fn shiftFixedImages(vt: *Terminal, screen: *Screen, before: u64, after: u64) void {
     std.debug.assert(after >= before);
     var origin = before;
@@ -4442,7 +4442,7 @@ fn shiftFixedImages(vt: *Terminal, screen: *Screen, before: u64, after: u64) voi
         const amount: u16 = @intCast(@min(after - origin, std.math.maxInt(u16)));
         // zig-audit: acknowledge discard
         // reason: The graphics generation records image mutation separately.
-        _ = vt.graphics.scroll(graphicsBank(vt), origin + screen.scrollBottom() + 1, origin + screen.rows - 1 + amount, amount, false);
+        _ = vt.graphics.compensateHistoryOrigin(graphicsBank(vt), origin, origin + screen.scrollBottom(), origin + screen.rows - 1, amount);
         origin += amount;
     }
 }
@@ -4484,8 +4484,8 @@ fn graphicsBank(vt: *const Terminal) graphics_mod.Bank {
 }
 
 // Screen already decided whether this line feed admitted a history row.
-// Follow its committed origin: the rows inside that scroll keep absolute
-// image anchors, while rows below a partial top region shift with the origin.
+// Follow its committed origin: contained anchors keep history coordinates,
+// while fixed rows and Kitty crossings shift with the origin.
 // Without history motion, image placements must scroll with the visible cells.
 fn alignGraphicsAfterLineFeed(vt: *Terminal, screen: *Screen, before: u64) bool {
     const after = graphicsScreenOrigin(vt);
@@ -4515,6 +4515,7 @@ fn scrollGraphicsRegion(
             origin + bottom,
             screen.left_margin,
             screen.right_margin,
+            screen.cols - 1,
             count,
             upward,
         );
@@ -15569,4 +15570,82 @@ test "RIS retires old text blink phase before successor blink admission" {
         try std.testing.expect(terminal.serviceAnimations(1101 * std.time.ns_per_ms).changed);
         try std.testing.expect(!terminal.textBlinkVisible());
     }
+}
+
+test "Kitty top anchored history scroll compensates lower margin crossing roots" {
+    const operations = [_][]const u8{ "\n", "\x1bE", "\x1b[S", "\x9bS" };
+    for (operations) |wire| for ([_]u16{ 1, 4 }) |capacity| {
+        var terminal = try Terminal.initWithHistory(std.testing.allocator, 5, 8, capacity);
+        defer terminal.deinit();
+        try terminal.setCellPixelSize(1, 1);
+        // One contained image follows the retained history row. A two-row
+        // image crosses the lower margin, and a third belongs to a fixed row.
+        // The alternate bank has an independent image with the same client ID.
+        try std.testing.expect((try terminal.feed(
+            "\x1b[2;1H\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AQIDBA==\x1b\\" ++
+                "\x1b[3;3H\x1b_Ga=T,i=8,C=1,q=2,s=1,v=2;BQYHCAkKCww=\x1b\\" ++
+                "\x1b[5;5H\x1b_Ga=T,i=9,C=1,q=2,s=1,v=1;DQ4PEA==\x1b\\" ++
+                "\x1b[?47h\x1b_Ga=T,i=8,C=1,q=2,s=1,v=1;ERITFA==\x1b\\\x1b[?47l" ++
+                "\x1b[1;3r\x1b[3;1H\x1b[5n",
+        )).stateChanged());
+        const plane = terminal.graphics;
+        try std.testing.expectEqual(@as(u16, 4), plane.placement_count);
+        const Placement = @TypeOf(plane.placement(0).?);
+        var original: [4]Placement = undefined;
+        for (&original, 0..) |*p, i| p.* = plane.placement(i).?;
+        const content = plane.imageGeneration();
+        const storage = plane.storage_bytes;
+        for (1..3) |step| {
+            try std.testing.expect((try terminal.feed(wire)).stateChanged());
+            try std.testing.expectEqual(@as(u64, @intCast(step)), graphicsScreenOrigin(&terminal));
+            try std.testing.expectEqual(@as(u32, @intCast(@min(step, capacity))), terminal.semanticView(0).history_count);
+            for (original, 0..) |p, i| {
+                var expected = p;
+                if (i == 1 or i == 2) expected.row += step;
+                try std.testing.expectEqualDeep(expected, plane.placement(i).?);
+            }
+            try std.testing.expectEqual(@as(u16, 2), terminal.images(0).placement(1).?.row);
+            try std.testing.expectEqual(@as(u16, 4), terminal.images(0).placement(2).?.row);
+            try std.testing.expectEqual(content, plane.imageGeneration());
+            try std.testing.expectEqual(storage, plane.storage_bytes);
+            try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+        }
+        try std.testing.expect(terminal.images(0).placement(0) == null);
+        try std.testing.expectEqual(@as(u16, 0), terminal.images(1).placement(0).?.row);
+    };
+}
+
+test "Kitty viewport right edge is not an interior horizontal margin" {
+    for ([_]bool{ false, true }) |alternate| for ([_]bool{ false, true }) |upward| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.initWithHistory(failing.allocator(), 5, 8, 4);
+        defer terminal.deinit();
+        try terminal.setCellPixelSize(1, 1);
+        if (alternate) try std.testing.expect((try terminal.feed("\x1b[?47h")).stateChanged());
+        // Left crossing remains stationary; the last-column image's
+        // off-viewport tail does not cross the configured right page edge.
+        try std.testing.expect((try terminal.feed(
+            "\x1b[3;2H\x1b_Ga=T,i=7,C=1,q=2,s=2,v=1;AQIDBAUGBwg=\x1b\\" ++
+                "\x1b[3;8H\x1b_Ga=T,i=8,C=1,q=2,s=2,v=1;CQoLDA0ODxA=\x1b\\" ++
+                "\x1b[?69h\x1b[3;8s\x1b[2;4r\x1b[2;3H",
+        )).stateChanged());
+        const plane = terminal.graphics;
+        const crossing = plane.placement(0).?;
+        var edge = plane.placement(1).?;
+        try std.testing.expectEqual(@as(u16, 7), edge.col);
+        try std.testing.expectEqual(@as(u16, 2), edge.cols);
+        const content = plane.imageGeneration();
+        const allocation = failing.alloc_index;
+        const remap = failing.resize_index;
+        failing.fail_index = allocation;
+        failing.resize_fail_index = remap;
+        try std.testing.expect((try terminal.feed(if (upward) "\x1b[S" else "\x9bT")).stateChanged());
+        edge.row = if (upward) 1 else 3;
+        try std.testing.expectEqualDeep(crossing, plane.placement(0).?);
+        try std.testing.expectEqualDeep(edge, plane.placement(1).?);
+        try std.testing.expectEqual(content, plane.imageGeneration());
+        try std.testing.expectEqual(allocation, failing.alloc_index);
+        try std.testing.expectEqual(remap, failing.resize_index);
+        try std.testing.expect(!failing.has_induced_failure);
+    };
 }

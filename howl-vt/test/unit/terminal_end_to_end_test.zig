@@ -7309,44 +7309,77 @@ test "Kitty blank ordinary display clear releases unplaced data without cancelin
 }
 
 test "Kitty partial text erasures preserve physical placements and remove only erased placeholder projections" {
-    for ([_][]const u8{
-        "\x1b[0J", "\x1b[1J",        "\x1b[?0J",       "\x1b[?1J",
-        "\x1b[0K", "\x1b[1K",        "\x1b[2K",        "\x1b[?2K",
-        "\x1b[X",  "\x1b[1;1;1;1$z", "\x1b[1;1;1;1${", "\x1b[88;1;1;1;1$x",
-    }) |wire| {
-        var terminal = try Terminal.init(std.testing.allocator, 3, 8);
-        defer terminal.deinit();
-        try terminal.setCellPixelSize(1, 1);
-        try feed(&terminal, "\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AQIDBA==\x1b\\" ++
-            "\x1b_Ga=T,i=8,p=1,U=1,C=1,q=2,s=1,v=1;BQYHCA==\x1b\\" ++
-            "\x1b[38;5;8;58;5;1m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\x1b[0m\x1b[1;1H");
-        const before = terminal.images(0);
-        const physical = before.placement(0).?;
-        const id = before.image(0).?.id;
-        var it = before.placementIterator();
-        var count: usize = 0;
-        while (it.next()) |_| count += 1;
-        try std.testing.expectEqual(@as(usize, 2), count);
-        for (wire[0 .. wire.len - 1]) |byte|
-            try std.testing.expect(!(try terminal.feed(&.{byte})).stateChanged());
-        try std.testing.expect((try terminal.feed(wire[wire.len - 1 ..])).stateChanged());
-        const after = terminal.images(0);
-        try std.testing.expectEqual(before.generation, after.generation);
-        try std.testing.expectEqual(before.content_generation, after.content_generation);
-        try std.testing.expectEqual(@as(usize, 2), after.imageCount());
-        try std.testing.expectEqualDeep(physical, after.placement(0).?);
-        try std.testing.expectEqual(id, after.image(0).?.id);
-        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, after.image(0).?.pixels);
-        it = after.placementIterator();
-        try std.testing.expectEqual(id, (it.next() orelse return error.TestUnexpectedResult).placement.image_id);
-        try std.testing.expect(it.next() == null);
-        try std.testing.expect(!(try terminal.feed(wire)).stateChanged());
-        try std.testing.expect((try terminal.feed("\x1b[2J")).stateChanged());
-        const cleared = terminal.images(0);
-        try std.testing.expectEqual(@as(usize, 1), cleared.imageCount());
-        it = cleared.placementIterator();
-        try std.testing.expect(it.next() == null);
-    }
+    const cases = [_]struct { body: []const u8, selective: bool = false, fill: bool = false }{
+        .{ .body = "0J" },                           .{ .body = "1J" },
+        .{ .body = "?0J", .selective = true },       .{ .body = "?1J", .selective = true },
+        .{ .body = "0K" },                           .{ .body = "1K" },
+        .{ .body = "2K" },                           .{ .body = "?0K", .selective = true },
+        .{ .body = "?1K", .selective = true },       .{ .body = "?2K", .selective = true },
+        .{ .body = "X" },                            .{ .body = "1;1;1;1$z" },
+        .{ .body = "1;1;1;1${", .selective = true }, .{ .body = "88;1;1;1;1$x", .fill = true },
+    };
+    const Protection = enum { none, dec, iso };
+    for (cases) |case| for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |intro| for ([_]Protection{ .none, .dec, .iso }) |protection| {
+        var raw: [40]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&raw, "{s}{s}", .{ intro, case.body });
+        for (0..wire.len + 1) |split| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var terminal = try Terminal.init(failing.allocator(), 3, 8);
+            defer terminal.deinit();
+            try terminal.setCellPixelSize(1, 1);
+            if (alternate) try feed(&terminal, "\x1b[?47h");
+            try feed(&terminal, "\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AQIDBA==\x1b\\" ++
+                "\x1b_Ga=T,i=8,p=1,U=1,C=1,q=2,s=1,v=1;BQYHCA==\x1b\\");
+            try feed(&terminal, switch (protection) {
+                .none => "",
+                .dec => "\x1b[1\"q",
+                .iso => "\x1bV",
+            });
+            try feed(&terminal, "\x1b[38;5;8;58;5;1m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\x1b[0m\x1b[0\"q\x1bW\x1b[1;1H\x1b[5n");
+            const before = terminal.images(0);
+            const physical = before.placement(0).?;
+            const id = before.image(0).?.id;
+            const virtual_id = before.image(1).?.id;
+            var it = before.placementIterator();
+            try std.testing.expectEqual(id, it.next().?.placement.image_id);
+            try std.testing.expectEqual(virtual_id, it.next().?.placement.image_id);
+            try std.testing.expect(it.next() == null);
+            const kept = !case.fill and (protection == .iso or (case.selective and protection == .dec));
+            const cell = terminal.semanticView(0).cellInfoAt(0, 0);
+            const revision = terminal.semanticSequence();
+            const allocation = failing.alloc_index;
+            const remap = failing.resize_index;
+            failing.fail_index = allocation;
+            failing.resize_fail_index = remap;
+            const first = try terminal.feed(wire[0..split]);
+            try std.testing.expectEqual(!kept and split == wire.len, first.stateChanged());
+            const last = try terminal.feed(wire[split..]);
+            try std.testing.expectEqual(!kept and split != wire.len, last.stateChanged());
+            try std.testing.expectEqual(revision + @as(u64, @intFromBool(!kept)), terminal.semanticSequence());
+            const after = terminal.images(0);
+            try std.testing.expectEqual(before.generation, after.generation);
+            try std.testing.expectEqual(before.content_generation, after.content_generation);
+            try std.testing.expectEqual(@as(usize, 2), after.imageCount());
+            try std.testing.expectEqualDeep(physical, after.placement(0).?);
+            try std.testing.expectEqual(id, after.image(0).?.id);
+            try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, after.image(0).?.pixels);
+            try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, after.image(1).?.pixels);
+            it = after.placementIterator();
+            try std.testing.expectEqual(id, it.next().?.placement.image_id);
+            if (kept) {
+                try std.testing.expectEqualDeep(cell, terminal.semanticView(0).cellInfoAt(0, 0));
+                try std.testing.expectEqual(virtual_id, it.next().?.placement.image_id);
+            } else {
+                try std.testing.expectEqual(if (case.fill) @as(u21, 'X') else 0, terminal.semanticView(0).cellAt(0, 0));
+            }
+            try std.testing.expect(it.next() == null);
+            try std.testing.expect(!(try terminal.feed(wire)).stateChanged());
+            try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+            try std.testing.expectEqual(allocation, failing.alloc_index);
+            try std.testing.expectEqual(remap, failing.resize_index);
+            try std.testing.expect(!failing.has_induced_failure);
+        }
+    };
 }
 
 test "Kitty row scrolls keep horizontal margin crossing image stationary" {

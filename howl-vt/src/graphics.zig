@@ -1773,7 +1773,7 @@ pub const Plane = struct {
     }
 
     /// Selects all graphics or only non-Kitty resources for text erasure.
-    pub const EraseScope = enum { all, non_kitty };
+    pub const EraseScope = enum { all, non_kitty, display };
 
     /// Removes selected physical placements intersecting one cell rectangle.
     /// Partial text erasure affects non-Kitty graphics only.
@@ -1798,7 +1798,7 @@ pub const Plane = struct {
     pub fn clearDisplay(self: *Plane, bank: Bank, top: u64, bottom: u64, right: u16) bool {
         if (self.image_count == 0) return false;
         var doomed = PlacementSet.empty;
-        const count = self.selectErasedPlacements(bank, top, bottom, 0, right, .all, &doomed);
+        const count = self.selectErasedPlacements(bank, top, bottom, 0, right, .display, &doomed);
         return self.retireBankPlacements(bank, &doomed, count);
     }
 
@@ -1816,12 +1816,14 @@ pub const Plane = struct {
         for (self.placements[0..self.placement_count], 0..) |retained, index| {
             const retained_bottom = retained.row + retained.rows - 1;
             const retained_right = @as(u32, retained.col) + retained.cols - 1;
-            if (retained.virtual or retained.parent_identity != 0 or retained.bank != bank or retained.row > bottom or retained_bottom < top or
-                retained.col > right or retained_right < left)
-            {
-                continue;
-            }
-            if (scope == .non_kitty and self.isKittyImage(retained.image_id)) continue;
+            if (retained.virtual or retained.parent_identity != 0 or retained.bank != bank or retained_bottom < top) continue;
+            const kitty = scope != .all and self.isKittyImage(retained.image_id);
+            if (scope == .non_kitty and kitty) continue;
+            // Kitty ED2 selects every nonhistory physical root, including
+            // its off-viewport extent. Other image origins retain their
+            // existing rectangle-intersection erasure policy.
+            if (!(scope == .display and kitty) and
+                (retained.row > bottom or retained.col > right or retained_right < left)) continue;
             doomed.set(index);
             count += 1;
         }
@@ -1843,7 +1845,7 @@ pub const Plane = struct {
         count: u16,
         upward: bool,
     ) bool {
-        return self.scrollColumnRows(bank, top, bottom, 0, std.math.maxInt(u32), count, upward, false);
+        return self.scrollColumnRows(bank, top, bottom, 0, std.math.maxInt(u32), count, upward, .unbounded);
     }
 
     /// Scrolls within vertical margins, trimming image content at the new
@@ -1856,7 +1858,7 @@ pub const Plane = struct {
         count: u16,
         upward: bool,
     ) bool {
-        return self.scrollColumnRows(bank, top, bottom, 0, std.math.maxInt(u32), count, upward, true);
+        return self.scrollColumnRows(bank, top, bottom, 0, std.math.maxInt(u32), count, upward, .{ .margins = std.math.maxInt(u32) });
     }
 
     /// Scrolls the accepted horizontal region with vertical-margin clipping.
@@ -1869,11 +1871,32 @@ pub const Plane = struct {
         bottom: u64,
         left: u32,
         right: u32,
+        viewport_right: u32,
         count: u16,
         upward: bool,
     ) bool {
-        return self.scrollColumnRows(bank, top, bottom, left, right, count, upward, true);
+        return self.scrollColumnRows(bank, top, bottom, left, right, count, upward, .{ .margins = viewport_right });
     }
+
+    /// A committed top-anchored history scroll advances the viewport origin.
+    /// Contained roots retain their history anchors; fixed and crossing
+    /// Kitty roots require the same translation as the new origin.
+    pub fn compensateHistoryOrigin(
+        self: *Plane,
+        bank: Bank,
+        origin: u64,
+        margin_bottom: u64,
+        visible_bottom: u64,
+        count: u16,
+    ) bool {
+        return self.scrollColumnRows(bank, margin_bottom + 1, visible_bottom + count, 0, std.math.maxInt(u32), count, false, .{ .history_origin = origin });
+    }
+
+    const RowScrollPolicy = union(enum) {
+        unbounded,
+        margins: u32,
+        history_origin: u64,
+    };
 
     fn scrollColumnRows(
         self: *Plane,
@@ -1884,25 +1907,37 @@ pub const Plane = struct {
         right: u32,
         count: u16,
         upward: bool,
-        clip_margins: bool,
+        policy: RowScrollPolicy,
     ) bool {
         if (count == 0 or top > bottom) return false;
         if (self.placement_count == 0) return false;
+        const clip_margins = policy == .margins;
         var doomed = PlacementSet.empty;
         var changed = false;
         for (self.placements[0..self.placement_count], 0..) |*retained, index| {
-            if (retained.virtual or retained.parent_identity != 0 or retained.bank != bank or retained.row < top or retained.row > bottom) {
+            if (retained.virtual or retained.parent_identity != 0 or retained.bank != bank) continue;
+            if (policy == .history_origin and self.isKittyImage(retained.image_id)) {
+                if (retained.row >= policy.history_origin and retained.row <= bottom - count and
+                    retained.rows > top -| retained.row)
+                {
+                    retained.row += count;
+                    changed = true;
+                }
                 continue;
             }
+            if (retained.row < top or retained.row > bottom) continue;
             const placement_right: u32 = @as(u32, retained.col) + retained.cols - 1;
-            if (retained.col > right or placement_right < left) {
-                continue;
-            }
+            if (retained.col > right or placement_right < left) continue;
             if (retained.col < left or placement_right > right) {
-                if (self.isKittyImage(retained.image_id)) continue;
-                doomed.set(index);
-                changed = true;
-                continue;
+                if (self.isKittyImage(retained.image_id)) {
+                    // The physical right page edge is not an interior
+                    // margin; off-viewport columns do not make a crossing.
+                    if (retained.col < left or policy != .margins or @min(placement_right, policy.margins) > right) continue;
+                } else {
+                    doomed.set(index);
+                    changed = true;
+                    continue;
+                }
             }
             // Pinned Kitty's margin filter moves only references wholly
             // inside the original region. A crossing placement is stationary.
@@ -4079,7 +4114,7 @@ test "Kitty margin scroll clips image geometry before row deletion" {
     try std.testing.expectEqual(@as(u16, 2), before.rows);
     try std.testing.expectEqual(@as(u32, 2), before.pixel_height);
     const content_before = plane.content_generation;
-    try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 1, false));
+    try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 7, 1, false));
     const clipped = plane.placement(0).?;
     try std.testing.expectEqual(@as(u64, 2), clipped.row);
     try std.testing.expectEqual(@as(u16, 1), clipped.rows);
@@ -4122,7 +4157,7 @@ test "Kitty margin scroll up clips image top and preserves decoded data" {
     const image_id = plane.image(0).?.id;
     const before_content = plane.content_generation;
     const before_storage = plane.storage_bytes;
-    try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 1, true));
+    try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 7, 1, true));
     const clipped = plane.placement(0).?;
     try std.testing.expectEqual(@as(u64, 1), clipped.row);
     try std.testing.expectEqual(@as(u16, 1), clipped.rows);
@@ -4154,7 +4189,7 @@ test "Kitty margin scroll leaves initially boundary-crossing placements stationa
     const before = plane.placement(0).?;
     const generation = plane.generation();
     // Pinned Kitty moves only fully contained references inside margins.
-    try std.testing.expect(!plane.scrollColumns(.primary, 1, 2, 0, 7, 1, true));
+    try std.testing.expect(!plane.scrollColumns(.primary, 1, 2, 0, 7, 7, 1, true));
     try std.testing.expectEqualDeep(before, plane.placement(0).?);
     try std.testing.expectEqual(generation, plane.generation());
     // Full-screen scrolling retains its separate historic behavior.
@@ -4180,7 +4215,7 @@ test "Kitty margin scroll scales clipping without changing image allocation" {
     try std.testing.expectEqual(@as(u16, 2), before.rows);
     try std.testing.expectEqual(@as(u32, 4), before.pixel_height);
     const storage_before = plane.storage_bytes;
-    try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 1, false));
+    try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 7, 1, false));
     const after = plane.placement(0).?;
     try std.testing.expectEqual(@as(u64, 2), after.row);
     try std.testing.expectEqual(@as(u16, 1), after.rows);
@@ -4639,7 +4674,7 @@ test "Kitty clipped margin geometry respects all six matched-only deletion selec
             1,
             1,
         )).changed);
-        try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 1, false));
+        try std.testing.expect(plane.scrollColumns(.primary, 1, 2, 0, 7, 7, 1, false));
         try std.testing.expectEqual(@as(u64, 2), plane.placement(0).?.row);
         try std.testing.expectEqual(@as(u16, 1), plane.placement(0).?.rows);
         const generation = plane.generation();
@@ -6676,4 +6711,59 @@ test "decoded image final reference retirement reclaims exact bytes across scree
         try std.testing.expect(!plane.clearDisplay(.primary, 0, 3, 7));
         try std.testing.expectEqual(before + 1, plane.generation());
     }
+}
+
+test "Kitty ED2 retires every nonhistory physical root including offviewport references" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var plane = Plane.init(failing.allocator());
+    defer plane.deinit();
+    const Case = struct { packet: []const u8, bank: Bank = .primary, row: u64, col: u16 = 0, keep: bool };
+    const cases = [_]Case{
+        .{ .packet = "a=T,i=1,C=1,q=2,s=1,v=1;AQIDBA==", .row = 1, .keep = true },
+        .{ .packet = "a=T,i=2,C=1,q=2,s=1,v=2;AQIDBAUGBwg=", .row = 1, .keep = false },
+        .{ .packet = "a=T,i=3,C=1,q=2,s=1,v=1;AQIDBA==", .row = 2, .col = 8, .keep = false },
+        .{ .packet = "a=T,i=4,C=1,q=2,s=1,v=1;AQIDBA==", .row = 6, .keep = false },
+        .{ .packet = "a=T,i=5,p=1,U=1,C=1,q=2,s=1,v=1;AQIDBA==", .row = 2, .keep = true },
+        .{ .packet = "a=T,i=6,C=1,q=2,s=1,v=1;AQIDBA==", .bank = .alternate, .row = 0, .keep = true },
+    };
+    var prior: [cases.len]Placement = undefined;
+    for (cases, 0..) |case, i| {
+        const result = try plane.command(case.packet, case.bank, 0, @intCast(case.row), case.col, 1, 1);
+        try std.testing.expect(result.changed and result.failure == null);
+        prior[i] = plane.placement(i).?;
+    }
+    // Non-Kitty physical erasure remains the existing visible intersection.
+    const decoded = try failing.allocator().dupe(u8, &.{ 9, 10, 11, 12 });
+    const admission = plane.admitDecoded(decoded, 1, 1, .primary, 6, 8, 1, 1, null) catch |failure| {
+        failing.allocator().free(decoded);
+        return failure;
+    };
+    try std.testing.expectEqualDeep(CursorAdvance{ .cols = 1, .rows = 1 }, admission);
+    const decoded_root = plane.placement(cases.len).?;
+    const generation = plane.generation();
+    const allocation = failing.alloc_index;
+    const remap = failing.resize_index;
+    failing.fail_index = allocation;
+    failing.resize_fail_index = remap;
+    try std.testing.expect(plane.clearDisplay(.primary, 2, 4, 7));
+    try std.testing.expectEqual(@as(u16, 4), plane.placement_count);
+    try std.testing.expectEqual(@as(u16, 4), plane.image_count);
+    for (cases, prior) |case, old| {
+        var found = false;
+        for (0..plane.placement_count) |i| {
+            const current = plane.placement(i).?;
+            if (old.identity != current.identity) continue;
+            try std.testing.expectEqualDeep(old, current);
+            found = true;
+        }
+        try std.testing.expectEqual(case.keep, found);
+    }
+    try std.testing.expectEqualDeep(decoded_root, plane.placement(3).?);
+    try std.testing.expectEqual(@as(usize, 16), plane.storage_bytes);
+    try std.testing.expectEqual(generation + 1, plane.generation());
+    try std.testing.expectEqual(plane.generation(), plane.imageGeneration());
+    try std.testing.expect(!plane.clearDisplay(.primary, 2, 4, 7));
+    try std.testing.expectEqual(allocation, failing.alloc_index);
+    try std.testing.expectEqual(remap, failing.resize_index);
+    try std.testing.expect(!failing.has_induced_failure);
 }

@@ -654,6 +654,13 @@ const proof_cuts = [_][]const u8{
     "\x1b[?47h\x1b[0m\x1b[2J\x1b[H\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AAD//w==\x1b\\",
     "\x1bc",
     "\x1b[?25l\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AP8A/w==\x1b\\",
+    "\x1b[2J\x1b[H\x1b[48;2;17;29;41m \x1b[0m\x1b[H\x1b_Ga=T,i=20,C=1,q=2,s=1,v=1;//8A/w==\x1b\\" ++
+        "\x1b[2;1H\x1b_Ga=T,i=21,C=1,q=2,s=1,v=1;AP8A/w==\x1b\\" ++
+        "\x1b[3;3H\x1b_Ga=T,i=22,C=1,q=2,s=1,v=1,r=2,c=1;/wAA/w==\x1b\\" ++
+        "\x1b[5;5H\x1b_Ga=T,i=23,C=1,q=2,s=1,v=1;AAD//w==\x1b\\\x1b[1;3r\x1b[H",
+    "\x1b[2K",
+    "\x1b[S",
+    "\x1b[2J",
 };
 
 test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
@@ -708,7 +715,8 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
             try expectSgr21Pixels(retained.pixels, snap, font.metrics());
         }
         if (index >= 19 and index < 23) try expectDeccaraPixels(retained.pixels, snap, index);
-        if (index >= 23) try expectRisPixels(retained.pixels, snap, index);
+        if (index >= 23 and index < 27) try expectRisPixels(retained.pixels, snap, index);
+        if (index >= 27) try expectKittyMarginPixels(retained.pixels, snap, index);
         const pixels = try a.alloc(u8, retained.pixels.len);
         defer a.free(pixels);
         const other = try a.alloc(u8, retained.pixels.len);
@@ -831,6 +839,41 @@ fn expectRisPixels(pixels: []const u8, snap: *const Snapshot, stage: usize) !voi
         const actual = sampleInk(pixels, snap.surface, x, y);
         if (!std.mem.eql(u8, &expected, &actual)) {
             std.debug.print("RIS pixel mismatch stage={d} x={d} y={d} expected={any} actual={any}\n", .{ stage, x, y, expected, actual });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+// Exact ink: one-pixel contained and fixed roots, one centred square
+// whose two-row box crosses the lower scrolling margin. Partial EL
+// erases only the background; top-region scrolling moves history anchors
+// and leaves the crossing/fixed pixels stationary; ED2 clears the live plane.
+fn expectKittyMarginPixels(pixels: []const u8, snap: *const Snapshot, stage: usize) !void {
+    const w: usize = snap.cell_width;
+    const h: usize = snap.cell_height;
+    const side = @min(w, 2 * h);
+    const x0 = 2 * w + (w - side) / 2;
+    const y0 = 2 * h + (2 * h - side) / 2;
+    try std.testing.expect(!snap.alternate);
+    try std.testing.expectEqual(@as(usize, if (stage < 29) 4 else if (stage == 29) 3 else 0), snap.graphics.positive.len);
+    for (0..snap.surface.height) |y| for (0..snap.surface.width) |x| {
+        const expected: [4]u8 = if (stage == 30)
+            .{ 0, 0, 0, 255 }
+        else if (stage < 29 and x == 0 and y == 0)
+            .{ 255, 255, 0, 255 }
+        else if (x == 0 and y == (if (stage == 29) @as(usize, 0) else h))
+            .{ 0, 255, 0, 255 }
+        else if (x >= x0 and x < x0 + side and y >= y0 and y < y0 + side)
+            .{ 255, 0, 0, 255 }
+        else if (x == 4 * w and y == 4 * h)
+            .{ 0, 0, 255, 255 }
+        else if (stage == 27 and x < w and y < h)
+            .{ 17, 29, 41, 255 }
+        else
+            .{ 0, 0, 0, 255 };
+        const actual = sampleInk(pixels, snap.surface, x, y);
+        if (!std.mem.eql(u8, &expected, &actual)) {
+            std.debug.print("Kitty margin pixel mismatch stage={d} x={d} y={d} expected={any} actual={any}\n", .{ stage, x, y, expected, actual });
             return error.TestUnexpectedResult;
         }
     };
@@ -1217,7 +1260,8 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
             try expectSgr21Pixels(cpu.pixels, snap, font.metrics());
         }
         if (index >= 19 and index < 23) try expectDeccaraPixels(cpu.pixels, snap, index);
-        if (index >= 23) try expectRisPixels(cpu.pixels, snap, index);
+        if (index >= 23 and index < 27) try expectRisPixels(cpu.pixels, snap, index);
+        if (index >= 27) try expectKittyMarginPixels(cpu.pixels, snap, index);
         cpu.selection_paint = .{ .rows = snap.rows };
         cpu.selection_paint.add(0, 0, 1);
         direct.selection_paint = cpu.selection_paint;
