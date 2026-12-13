@@ -12490,6 +12490,9 @@ specifications:
       rule: Transports clipboard requests and replies with MIME-aware metadata and standard base64 data.
       test_locations:
       - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty mixed read preserves inventory barriers and sanitized routing at every wire split
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty service retains an unallocated clipboard packet behind older requests before the unread suffix
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -12708,6 +12711,15 @@ specifications:
       wire: type=read
       rule: Requests selected MIME types or the available MIME list, with the terminal allowed to require user permission.
       test_locations:
+      - file: howl-vt/src/terminal.zig
+        test: Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty mixed read preserves inventory barriers and sanitized routing at every wire split
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty read spans the largest encoded MIME and the last possible inventory ordinal
+        relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: Kitty reads admit complete long MIME names up to the inventory byte and count limits
         relation: protocol-family
@@ -13080,6 +13092,15 @@ specifications:
       wire: id=...
       rule: Response metadata preserves the sanitized request id so a multiplexer can route responses.
       test_locations:
+      - file: howl-vt/src/clipboard.zig
+        test: Kitty incremental read echoes every legal route length through DONE
+        relation: protocol-family
+      - file: howl-vt/src/terminal.zig
+        test: Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty mixed read preserves inventory barriers and sanitized routing at every wire split
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty maximum routed refusals preserve exact FIFO state on allocation and reply pressure
         relation: protocol-family
@@ -13263,6 +13284,12 @@ specifications:
       rule: Standard padded Base64; no silent discard invalid characters. Invalid write EINVAL abort, invalid read ignored.
         wdata padding applies to concatenation for one MIME.
       test_locations:
+      - file: howl-vt/src/terminal.zig
+        test: Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty read spans the largest encoded MIME and the last possible inventory ordinal
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty fallback refuses only unambiguous starts at every wire split
         relation: protocol-family
@@ -13336,6 +13363,18 @@ specifications:
       rule: loc=primary optional; Base64 period queries MIME list. OK then sequential MIME DATA chunks <=4096 decoded bytes
         each padded as needed; DONE. Errors ENOSYS/EPERM/EBUSY instead of OK. Listing should not prompt.
       test_locations:
+      - file: howl-vt/src/clipboard.zig
+        test: Kitty incremental read echoes every legal route length through DONE
+        relation: protocol-family
+      - file: howl-vt/src/terminal.zig
+        test: Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty mixed read preserves inventory barriers and sanitized routing at every wire split
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty read spans the largest encoded MIME and the last possible inventory ordinal
+        relation: protocol-family
       - file: howl-app/src/consequences.zig
         test: unsupported MIME clipboard policy returns routed errors without granting host access
         relation: protocol-family
@@ -42717,6 +42756,18 @@ reconciliation:
     - howl-vt/src/abi.zig:hvt_kitty_read_inspect
     - howl-vt/src/abi.zig:hvt_kitty_stream_open
     tests:
+    - file: howl-vt/src/clipboard.zig
+      test: Kitty incremental read echoes every legal route length through DONE
+      relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty mixed read preserves inventory barriers and sanitized routing at every wire split
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty read spans the largest encoded MIME and the last possible inventory ordinal
+      relation: protocol-family
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty caller-owned read stream filters MIME order and crosses the bounded reply queue
       relation: protocol-family
@@ -42746,12 +42797,23 @@ reconciliation:
       aggregate reply with an independent exact-wire oracle after source destruction, including absent types,
       copied descriptors, short and overlapping windows. Native owner allocation fault retains the exact head;
       reset revokes an opened read while preserving previously admitted replies.
+      Exact OK, DATA and DONE cover every raw id length from 0 through 8174 for one requested type.
+      Mixed reads retain the inventory barrier and filtered route in 299 split cases. A 6135-byte
+      name fits, the next byte overflows the encoded request, and the 3068th token can require a
+      final inventory after all six ASCII whitespace separators. Thirteen steps cover skips, repeated
+      names, two periods, open and empty final chunks, the 4096-byte bounds and all opening statuses.
+      Each step faces a one-byte reply shortage and failed allocation after one byte drains. Tests
+      compare cursor, revisions, raw head, retained bytes, successful retry and the next occurrence
+      after parsed or explicit reset. The C peer verifies full-queue mixed replies through DONE or
+      reset with an independent byte comparison. A separate ReleaseSafe run crossed the same steps
+      and three outcomes with every id length from 0 through 8146 for the mixed primary request.
     boundary: The stream caller supplies data and permission and must service the pending read before later
       reply-generating input. The host uses separate admission policies for kitty-clipboard-focused-native-inventory
       and kitty-clipboard-focused-payload-read.
-    not_full_because: Not every routing length and MIME transition has been crossed with packet splits,
-      invalid input, reply pressure and allocation failure at each response step.
-      Paste gestures and desktop consent are independently assessed, not caller-stream obligations.
+    not_full_because: The exhaustive length sweeps use fixed request shapes. Wire splits and filtered
+      ids are checked separately from the full pressure sweep. Arbitrary MIME repetitions, malformed
+      field permutations and their combinations with partial transport drains remain sampled.
+      Paste gestures and desktop consent are independent host obligations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

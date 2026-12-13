@@ -516,6 +516,43 @@ static int kitty_clipboard_proof(void) {
     CHECK(drain(value)==HVT_OK && hvt_kitty_read_status(value,id,HVT_KITTY_EBUSY)==HVT_OK);
     REPLIES("\033]5522;type=read:status=EBUSY:id=p\033\\");
 
+    /* Keep the real queue exactly full across a mixed read. A one-byte
+       shortage cannot move the cursor, retire the head or change revisions. */
+    for (int reset=0;reset<2;++reset) {
+        for (size_t n=0;n<HVT_KITTY_STREAM_WINDOW/4;++n) CHECK(feed_all(value,"\033[5n")==HVT_OK);
+        HEAD("\033]5522;type=read:id=p/q:loc=primary;YSAuIGI=\007");
+        CHECK(feed_all(value,"\033]5522;type=read:id=next;YQ==\007")==HVT_OK);
+        const size_t full=HVT_KITTY_STREAM_WINDOW;
+        CHECK(hvt_copy_replies(value,expected,full,&count)==HVT_OK && count==full);
+#define RETRY_STEP(call,packet) do { \
+        const size_t len=sizeof(packet)-1; \
+        CHECK(hvt_consume_replies(value,len-1)==HVT_OK); \
+        CHECK(hvt_observe(value,0,&before)==HVT_OK); \
+        CHECK((call)==HVT_RESOURCE_LIMIT); \
+        CHECK(hvt_observe(value,0,&after)==HVT_OK && memcmp(&before,&after,sizeof before)==0); \
+        CHECK(hvt_consume_replies(value,1)==HVT_OK && (call)==HVT_OK); \
+        memmove(expected,expected+len,full-len); memcpy(expected+full-len,packet,len); \
+        CHECK(hvt_copy_replies(value,wire,full,&count)==HVT_OK && count==full && memcmp(wire,expected,full)==0); \
+    } while (0)
+        RETRY_STEP(hvt_kitty_read_begin(value,id,HVT_KITTY_PRIMARY),"\033]5522;type=read:status=OK:loc=primary:id=pq\033\\");
+        RETRY_STEP(hvt_kitty_read_data(value,id,&a,1),"\033]5522;type=read:status=DATA:id=pq:mime=YQ==;AA==\033\\");
+        CHECK(hvt_kitty_read_data(value,id,&b,1)==HVT_REQUEST_MISMATCH);
+        RETRY_STEP(hvt_kitty_read_list(value,id,names,2,1),"\033]5522;type=read:status=DATA:id=pq:mime=Lg==;YSBiCg==\033\\");
+        RETRY_STEP(hvt_kitty_read_data(value,id,&b,1),"\033]5522;type=read:status=DATA:id=pq:mime=Yg==;/w==\033\\");
+        if (reset) {
+            CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_RESOURCE_LIMIT);
+            CHECK(hvt_consume_request(value,id)==HVT_REPLY_REQUIRED && hvt_reset(value)==HVT_OK);
+            CHECK(hvt_copy_replies(value,wire,full,&count)==HVT_OK && count==full && memcmp(wire,expected,full)==0);
+        } else {
+            RETRY_STEP(hvt_kitty_read_status(value,id,HVT_KITTY_DONE),"\033]5522;type=read:status=DONE:id=pq\033\\");
+        }
+#undef RETRY_STEP
+        CHECK(hvt_kitty_read_status(value,id,HVT_KITTY_DONE)==HVT_STALE_REQUEST);
+        CHECK(hvt_request_head(value,&request)==HVT_OK && request.occurrence_id==id+1 && !request.reply_required);
+        CHECK(drain(value)==HVT_OK && hvt_kitty_read_status(value,id+1,HVT_KITTY_EBUSY)==HVT_OK);
+        REPLIES("\033]5522;type=read:status=EBUSY:id=next\033\\");
+    }
+
     /* Write ownership and alias identity remain independent of acknowledgement. */
     HEAD("\033]5522;type=write:loc=primary:id=a/b+\007");
     CHECK(hvt_kitty_write_inspect(value,id,&location)==HVT_OK && location==HVT_KITTY_PRIMARY);

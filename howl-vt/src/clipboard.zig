@@ -996,6 +996,29 @@ test "OSC 52 query failures preserve prior reply bytes" {
     try std.testing.expectEqualStrings("kept", output.bytes());
 }
 
+test "Kitty incremental read echoes every legal route length through DONE" {
+    // One byte of MIME needs four Base64 bytes. This leaves 8174 bytes
+    // for the longest possible id in an 8192-byte read request.
+    const route: [8174]u8 = @splat('Z');
+    var request: [8192]u8 = undefined;
+    var expected: [3 * (route.len + 64)]u8 = undefined;
+    var output = replies.Buffer.init(std.testing.allocator);
+    defer output.deinit();
+    for (0..route.len + 1) |len| {
+        const id = route[0..len];
+        const raw = try std.fmt.bufPrint(&request, "type=read:id={s};YQ==", .{id});
+        const opened = try appendKittyRead(&output, raw, null, .{ .begin = .clipboard });
+        const closed = try appendKittyRead(&output, raw, opened, .{ .data = .{ .mime = "a", .bytes = "\x00\xff", .last = true } });
+        try std.testing.expect(try appendKittyRead(&output, raw, closed, .done) == null);
+        const key = if (len == 0) "" else ":id=";
+        const wire = try std.fmt.bufPrint(&expected, "\x1b]5522;type=read:status=OK{s}{s}\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA{s}{s}:mime=YQ==;AP8=\x1b\\" ++
+            "\x1b]5522;type=read:status=DONE{s}{s}\x1b\\", .{ key, id, key, id, key, id });
+        try std.testing.expectEqualStrings(wire, output.bytes());
+        try output.consumePrefix(wire.len);
+    }
+}
+
 test "Kitty primary continuations reject duplicate and invalid locations" {
     const writer = try KittyWrite.init(std.testing.allocator, "type=write:loc=primary", .primary);
     defer writer.deinit();

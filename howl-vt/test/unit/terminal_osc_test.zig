@@ -4898,6 +4898,91 @@ fn appendReadPayloads(allocator: std.mem.Allocator, decoded: *std.ArrayList(u8),
     }
 }
 
+test "Kitty mixed read preserves inventory barriers and sanitized routing at every wire split" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    try feed(&terminal, "\x1b G");
+    const raw = "type=read:id=/R!9-_+.:loc=primary;YSAuIGI=";
+    const response = "\x1b]5522;type=read:status=OK:loc=primary:id=R9-_+.\x1b\\" ++
+        "\x1b]5522;type=read:status=DATA:id=R9-_+.:mime=YQ==;QQ==\x1b\\" ++
+        "\x1b]5522;type=read:status=DATA:id=R9-_+.:mime=Lg==;YSBiCg==\x1b\\" ++
+        "\x1b]5522;type=read:status=DATA:id=R9-_+.:mime=Yg==;AP8=\x1b\\" ++
+        "\x1b]5522;type=read:status=DONE:id=R9-_+.\x1b\\";
+    for ([_][]const u8{ "\x1b]", "\x9d" }) |osc| for ([_][]const u8{ "\x07", "\x1b\\", "\x9c" }) |end| {
+        var buf: [96]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&buf, "{s}5522;{s}{s}", .{ osc, raw, end });
+        for (0..wire.len) |cut| {
+            try feed(&terminal, wire[0..cut]);
+            try std.testing.expect(terminal.consequenceHead() == null);
+            try feed(&terminal, wire[cut..]);
+            const id = terminal.consequenceHead().?.id();
+            var scratch: Terminal.KittyReadScratch = undefined;
+            const request = (try terminal.inspectKittyClipboardRead(id, &scratch)).?;
+            try std.testing.expectEqualStrings("a . b", request.mime_types);
+            try terminal.replyKittyClipboardRead(id, .{ .begin = .primary });
+            try terminal.replyKittyClipboardRead(id, .{ .data = .{ .mime = "a", .bytes = "A", .last = true } });
+            const b: Terminal.KittyReadReply = .{ .data = .{ .mime = "b", .bytes = "\x00\xff", .last = true } };
+            try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardRead(id, b));
+            try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardRead(id, .done));
+            try terminal.replyKittyClipboardRead(id, .{ .list = .{ .names = &.{ "a", "b" }, .last = true } });
+            try terminal.replyKittyClipboardRead(id, b);
+            try terminal.replyKittyClipboardRead(id, .done);
+            try std.testing.expect(terminal.consequenceHead() == null);
+            try std.testing.expectEqualStrings(response, terminal.replyBytes());
+            try consumeReplies(&terminal);
+        }
+    };
+}
+
+test "Kitty read spans the largest encoded MIME and the last possible inventory ordinal" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    const prefix = "\x1b]5522;type=read;";
+    // 8182 bytes remain after type=read; only 8180 fit whole quartets.
+    var decoded: [6136]u8 = @splat('a');
+    var encoded: [8184]u8 = undefined;
+    const encoder = std.base64.standard.Encoder;
+    const longest = decoded[0..6135];
+    const mime = encoder.encode(&encoded, longest);
+    try feed(&terminal, prefix);
+    try feed(&terminal, mime);
+    try feed(&terminal, "\x07");
+    try terminal.replyKittyClipboardRead(1, .{ .begin = .clipboard });
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardRead(1, .{ .data = .{ .mime = &decoded, .bytes = "A", .last = true } }));
+    try terminal.replyKittyClipboardRead(1, .{ .data = .{ .mime = longest, .bytes = "A", .last = true } });
+    try terminal.replyKittyClipboardRead(1, .done);
+    const header = "\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=";
+    const bytes = terminal.replyBytes();
+    try std.testing.expectEqualStrings(header, bytes[0..header.len]);
+    try std.testing.expectEqualStrings(mime, bytes[header.len..][0..mime.len]);
+    try std.testing.expectEqualStrings(";QQ==\x1b\\\x1b]5522;type=read:status=DONE\x1b\\", bytes[header.len + mime.len ..]);
+    try consumeReplies(&terminal);
+
+    try feed(&terminal, prefix);
+    try feed(&terminal, encoder.encode(&encoded, &decoded));
+    try feed(&terminal, "\x07");
+    try std.testing.expect(terminal.consequenceHead() == null and terminal.replyBytes().len == 0);
+
+    const whitespace = " \t\n\x0b\x0c\r";
+    for (0..3067) |i| decoded[2 * i + 1] = whitespace[i % whitespace.len];
+    decoded[6132] = 'b';
+    decoded[6134] = '.';
+    try feed(&terminal, prefix);
+    try feed(&terminal, encoder.encode(&encoded, longest));
+    try feed(&terminal, "\x1b\\");
+    var scratch: Terminal.KittyReadScratch = undefined;
+    const request = (try terminal.inspectKittyClipboardRead(2, &scratch)).?;
+    try std.testing.expectEqualStrings(longest, request.mime_types);
+    try std.testing.expect(!request.fitsSnapshot());
+    try terminal.replyKittyClipboardRead(2, .{ .begin = .clipboard });
+    try terminal.replyKittyClipboardRead(2, .{ .data = .{ .mime = "b", .bytes = "B", .last = true } });
+    try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardRead(2, .done));
+    try terminal.replyKittyClipboardRead(2, .{ .list = .{ .names = &.{}, .last = true } });
+    try terminal.replyKittyClipboardRead(2, .done);
+    try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=Yg==;Qg==\x1b\\" ++
+        "\x1b]5522;type=read:status=DATA:mime=Lg==\x1b\\\x1b]5522;type=read:status=DONE\x1b\\", terminal.replyBytes());
+}
+
 test "Kitty read listing uses typed MIME names and permits only opening failure statuses" {
     var terminal = try Terminal.init(std.testing.allocator, 3, 8);
     defer terminal.deinit();

@@ -10615,6 +10615,123 @@ test "terminal retains every bounded bell and remains reusable" {
     try std.testing.expectEqual(@as(u21, 'y'), vt.semanticView(0).cellAt(0, 1));
 }
 
+test "Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset" {
+    const a = std.testing.allocator;
+    const start = "type=read:loc=primary:id=";
+    const end = ";eCBhIC4gYiAuIGEgYSB6"; // x a . b . a a z
+    const route: [8192 - start.len - end.len]u8 = @splat('R');
+    const raw = start ++ route ++ end;
+    const packet = "\x9d5522;" ++ raw ++ "\x9c";
+    const next = "type=read:id=next;YQ==";
+    const data: [4096]u8 = @splat(0xff);
+    const name: [4095]u8 = @splat('z');
+    var inventory: [5464]u8 = undefined;
+    try std.testing.expectEqual(inventory.len, std.base64.standard.Encoder.encode(&inventory, &name ++ "\n").len);
+    const binary = @as([5461]u8, @splat('/')) ++ "w==";
+    const Reply = Terminal.KittyReadReply;
+    const send_a: Reply = .{ .data = .{ .mime = "a", .bytes = "A", .last = true } };
+    const send_b: Reply = .{ .data = .{ .mime = "b", .bytes = "\x00\xff", .last = true } };
+    const list: Reply = .{ .list = .{ .names = &.{}, .last = true } };
+    const steps = [_]struct {
+        reply: Reply,
+        invalid: Reply,
+        status: []const u8 = "DATA",
+        suffix: []const u8 = "",
+        cursor: ?consequences.KittyReadCursor = null,
+    }{
+        .{ .reply = .{ .begin = .primary }, .invalid = send_a, .status = "OK:loc=primary", .cursor = .{} },
+        .{ .reply = .{ .data = .{ .mime = "a", .bytes = &data, .last = false } }, .invalid = send_b, .suffix = ":mime=YQ==;" ++ binary, .cursor = .{ .next_mime = 1, .open = true } },
+        .{ .reply = .{ .data = .{ .mime = "a", .bytes = "", .last = true } }, .invalid = list, .suffix = ":mime=YQ==", .cursor = .{ .next_mime = 2 } },
+        .{ .reply = .{ .list = .{ .names = &.{&name}, .last = false } }, .invalid = .done, .suffix = ":mime=Lg==;" ++ inventory, .cursor = .{ .next_mime = 2, .open = true } },
+        .{ .reply = .{ .list = .{ .names = &.{ "a", "b" }, .last = true } }, .invalid = send_b, .suffix = ":mime=Lg==;YSBiCg==", .cursor = .{ .next_mime = 3 } },
+        .{ .reply = send_b, .invalid = send_a, .suffix = ":mime=Yg==;AP8=", .cursor = .{ .next_mime = 4 } },
+        .{ .reply = list, .invalid = .done, .suffix = ":mime=Lg==", .cursor = .{ .next_mime = 5 } },
+        .{ .reply = send_a, .invalid = list, .suffix = ":mime=YQ==;QQ==", .cursor = .{ .next_mime = 6 } },
+        .{ .reply = send_a, .invalid = send_b, .suffix = ":mime=YQ==;QQ==", .cursor = .{ .next_mime = 7 } },
+        .{ .reply = .done, .invalid = send_a, .status = "DONE" },
+        .{ .reply = .unavailable, .invalid = .done, .status = "ENOSYS" },
+        .{ .reply = .denied, .invalid = .{ .begin = .clipboard }, .status = "EPERM" },
+        .{ .reply = .busy, .invalid = list, .status = "EBUSY" },
+    };
+    const Outcome = enum { retry, reset_full, reset_alloc };
+    const padding: [replies.max_bytes]u8 = @splat('p');
+    for (steps, 0..) |step, index| for ([_]Outcome{ .retry, .reset_full, .reset_alloc }) |outcome| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var terminal = try Terminal.init(failing.allocator(), 2, 8);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed("\x1b G" ++ packet ++ "\x1b]5522;" ++ next ++ "\x07")).stateChanged());
+        const started = switch (step.reply) {
+            .data, .list, .done => true,
+            else => false,
+        };
+        if (started) for (steps[0..index]) |prior| {
+            try terminal.replyKittyClipboardRead(1, prior.reply);
+            try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        };
+        const expected = try std.fmt.allocPrint(a, "\x1b]5522;type=read:status={s}:id={s}{s}\x1b\\", .{ step.status, &route, step.suffix });
+        defer a.free(expected);
+        // One byte short. Trim spare storage so draining one byte then
+        // forces actual growth on this same head, independent of allocator.
+        const prefix = padding[0 .. replies.max_bytes - expected.len + 1];
+        try terminal.reply_buffer.append(prefix);
+        try terminal.reply_buffer.bytes_storage.shrinkToLen(failing.allocator());
+        const cursor = terminal.consequences.kitty_read;
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        for ([_]Terminal.KittyReadReplyError{ error.ReplyLimit, error.OutOfMemory }) |failure| {
+            const before = terminal.semanticSequence();
+            const content = terminal.contentSequence();
+            const retained = if (failure == error.ReplyLimit) prefix else prefix[1..];
+            try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardRead(2, step.reply));
+            try std.testing.expectError(error.InvalidClipboardResponse, terminal.replyKittyClipboardRead(1, step.invalid));
+            if (started) {
+                try std.testing.expectError(error.ReplyRequired, terminal.consumeConsequence(1));
+                try std.testing.expectError(error.InvalidClipboardResponse, terminal.declineKittyClipboard(1));
+            }
+            try std.testing.expectError(failure, terminal.replyKittyClipboardRead(1, step.reply));
+            try std.testing.expectEqual(failure == error.OutOfMemory, failing.has_induced_failure);
+            try std.testing.expectEqual(before, terminal.semanticSequence());
+            try std.testing.expectEqual(content, terminal.contentSequence());
+            try std.testing.expectEqualDeep(cursor, terminal.consequences.kitty_read);
+            try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+            const head = terminal.consequenceHead().?.clipboard;
+            try std.testing.expectEqual(@as(u64, 1), head.generation);
+            try std.testing.expectEqual(started, head.read_started);
+            try std.testing.expectEqualStrings(raw, head.payload);
+            try std.testing.expectEqualStrings(retained, terminal.replyBytes());
+            if (outcome == .reset_full or (outcome == .reset_alloc and failure == error.OutOfMemory)) {
+                if (outcome == .reset_full) {
+                    try std.testing.expect((try terminal.feed("\x1bc")).stateChanged());
+                } else terminal.hardReset();
+                try std.testing.expectEqualStrings(retained, terminal.replyBytes());
+                try std.testing.expect(terminal.consequences.kitty_read == null);
+                if (!started) try terminal.consumeConsequence(1);
+                break;
+            }
+            if (failure == error.ReplyLimit) try terminal.consumeReplyBytes(1);
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (outcome == .retry) {
+            const revision = terminal.semanticSequence();
+            try terminal.replyKittyClipboardRead(1, step.reply);
+            try std.testing.expectEqual(revision + 1, terminal.semanticSequence());
+            try std.testing.expectEqualDeep(step.cursor, terminal.consequences.kitty_read);
+            const bytes = terminal.replyBytes();
+            try std.testing.expectEqual(replies.max_bytes, bytes.len);
+            try std.testing.expectEqualStrings(prefix[1..], bytes[0 .. prefix.len - 1]);
+            try std.testing.expectEqualStrings(expected, bytes[prefix.len - 1 ..]);
+            if (step.cursor != null) terminal.hardReset();
+        }
+        try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardRead(1, step.reply));
+        try std.testing.expectEqualStrings(next, terminal.consequenceHead().?.clipboard.payload);
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        try terminal.replyKittyClipboardRead(2, .busy);
+        try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EBUSY:id=next\x1b\\", terminal.replyBytes());
+        try std.testing.expect(terminal.consequenceHead() == null);
+    };
+}
+
 test "container query may be declined by exact identity without fabricated reply" {
     var terminal = try Terminal.init(std.testing.allocator, 2, 2);
     defer terminal.deinit();
