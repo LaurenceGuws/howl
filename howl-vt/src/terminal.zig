@@ -7807,12 +7807,15 @@ pub const Terminal = struct {
         self.alternate_savepoint.clear();
         self.charset = .{};
         self.stream_state.abortMultipart(self.allocator);
+        // Direct RIS can arrive between any two input bytes. No unfinished
+        // control may consume successor input or publish stale capture bytes.
+        self.stream_state.parser.reset();
         self.stream_state.parser.resetTextEncoding();
-        if (self.stream_state.pending_input) |pending| {
-            if (pending.work == .kitty_packet) self.stream_state.string.reset();
-            if (pending.work == .clipboard_byte) self.stream_state.parser.reset();
-        }
+        self.stream_state.dcs.reset();
+        self.stream_state.string.reset();
         self.stream_state.pending_input = null;
+        self.text_blink_origin_ms = null;
+        self.text_blink_visible = true;
         self.reply_buffer.resetFraming();
         self.xtchecksum_flags = 0;
         self.kitty = .{};
@@ -15492,4 +15495,78 @@ test "DECCARA omission and explicit reset preserve exact bank cluster and retain
             try std.testing.expect(!failing.has_induced_failure);
         }
     };
+}
+
+test "direct RIS discards incomplete control captures without consuming successor text" {
+    const fragments = [_][]const u8{
+        "\x1b",                       "\x1b(",                           "\x1b[31",      "\x9b?1049",
+        "\x1b]0;retired",             "\x1b]5522;type=write:id=retired", "\x1bP$qm",     "\x90q~~~~",
+        "\x1b_Ga=T,i=7,s=1,v=1;AQID", "\x9fretired",                     "\x1b^retired", "\x1bXretired",
+        "\x1bkretired",               "\xe2\x82",
+    };
+    for (fragments) |fragment| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.initWithHistory(failing.allocator(), 2, 8, 4);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed("old\r\nline\r\nnew\x1b[5n\x1b]52;c;?\x07")).stateChanged());
+        const request = terminal.consequenceHead().?.id();
+        const retained = terminal.semanticView(0);
+        const logical = terminal.logicalOutputRange();
+        const epoch = terminal.resetSequence();
+        const incomplete = try terminal.feed(fragment);
+        try std.testing.expect(!incomplete.stateChanged());
+        const before = terminal.semanticSequence();
+        const allocations = failing.alloc_index;
+        const remaps = failing.resize_index;
+        failing.fail_index = allocations;
+        failing.resize_fail_index = remaps;
+        terminal.hardReset();
+        try std.testing.expectEqual(before + 1, terminal.semanticSequence());
+        try std.testing.expectEqual(epoch + 1, terminal.resetSequence());
+        try std.testing.expectEqual(retained.history_row_base + retained.history_count, terminal.semanticView(0).history_row_base);
+        try std.testing.expectEqualDeep(logical, terminal.logicalOutputRange());
+        try std.testing.expect(!terminal.stream_state.dcs.active);
+        try std.testing.expect(terminal.stream_state.string.kind == null);
+        try std.testing.expectEqual(@as(usize, 0), terminal.stream_state.dcs.bytes.items.len);
+        try std.testing.expectEqual(@as(usize, 0), terminal.stream_state.string.bytes.items.len);
+        try std.testing.expect(!terminal.inputBlocked());
+        const successor = try terminal.feedAtServiceBoundary("Z", 0);
+        if (!successor.summary.stateChanged() or terminal.semanticView(0).cellAt(0, 0) != 'Z') {
+            std.debug.print("RIS retained incomplete control {any}\n", .{fragment});
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(@as(usize, 1), successor.consumed);
+        try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(0, 0));
+        try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+        try std.testing.expectEqual(@as(u16, 1), terminal.consequenceCount());
+        try std.testing.expectEqual(request, terminal.consequenceHead().?.id());
+        try std.testing.expectEqual(@as(u16, 0), terminal.graphics.image_count);
+        try std.testing.expectEqual(allocations, failing.alloc_index);
+        try std.testing.expectEqual(remaps, failing.resize_index);
+        try std.testing.expect(!failing.has_induced_failure);
+    }
+}
+
+test "RIS retires old text blink phase before successor blink admission" {
+    for ([_]bool{ false, true }) |parsed| {
+        var terminal = try Terminal.init(std.testing.allocator, 2, 8);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed("\x1b[21;5m ")).stateChanged());
+        try std.testing.expectEqual(@as(?u32, 500), terminal.serviceAnimations(100 * std.time.ns_per_ms).next_ms);
+        try std.testing.expect(terminal.serviceAnimations(600 * std.time.ns_per_ms).changed);
+        try std.testing.expect(!terminal.textBlinkVisible());
+        const revision = terminal.semanticSequence();
+        if (parsed) {
+            try std.testing.expect((try terminal.feed("\x1bc")).stateChanged());
+        } else terminal.hardReset();
+        try std.testing.expectEqual(revision + 1, terminal.semanticSequence());
+        try std.testing.expect(terminal.textBlinkVisible());
+        // No idle service is required between reset and new admitted ink.
+        try std.testing.expect((try terminal.feed("\x1b[21;5m ")).stateChanged());
+        const successor = terminal.serviceAnimations(601 * std.time.ns_per_ms);
+        try std.testing.expect(!successor.changed and terminal.textBlinkVisible());
+        try std.testing.expectEqual(@as(?u32, 500), successor.next_ms);
+        try std.testing.expect(terminal.serviceAnimations(1101 * std.time.ns_per_ms).changed);
+        try std.testing.expect(!terminal.textBlinkVisible());
+    }
 }

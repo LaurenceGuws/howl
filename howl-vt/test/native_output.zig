@@ -212,3 +212,50 @@ test "logical invalid limits reject before allocation and preserve source" {
     try std.testing.expectError(error.OutOfMemory, output.create(fail.allocator(), observed, 0, 1, 1));
     try std.testing.expectEqualDeep(before, vt.observe(value, 0));
 }
+
+test "RIS retires open projected output while finalized evidence and caller snapshots survive" {
+    for ([_]bool{ false, true }) |parsed| for ([_]bool{ false, true }) |alternate| {
+        const value = try create(2, 2, 2);
+        defer vt.destroy(value);
+        try feed(value, "old\r\nabcdefghijkl");
+        const retained = try snapshot(value, 0, 8, 64);
+        defer output.destroy(retained);
+        const before = output.read(retained);
+        try std.testing.expectEqualStrings("old", spanBytes(before.text, before.text_len));
+        try std.testing.expectEqualStrings("abcdefghijkl", spanBytes(before.open_line, before.open_line_len));
+        const history = vt.observe(value, 0);
+        try std.testing.expectEqual(@as(u32, 2), history.history_count);
+        const frontier = history.history_row_base + history.history_count;
+        if (alternate) try feed(value, "\x1b[?1049hALT");
+        const revision = vt.observe(value, 0).terminal_revision;
+        const epoch = vt.observation(value).resetSequence();
+        if (parsed) {
+            try feed(value, "\x1b");
+            try std.testing.expectEqual(revision, vt.observe(value, 0).terminal_revision);
+            try feed(value, "c");
+        } else vt.reset(value);
+        const after = vt.observe(value, 0);
+        try std.testing.expectEqual(revision + 1, after.terminal_revision);
+        try std.testing.expectEqual(epoch + 1, vt.observation(value).resetSequence());
+        try std.testing.expectEqual(@as(u32, 0), after.history_count);
+        try std.testing.expectEqual(frontier, after.history_row_base);
+        try std.testing.expect(after.alternate_screen == 0 and after.rows == 2 and after.columns == 2);
+        const current = try snapshot(value, 0, 8, 64);
+        defer output.destroy(current);
+        const cleared = output.read(current);
+        try std.testing.expectEqualStrings("old", spanBytes(cleared.text, cleared.text_len));
+        try std.testing.expectEqualStrings("", spanBytes(cleared.open_line, cleared.open_line_len));
+        try std.testing.expectEqual(before.newest, cleared.newest);
+        try std.testing.expectEqual(before.cursor, cleared.cursor);
+        try vt.resize(value, 3, 8, 8, 16);
+        try feed(value, "X\r\nY");
+        const fresh = try snapshot(value, before.cursor, 8, 64);
+        defer output.destroy(fresh);
+        const successor = output.read(fresh);
+        try std.testing.expectEqualStrings("X", spanBytes(successor.text, successor.text_len));
+        try std.testing.expectEqualStrings("Y", spanBytes(successor.open_line, successor.open_line_len));
+        try std.testing.expectEqual(before.newest + 1, successor.newest);
+        try std.testing.expectEqualStrings("old", spanBytes(before.text, before.text_len));
+        try std.testing.expectEqualStrings("abcdefghijkl", spanBytes(before.open_line, before.open_line_len));
+    };
+}

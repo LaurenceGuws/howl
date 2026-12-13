@@ -650,6 +650,10 @@ const proof_cuts = [_][]const u8{
     "\x1b[1;2;2;3;$r",
     "\x1b[1;2;2;3;0$r",
     "\x1b[$r",
+    "\x1b[0m\x1b[2J\x1b[H\x1b[?25l\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\",
+    "\x1b[?47h\x1b[0m\x1b[2J\x1b[H\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AAD//w==\x1b\\",
+    "\x1bc",
+    "\x1b[?25l\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AP8A/w==\x1b\\",
 };
 
 test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
@@ -703,7 +707,8 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
             try std.testing.expectEqual(index != 17, snap.text_blink_visible);
             try expectSgr21Pixels(retained.pixels, snap, font.metrics());
         }
-        if (index >= 19) try expectDeccaraPixels(retained.pixels, snap, index);
+        if (index >= 19 and index < 23) try expectDeccaraPixels(retained.pixels, snap, index);
+        if (index >= 23) try expectRisPixels(retained.pixels, snap, index);
         const pixels = try a.alloc(u8, retained.pixels.len);
         defer a.free(pixels);
         const other = try a.alloc(u8, retained.pixels.len);
@@ -805,6 +810,29 @@ fn expectDeccaraPixels(pixels: []const u8, snap: *const Snapshot, stage: usize) 
         const painted = row < 3 and col < 4 and stage != 22 and
             !(stage == 21 and row < 2 and col >= 1 and col <= 2);
         try std.testing.expectEqualDeep(if (painted) [4]u8{ 17, 29, 41, 255 } else [4]u8{ 0, 0, 0, 255 }, sampleInk(pixels, snap.surface, x, y));
+    };
+}
+
+// Named images use the same client ID on opposite banks and after RIS.
+// The one-pixel source at the origin is independent of font rasterization.
+fn expectRisPixels(pixels: []const u8, snap: *const Snapshot, stage: usize) !void {
+    const ink: [4]u8 = switch (stage) {
+        23 => .{ 255, 0, 0, 255 },
+        24 => .{ 0, 0, 255, 255 },
+        25 => .{ 0, 0, 0, 255 },
+        26 => .{ 0, 255, 0, 255 },
+        else => return error.UnexpectedResetStage,
+    };
+    try std.testing.expectEqual(stage == 24, snap.alternate);
+    try std.testing.expectEqual(@as(usize, if (stage == 25) 0 else 1), snap.graphics.images.len);
+    if (stage != 25) try std.testing.expectEqualSlices(u8, &ink, snap.graphics.images[0].pixels);
+    for (0..snap.surface.height) |y| for (0..snap.surface.width) |x| {
+        const expected = if (x == 0 and y == 0) ink else [4]u8{ 0, 0, 0, 255 };
+        const actual = sampleInk(pixels, snap.surface, x, y);
+        if (!std.mem.eql(u8, &expected, &actual)) {
+            std.debug.print("RIS pixel mismatch stage={d} x={d} y={d} expected={any} actual={any}\n", .{ stage, x, y, expected, actual });
+            return error.TestUnexpectedResult;
+        }
     };
 }
 
@@ -1188,7 +1216,8 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
             try std.testing.expectEqual(index != 17, snap.text_blink_visible);
             try expectSgr21Pixels(cpu.pixels, snap, font.metrics());
         }
-        if (index >= 19) try expectDeccaraPixels(cpu.pixels, snap, index);
+        if (index >= 19 and index < 23) try expectDeccaraPixels(cpu.pixels, snap, index);
+        if (index >= 23) try expectRisPixels(cpu.pixels, snap, index);
         cpu.selection_paint = .{ .rows = snap.rows };
         cpu.selection_paint.add(0, 0, 1);
         direct.selection_paint = cpu.selection_paint;

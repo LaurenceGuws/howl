@@ -898,6 +898,8 @@ int main(void) {
     CHECK(hvt_feed(value,(const uint8_t *)"Z\007",2,101,&progress)==HVT_RESOURCE_LIMIT && memcmp(&progress,&zero_progress,sizeof progress)==0);
     CHECK(hvt_observe(value,0,&after)==HVT_OK && after.terminal_revision>before.terminal_revision);
     CHECK(hvt_copy_cell(value,0,0,0,&cell)==HVT_OK && cell.scalars[0]=='Z');
+    /* Explicit reset also retires a fragmented control, not queued bells. */
+    CHECK(feed_all(value,"\033[31")==HVT_OK);
     CHECK(hvt_reset(value)==HVT_OK);
     config=(hvt_config){2,8,0,0,0,0};
     CHECK(hvt_create(HVT_NATIVE_VERSION,&config,&fresh)==HVT_OK);
@@ -909,6 +911,7 @@ int main(void) {
         CHECK(hvt_consume_request(value,request.occurrence_id)==HVT_OK);
     }
     CHECK(feed_all(value,"R")==HVT_OK);
+    CHECK(hvt_copy_cell(value,0,0,0,&cell)==HVT_OK && cell.scalars[0]=='R');
     hvt_release(&value);
     CHECK(!value && copied.scalars[0]=='e' && copied.scalars[1]==0x301 && memcmp(selected,"alpha",5)==0 && memcmp(uri,expected_uri,sizeof expected_uri-1)==0);
 cleanup:

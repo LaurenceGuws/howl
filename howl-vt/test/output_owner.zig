@@ -3228,3 +3228,64 @@ test "DECCARA coordinate omission preserves immutable scaled output and explicit
     }
     try std.testing.expectEqual(generations[2], next.snapshot.row_generations[2]);
 }
+
+test "RIS retires both graphics banks and staged transfers while a held cut survives" {
+    const f = try font(12);
+    defer f.deinit();
+    const owner = try output.Terminal.initConfig(a, f, .{ .history_capacity = 2 });
+    defer destroy(owner);
+    try owner.resize(3, 8);
+    try owner.feed("history\r\nnext\r\nthird\r\nfourth\x1b[H\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\");
+    try owner.feed("\x1b[?47h\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AAD//w==\x1b\\");
+    try owner.feed("\x1b_Ga=t,i=8,s=1,v=1,q=2,m=1;AQID\x1b\\");
+    try owner.feed("\x1b]1337;MultipartFile=inline=1\x07\x1b]1337;FilePart=iVBO\x07");
+    try owner.flush();
+    var held: ?output.Lease = try checkedHold(owner);
+    defer if (held) |lease| release(owner, lease);
+    const old = held.?.snapshot;
+    const observed = owner.observation().images(0);
+    try std.testing.expectEqual(@as(usize, 2), observed.imageCount());
+    const max_id = @max(observed.image(0).?.id, observed.image(1).?.id);
+    try std.testing.expect(old.alternate);
+    try std.testing.expectEqual(@as(usize, 1), old.graphics.images.len);
+    const old_resource = old.graphics.images[0].resource;
+    const old_command = old.graphics.positive[0];
+    const revision = old.content_revision;
+    const epoch = owner.observation().resetSequence();
+    try owner.feed("\x1b");
+    try owner.flush();
+    try std.testing.expectEqual(epoch, owner.observation().resetSequence());
+    try owner.feed("c");
+    try owner.feed("\x1b_Gm=0,q=2;BA==\x1b\\\x1b]1337;FilePart=AAAA\x07\x1b]1337;FileEnd\x07");
+    try owner.flush();
+    try std.testing.expectEqual(epoch + 1, owner.observation().resetSequence());
+    try std.testing.expectEqual(@as(usize, 0), owner.observation().images(0).imageCount());
+    try std.testing.expectEqual(@as(u32, 0), owner.observation().semanticView(0).history_count);
+    try std.testing.expectEqual(@as(u16, 0), owner.observation().consequenceCount());
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, old.graphics.images[0].pixels);
+    try std.testing.expectEqualDeep(old_resource, old.graphics.images[0].resource);
+    try std.testing.expectEqualDeep(old_command, old.graphics.positive[0]);
+    try std.testing.expectEqual(revision, old.content_revision);
+    release(owner, held.?);
+    held = null;
+    {
+        const cleared = try checkedHold(owner);
+        defer release(owner, cleared);
+        try std.testing.expect(!cleared.snapshot.alternate and cleared.snapshot.text_blink_visible);
+        try std.testing.expect(cleared.snapshot.content_revision > revision);
+        try std.testing.expectEqual(@as(usize, 0), cleared.snapshot.graphics.images.len);
+        for (0..cleared.snapshot.rows) |r| {
+            try std.testing.expectEqual(@as(usize, 0), cleared.snapshot.glyphs[r].len);
+            try std.testing.expectEqual(@as(usize, 0), cleared.snapshot.decorations[r].len);
+        }
+    }
+    try owner.feed("\x1b_Ga=T,i=7,C=1,q=2,s=1,v=1;AP8A/w==\x1b\\");
+    try owner.flush();
+    const fresh = try checkedHold(owner);
+    defer release(owner, fresh);
+    try std.testing.expect(owner.observation().images(0).image(0).?.id > max_id);
+    try std.testing.expectEqual(@as(usize, 1), fresh.snapshot.graphics.images.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, fresh.snapshot.graphics.images[0].pixels);
+    try std.testing.expect(@backingInt(fresh.snapshot.graphics.images[0].resource.generation) > @backingInt(old_resource.generation));
+    try std.testing.expectEqualStrings("", owner.replyBytes());
+}

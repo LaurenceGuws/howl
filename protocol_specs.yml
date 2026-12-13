@@ -42143,10 +42143,10 @@ reconciliation:
     observation: Full reset resets PageList (discarding scrollback), clears Kitty image storage and preserves dirty identity.
   implementation_policy: targeted
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: RIS history and graphics retirement, direct/parsed ownership, monotonic identity and wrapped-prefix removal
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/screen.zig:reset
     - howl-vt/src/terminal.zig:applyHardReset
@@ -42162,14 +42162,71 @@ reconciliation:
       test: direct and parsed RIS advance identity once while preserving retained work
     - file: howl-vt/src/terminal.zig
       test: Kitty graphics reset distinguishes DECSTR and complete RIS ownership
-    verified_subset: Direct and parsed RIS discard both grids, retained projected scrollback and evicted wrapped-line
-      prefix, reset terminal modes and release graphics/frames/pending uploads. History store base, row/content/reset
-      identities and image IDs remain monotonic; configured history capacity and cell geometry remain. Existing finalized-output
-      ledger, queued replies and retained host consequences are independent and preserved. DECSTR, ED3 and graphics clear
-      selection unchanged. No secure deletion or full reset-property parity claim.
-    not_full_because: Full terminal reset state matrix, broader reference divergences, physical presentation and external
-      consumer behavior not exhaustively qualified.
-    boundary: Canonical VT; independent finalized-output records and consumer-owned copies not erased.
+    - file: howl-vt/src/terminal.zig
+      test: "direct RIS discards incomplete control captures without consuming successor text"
+    - file: howl-vt/src/terminal.zig
+      test: "RIS retires old text blink phase before successor blink admission"
+    - file: howl-vt/src/terminal.zig
+      test: "explicit hard reset discards a pending scalar"
+    - file: howl-vt/test/native_output.zig
+      test: "RIS retires open projected output while finalized evidence and caller snapshots survive"
+    - file: howl-vt/test/native_owner.zig
+      test: "native reset cancels blocked clipboard capture or retention and keeps older requests"
+    - file: howl-vt/test/native_owner.zig
+      test: "native RGBA copies survive mutation destruction and reject unrelated reset replacement contexts"
+    - file: howl-vt/test/output_owner.zig
+      test: "RIS retires both graphics banks and staged transfers while a held cut survives"
+    - file: howl-app/src/canvas.zig
+      test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
+    - file: howl-app/src/canvas.zig
+      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+    verified_subset: >-
+      Retain the selected ECMA RIS history and graphics retirement contract and the
+      recorded xterm, Foot, Kitty and Ghostty reference distinctions. Pinned xterm
+      5afc76e089167da6d07c49334d0bf350377f6c0a charproc.c CASE_RIS and ReallyReset
+      confirm saved-line retirement; pinned Foot cb2771788998f6a6288e2de8273c55a8214551e0
+      terminal.c 2170-2256 clears both grids/history and retires blink state.
+      Direct and parsed RIS share the existing canonical transition. Both grids,
+      projected history and evicted wrapped prefix retire; configured cell geometry
+      and capacity, monotonic history/row/content/reset/image identities, finalized
+      logical-output evidence and previously admitted reply/host work retain their
+      existing ownership. DECSTR and ED3 stay distinct. Existing reset proofs cover
+      both-bank graphics, virtual references, animation frames and unfinished
+      transfers, including cancellation of an admitted clipboard read without
+      discarding unrelated queued work.
+      Red regressions reproduced a dangling ESC consuming successor text after
+      direct reset and the old hidden text blink phase surviving RIS. Canonical RIS
+      now resets parser and DCS/string captures unconditionally, in addition to
+      existing multipart and blocked-input retirement, and starts successor text
+      blink from an independent visible phase. Fourteen incomplete-control cases
+      span ESC/charset, CSI, OSC/clipboard, DCS, APC, PM, SOS, Screen title and
+      partial UTF-8. Deny allocation/remap during reset and successor text;
+      preserve exact earlier reply, consequence identity and logical-output range.
+      Both direct and parsed blink controls prove new phase admission without
+      an intervening idle service. No new owner or timer.
+      Native logical-output proof crosses both reset routes and both active banks:
+      retire old projected and open output, retain the finalized ledger and
+      prior caller-owned snapshot, resize, then admit a fresh monotonic line.
+      The standalone C client verifies fragmented CSI retirement with queued
+      bells intact. Held-output proof retains an immutable old alternate cut
+      across split RIS while both canonical graphics banks, staged Kitty and
+      iTerm multipart transfers, and saved lines retire. Stale fragments cannot
+      publish; a new image reusing the client ID receives a new identity.
+      Four additional pane cuts qualify primary red image, alternate blue image,
+      blank RIS, and fresh green image with independent exact pixel expectations.
+      CPU retained repair equals full repaint; actual RTX 3060 Vulkan capture
+      equals CPU at four clipping geometries and three cursor presentations per
+      cut. All 346 comparisons pass, including 48 added RIS comparisons.
+    boundary: >-
+      FULL applies only to the selected RIS history/graphics retirement,
+      transient input and successor animation lifetime, with qualified native
+      callers and CPU/Vulkan pane projection. Independent finalized evidence,
+      admitted work, caller-owned copies and reusable allocation capacity are
+      not secure-erasure targets. Existing cancellation policies remain;
+      detached caller-owned read streams are independent. No blanket property,
+      SGR-stack, title, mode or foreign reset parity claim, no physical desktop
+      acceptance, and no change to ED3, DECSTR, accepted protocol decisions,
+      public ABI or Wattle pin.
   applies_to:
     clauses:
     - ecma48.ris
