@@ -42823,7 +42823,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Selected caller-owned positive and opening-error MIME read response stream
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/clipboard.zig:inspectKittyRead
     - howl-vt/src/clipboard.zig:appendKittyRead
@@ -42833,6 +42833,9 @@ reconciliation:
     - howl-vt/src/native_owner.zig:kittyReadReply
     - howl-vt/src/abi.zig:hvt_kitty_read_inspect
     - howl-vt/src/abi.zig:hvt_kitty_stream_open
+    - howl-vt/src/clipboard.zig:ReadStream
+    - howl-vt/src/terminal.zig:takeKittyClipboardStream
+    - howl-vt/src/abi.zig:kittyStreamOpen
     tests:
     - file: howl-vt/src/clipboard.zig
       test: Kitty incremental read echoes every legal route length through DONE
@@ -42867,6 +42870,15 @@ reconciliation:
     - file: howl-vt/test/native_owner.zig
       test: native Kitty clipboard reply allocation failure preserves exact head and reset retires active read
       relation: protocol-family
+    - file: howl-vt/src/abi.zig
+      test: C detached clipboard stream allocation rollback preserves the exact request and null slot
+      relation: protocol-family
+    - file: howl-vt/test/native_owner.zig
+      test: C and canonical detached clipboard stream enforce the exact u32 aggregate without copying payloads
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty detached reply matches stepwise framing across windows after reset without allocation
+      relation: protocol-family
     verified_subset: Synthetic 69635-byte text stream plus binary image/png data over 64KiB reply queue, exact independently
       decoded chunk bytes and order, routed OK/DATA/DONE and opening errors, typed listing including empty and exact4096
       boundary, malformed/wrong-head/location/order/size rejection, allocation and reply pressure retry, active-head consumption
@@ -42885,12 +42897,25 @@ reconciliation:
       after parsed or explicit reset. The C peer verifies full-queue mixed replies through DONE or
       reset with an independent byte comparison. A separate ReleaseSafe run crossed the same steps
       and three outcomes with every id length from 0 through 8146 for the mixed primary request.
-    boundary: The stream caller supplies data and permission and must service the pending read before later
-      reply-generating input. The host uses separate admission policies for kitty-clipboard-focused-native-inventory
-      and kitty-clipboard-focused-payload-read.
-    not_full_because: Qualify failed allocation of the C detached-stream descriptor array and handle before the canonical
-      take, preserving the exact request and retryable null output slot. Qualify decoded aggregate size admission at UINT32_MAX
-      and its first excess byte in the detached owner without allocating wire-sized storage. Host consent is separate.
+      The existing C adapter's descriptor and handle allocation lane is privately allocator-parameterized,
+      without changing its public ABI or libc allocator selection. An ABI-root test covers both allocation
+      sites on both selections. Earlier DSR pressure and mismatched descriptors free both allocations.
+      Each of four induced allocation failures preserves the null output slot, exact request, successor,
+      revisions and empty drained reply queue. Successful retry owns exactly one descriptor array and one
+      handle, retains the original payload borrows after caller descriptors and terminal destruction, and
+      emits the exact complete response without further allocation. Release retires both allocations.
+      On 64-bit Linux, a real read-only sparse anonymous mapping supplies two individually valid
+      representations and an empty middle type. Canonical admission rejects the aggregate UINT32_MAX plus
+      one; the C export refuses the same extent with RESOURCE_LIMIT. The exact UINT32_MAX aggregate is
+      admitted on both selections without copying payloads. Independent wire-length arithmetic and the
+      first bounded output window match after source destruction. This qualifies admission and bounded
+      progress, not a full four-GiB transfer. The new ABI proof participates in the existing native and
+      root check/test graphs; public declarations and accepted protocol semantics are unchanged.
+    boundary: FULL applies to the selected caller-owned positive and opening-error MIME read stream,
+      including the typed C facade and detached owner. The caller supplies data, authority and transport
+      order, retaining payload borrows until release. Exact aggregate admission is qualified on the
+      selected 64-bit Linux target; no provider, consent or positive paste-mode grant belongs here.
+      Focused inventory and approved host payload reads have separate assessments and smaller host limits.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

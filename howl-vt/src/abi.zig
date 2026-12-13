@@ -408,10 +408,10 @@ fn kittyNames(ptr: ?[*]const c.hvt_kitty_span, count: usize) Error![][]const u8 
     }
     return result;
 }
-fn kittyItems(ptr: ?[*]const c.hvt_kitty_representation, count: usize, maximum: usize) Error![]Terminal.KittyRepresentation {
+fn kittyItems(allocator: std.mem.Allocator, ptr: ?[*]const c.hvt_kitty_representation, count: usize, maximum: usize) Error![]Terminal.KittyRepresentation {
     const records = try descriptorArray(c.hvt_kitty_representation, ptr, count);
-    const result = try heap.alloc(Terminal.KittyRepresentation, records.len);
-    errdefer heap.free(result);
+    const result = try allocator.alloc(Terminal.KittyRepresentation, records.len);
+    errdefer allocator.free(result);
     var remaining = maximum;
     for (records, result) |record, *item| {
         item.* = .{ .mime = try input(record.mime.bytes, record.mime.length, c.HVT_KITTY_PACKET_BYTES), .bytes = try input(record.data.bytes, record.data.length, remaining) };
@@ -505,7 +505,7 @@ pub export fn hvt_kitty_read_inventory(raw: ?*c.hvt_terminal, id: u64, location:
 pub export fn hvt_kitty_read_snapshot(raw: ?*c.hvt_terminal, id: u64, location: u8, ptr: ?[*]const c.hvt_kitty_representation, count: usize) u32 {
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     const selected = kittyLocation(location) catch |err| return failure(err);
-    const items = kittyItems(ptr, count, c.HVT_KITTY_SNAPSHOT_BYTES) catch |err| return failure(err);
+    const items = kittyItems(heap, ptr, count, c.HVT_KITTY_SNAPSHOT_BYTES) catch |err| return failure(err);
     defer heap.free(items);
     owner.kittyReadSnapshot(mutable(value), id, selected, items) catch |err| return failure(err);
     return c.HVT_OK;
@@ -523,19 +523,23 @@ fn streamOwner(raw: *c.hvt_kitty_read_stream) *KittyStream {
 }
 /// Commit a detached stream only after allocation and canonical validation.
 pub export fn hvt_kitty_stream_open(version: u32, raw: ?*c.hvt_terminal, id: u64, location: u8, ptr: ?[*]const c.hvt_kitty_representation, count: usize, out: ?*?*c.hvt_kitty_read_stream) u32 {
+    return kittyStreamOpen(heap, version, raw, id, location, ptr, count, out);
+}
+
+fn kittyStreamOpen(allocator: std.mem.Allocator, version: u32, raw: ?*c.hvt_terminal, id: u64, location: u8, ptr: ?[*]const c.hvt_kitty_representation, count: usize, out: ?*?*c.hvt_kitty_read_stream) u32 {
     if (version != c.HVT_NATIVE_VERSION) return c.HVT_VERSION_MISMATCH;
     const slot = out orelse return c.HVT_INVALID_ARGUMENT;
     if (slot.* != null) return c.HVT_INVALID_ARGUMENT;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     const selected = kittyLocation(location) catch |err| return failure(err);
-    const items = kittyItems(ptr, count, std.math.maxInt(u32)) catch |err| return failure(err);
-    const result = heap.create(KittyStream) catch |err| {
-        heap.free(items);
+    const items = kittyItems(allocator, ptr, count, std.math.maxInt(u32)) catch |err| return failure(err);
+    const result = allocator.create(KittyStream) catch |err| {
+        allocator.free(items);
         return failure(err);
     };
     const stream = owner.kittyReadStream(mutable(value), id, selected, items) catch |err| {
-        heap.destroy(result);
-        heap.free(items);
+        allocator.destroy(result);
+        allocator.free(items);
         return failure(err);
     };
     result.* = .{ .items = items, .stream = stream };
@@ -566,11 +570,15 @@ pub export fn hvt_kitty_stream_fill(raw: ?*c.hvt_kitty_read_stream, ptr: ?[*]u8,
 }
 /// Retire only owned descriptor storage after all stream calls end.
 pub export fn hvt_kitty_stream_release(out: ?*?*c.hvt_kitty_read_stream) void {
+    kittyStreamRelease(heap, out);
+}
+
+fn kittyStreamRelease(allocator: std.mem.Allocator, out: ?*?*c.hvt_kitty_read_stream) void {
     const slot = out orelse return;
     const result = streamOwner(slot.* orelse return);
     slot.* = null;
-    heap.free(result.items);
-    heap.destroy(result);
+    allocator.free(result.items);
+    allocator.destroy(result);
 }
 
 /// Start the selected write transaction without performing provider I/O.
@@ -826,4 +834,103 @@ pub export fn hvt_output_release(out: ?*?*c.hvt_output) void {
     // zig-audit: acknowledge ptr_cast
     // reason: Only constructor-owned result handles enter the exact native destructor.
     native.logical_output.destroy(@ptrCast(value));
+}
+
+test "C detached clipboard stream allocation rollback preserves the exact request and null slot" {
+    const t = std.testing;
+    const config = c.hvt_config{ .rows = 2, .columns = 8, .history_rows = 4, .reserved = 0, .cell_width = 8, .cell_height = 16 };
+    for (std.enums.values(Terminal.KittyLocation)) |location| for (0..2) |offset| {
+        var raw: ?*c.hvt_terminal = null;
+        try t.expectEqual(@as(u32, c.HVT_OK), hvt_create(c.HVT_NATIVE_VERSION, &config, &raw));
+        defer hvt_release(&raw);
+        const value = mutable(raw.?);
+        const packet: []const u8 = if (location == .primary) "\x1b]5522;type=read:loc=primary:id=a/b+;YSB4IGI=\x07" else "\x1b]5522;type=read:id=a/b+;YSB4IGI=\x07";
+        const successor = "\x1b]5522;type=read:id=next;YQ==\x07";
+        for ([_][]const u8{ "\x1b[5n", packet, successor }) |bytes| {
+            const progress = try owner.feed(value, bytes, 1);
+            try t.expectEqual(@as(u32, c.HVT_INPUT_READY), progress.input_block);
+            try t.expectEqual(bytes.len, progress.consumed);
+        }
+        const head = owner.observation(value).consequenceHead().?.id();
+        var items = [_]c.hvt_kitty_representation{
+            .{ .mime = span("a"), .data = span("\x00\xff") },
+            .{ .mime = span("x"), .data = span("") },
+            .{ .mime = span("b"), .data = span("Q") },
+        };
+        var failing = t.FailingAllocator.init(t.allocator, .{});
+        const allocator = failing.allocator();
+        var stream: ?*c.hvt_kitty_read_stream = null;
+        defer kittyStreamRelease(allocator, &stream);
+        const before = owner.observe(value, 0);
+        const selected = locationTag(location);
+
+        // The real earlier reply prevents canonical admission. Both adapter
+        // allocations must retire before the caller may retry.
+        try t.expectEqual(@as(u32, c.HVT_RESOURCE_LIMIT), kittyStreamOpen(allocator, c.HVT_NATIVE_VERSION, raw, head, selected, &items, items.len, &stream));
+        try t.expect(stream == null);
+        try t.expectEqual(@as(usize, 2), failing.alloc_index);
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try t.expectEqualDeep(before, owner.observe(value, 0));
+        try t.expectEqual(head, owner.observation(value).consequenceHead().?.id());
+        var prior: [4]u8 = undefined;
+        var count: usize = 0;
+        try owner.copyReplies(value, &prior, &count);
+        try t.expectEqualStrings("\x1b[0n", prior[0..count]);
+        try owner.consumeReplies(value, count);
+        const drained = owner.observe(value, 0);
+
+        // No canonical pressure remains. Fail descriptor allocation or
+        // handle allocation, proving that neither reaches the take.
+        const allocation_start = failing.alloc_index;
+        failing.fail_index = allocation_start + offset;
+        try t.expectEqual(@as(u32, c.HVT_OUT_OF_MEMORY), kittyStreamOpen(allocator, c.HVT_NATIVE_VERSION, raw, head, selected, &items, items.len, &stream));
+        try t.expect(failing.has_induced_failure and stream == null);
+        try t.expectEqual(allocation_start + offset, failing.alloc_index);
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try t.expectEqualDeep(drained, owner.observe(value, 0));
+        try t.expectEqual(head, owner.observation(value).consequenceHead().?.id());
+        try t.expectEqualStrings(packet[7 .. packet.len - 1], owner.observation(value).consequenceHead().?.clipboard.payload);
+        try owner.copyReplies(value, &prior, &count);
+        try t.expectEqual(@as(usize, 0), count);
+
+        failing.fail_index = std.math.maxInt(usize);
+        try t.expectEqual(@as(u32, c.HVT_REQUEST_MISMATCH), kittyStreamOpen(allocator, c.HVT_NATIVE_VERSION, raw, head, selected, &items, items.len - 1, &stream));
+        try t.expect(stream == null);
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try t.expectEqualDeep(drained, owner.observe(value, 0));
+        try t.expectEqual(head, owner.observation(value).consequenceHead().?.id());
+
+        const retry_start = failing.alloc_index;
+        try t.expectEqual(@as(u32, c.HVT_OK), kittyStreamOpen(allocator, c.HVT_NATIVE_VERSION, raw, head, selected, &items, items.len, &stream));
+        try t.expectEqual(retry_start + 2, failing.alloc_index);
+        try t.expectEqual(items.len * @sizeOf(Terminal.KittyRepresentation) + @sizeOf(KittyStream), failing.allocated_bytes - failing.freed_bytes);
+        try t.expectEqual(head + 1, owner.observation(value).consequenceHead().?.id());
+        try t.expectEqualStrings(successor[7 .. successor.len - 1], owner.observation(value).consequenceHead().?.clipboard.payload);
+        try t.expectEqual(items[0].data.bytes.?, streamOwner(stream.?).items[0].bytes.ptr);
+        @memset(&items, std.mem.zeroes(c.hvt_kitty_representation));
+        hvt_release(&raw);
+
+        // Source and caller descriptor storage are gone. The immutable
+        // payload borrows and copied route remain; fill cannot allocate.
+        failing.fail_index = failing.alloc_index;
+        var expected: [256]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&expected, "\x1b]5522;type=read:status=OK{s}:id=ab+\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA:id=ab+:mime=YQ==;AP8=\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA:id=ab+:mime=Yg==;UQ==\x1b\\" ++
+            "\x1b]5522;type=read:status=DONE:id=ab+\x1b\\", .{if (location == .primary) ":loc=primary" else ""});
+        var bytes: [c.HVT_KITTY_STREAM_WINDOW + 1]u8 = @splat(0xa5);
+        var remaining: usize = 0;
+        try t.expectEqual(@as(u32, c.HVT_OK), hvt_kitty_stream_fill(stream, &bytes, c.HVT_KITTY_STREAM_WINDOW, &count, &remaining));
+        try t.expectEqualStrings(wire, bytes[0..count]);
+        try t.expectEqual(@as(usize, 0), remaining);
+        try t.expectEqual(@as(u8, 0xa5), bytes[count]);
+        try t.expectEqual(retry_start + 2, failing.alloc_index);
+        try t.expectEqual(@as(u32, c.HVT_OK), hvt_kitty_stream_fill(stream, null, 0, &count, &remaining));
+        try t.expect(count == 0 and remaining == 0);
+        kittyStreamRelease(allocator, &stream);
+        kittyStreamRelease(allocator, &stream);
+        kittyStreamRelease(allocator, null);
+        try t.expect(stream == null);
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    };
 }

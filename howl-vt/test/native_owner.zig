@@ -1,6 +1,7 @@
 //! Public native owner proofs, including injected allocation failures.
 const std = @import("std");
 const native = @import("howl_vt_native");
+const abi = @import("howl_vt_abi");
 const owner = native.owner;
 const c = native.c;
 
@@ -750,4 +751,83 @@ test "native Kitty moved write allocation failure retains prepared ownership and
     const alias = moved.view().get("b").?;
     try std.testing.expectEqual(first.ptr, alias.ptr);
     try std.testing.expectEqualSlices(u8, &.{ 0, 255 }, alias);
+}
+
+test "C and canonical detached clipboard stream enforce the exact u32 aggregate without copying payloads" {
+    if (comptime @import("builtin").os.tag != .linux or @sizeOf(usize) < 8) return error.SkipZigTest;
+    const t = std.testing;
+    const capacity: usize = @as(usize, std.math.maxInt(u32)) + 1;
+    const half = capacity / 2;
+    // Real readable caller storage, backed by lazy anonymous zero pages.
+    // No initialization, private physical payload allocation or wire-sized
+    // output buffer is required. Only the first bounded window is read.
+    const mapped = try std.posix.mmap(null, capacity, .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+    defer std.posix.munmap(mapped);
+    for (std.enums.values(native.Terminal.KittyLocation)) |location| {
+        const value = try create(t.allocator);
+        // zig-audit: acknowledge ptr_cast
+        // reason: The public native Owner is exactly the constructor-owned object adapted by the C terminal handle.
+        var raw: ?*c.hvt_terminal = @ptrCast(value);
+        defer abi.hvt_release(&raw);
+        const packet: []const u8 = if (location == .primary) "\x1b]5522;type=read:loc=primary:id=a/b+;YSB4IGI=\x07" else "\x1b]5522;type=read:id=a/b+;YSB4IGI=\x07";
+        const progress = try owner.feed(value, packet, 1);
+        try t.expectEqual(@as(u32, c.HVT_INPUT_READY), progress.input_block);
+        try t.expectEqual(packet.len, progress.consumed);
+        const head = owner.observation(value).consequenceHead().?.id();
+        const before = owner.observe(value, 0);
+        const canonical = [_]native.Terminal.KittyRepresentation{
+            .{ .mime = "a", .bytes = mapped[0..half] },
+            .{ .mime = "x", .bytes = "" },
+            .{ .mime = "b", .bytes = mapped[half..] },
+        };
+        var items = [_]c.hvt_kitty_representation{
+            .{ .mime = .{ .bytes = "a", .length = 1 }, .data = .{ .bytes = canonical[0].bytes.ptr, .length = canonical[0].bytes.len } },
+            .{ .mime = .{ .bytes = "x", .length = 1 }, .data = .{ .bytes = null, .length = 0 } },
+            .{ .mime = .{ .bytes = "b", .length = 1 }, .data = .{ .bytes = canonical[2].bytes.ptr, .length = canonical[2].bytes.len } },
+        };
+        var stream: ?*c.hvt_kitty_read_stream = null;
+        defer abi.hvt_kitty_stream_release(&stream);
+        const selected: u8 = if (location == .primary) c.HVT_KITTY_PRIMARY else c.HVT_KITTY_CLIPBOARD;
+        // Each individual representation fits. Only the aggregate exceeds
+        // the limit. Exercise canonical validation independently of C.
+        try t.expectError(error.InvalidClipboardResponse, owner.kittyReadStream(value, head, location, &canonical));
+        try t.expectEqualDeep(before, owner.observe(value, 0));
+        try t.expectEqual(@as(u32, c.HVT_RESOURCE_LIMIT), abi.hvt_kitty_stream_open(c.HVT_NATIVE_VERSION, raw, head, selected, &items, items.len, &stream));
+        try t.expect(stream == null);
+        try t.expectEqualDeep(before, owner.observe(value, 0));
+        try t.expectEqual(head, owner.observation(value).consequenceHead().?.id());
+        try t.expectEqualStrings(packet[7 .. packet.len - 1], owner.observation(value).consequenceHead().?.clipboard.payload);
+        var count: usize = 0;
+        try owner.copyReplies(value, &.{}, &count);
+        try t.expectEqual(@as(usize, 0), count);
+
+        items[2].data.length -= 1;
+        try t.expectEqual(@as(u32, c.HVT_OK), abi.hvt_kitty_stream_open(c.HVT_NATIVE_VERSION, raw, head, selected, &items, items.len, &stream));
+        try t.expect(owner.observation(value).consequenceHead() == null);
+        @memset(&items, std.mem.zeroes(c.hvt_kitty_representation));
+        abi.hvt_release(&raw);
+
+        // Independent lengths: 4096 zero bytes encode as 5462 A and ==.
+        // The final 4095-byte chunk of the second MIME uses 5460 bytes.
+        const opening = if (location == .primary) "\x1b]5522;type=read:status=OK:loc=primary:id=ab+\x1b\\" else "\x1b]5522;type=read:status=OK:id=ab+\x1b\\";
+        const header = "\x1b]5522;type=read:status=DATA:id=ab+:mime=YQ==;";
+        var full: [header.len + 5464 + 2]u8 = undefined;
+        @memcpy(full[0..header.len], header);
+        @memset(full[header.len..][0..5462], 'A');
+        @memcpy(full[header.len + 5462 ..], "==\x1b\\");
+        const tail = "\x1b]5522;type=read:status=DATA:id=ab+:mime=Yg==;".len + 5460 + 2;
+        const done = "\x1b]5522;type=read:status=DONE:id=ab+\x1b\\".len;
+        const total = opening.len + (half / 4096 + (half - 1) / 4096) * full.len + tail + done;
+        var bytes: [c.HVT_KITTY_STREAM_WINDOW + 1]u8 = @splat(0xa5);
+        var remaining: usize = 0;
+        try t.expectEqual(@as(u32, c.HVT_OK), abi.hvt_kitty_stream_fill(stream, &bytes, c.HVT_KITTY_STREAM_WINDOW, &count, &remaining));
+        const full_packets = (c.HVT_KITTY_STREAM_WINDOW - opening.len) / full.len;
+        try t.expectEqual(opening.len + full_packets * full.len, count);
+        try t.expectEqual(total - count, remaining);
+        try t.expectEqualStrings(opening, bytes[0..opening.len]);
+        for (0..full_packets) |i| try t.expectEqualStrings(&full, bytes[opening.len + i * full.len ..][0..full.len]);
+        try t.expectEqual(@as(u8, 0xa5), bytes[count]);
+        abi.hvt_kitty_stream_release(&stream);
+        try t.expect(stream == null);
+    }
 }

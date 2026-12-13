@@ -90,8 +90,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&native_run.step);
     const native_step = b.step("test:native", "Run the VT-owned native contract proofs");
     native_step.dependOn(&native_run.step);
+    const abi_tests = b.addTest(.{ .name = "howl-vt-abi", .root_module = abi_root, .use_llvm = false, .use_lld = false });
+    check.dependOn(&abi_tests.step);
+    const abi_run = b.addRunArtifact(abi_tests);
+    test_step.dependOn(&abi_run.step);
+    native_step.dependOn(&abi_run.step);
     const owner_root = b.createModule(.{ .root_source_file = b.path("test/native_owner.zig"), .target = target, .optimize = optimize });
     owner_root.addImport("howl_vt_native", native);
+    owner_root.addImport("howl_vt_abi", abi_root);
     const owner_tests = b.addTest(.{ .name = "howl-vt-native-owner", .root_module = owner_root, .use_llvm = false, .use_lld = false });
     check.dependOn(&owner_tests.step);
     const owner_run = b.addRunArtifact(owner_tests);
