@@ -82,12 +82,16 @@ const representations = [_]clip.Representation{
 
 fn kittyInventory(names: *const clip.Inventory) broker.InventoryResult {
     var result: broker.Inventory = .{};
+    var extent: usize = 0;
     for (0..names.count) |index| {
         const name = names.name(index) orelse return .busy;
+        // Count every source terminator, including a hidden transport name.
+        extent += name.len + 1;
         // A foreign SDL offer includes its internal transport identity.
         if (std.mem.eql(u8, name, "application/x-sdl3-source-id")) continue;
         result.append(name) catch return .busy;
     }
+    if (extent != names.len) return .busy;
     return .{ .available = result };
 }
 
@@ -597,6 +601,40 @@ test "Kitty inventory hides only the transport identity and rejects a malformed 
     names.len -= 1;
     try std.testing.expect(kittyInventory(&names) == .busy);
     names.count = 1;
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.len = "application/x-sdl3-source-id\x00".len;
+    try std.testing.expectEqual(0, kittyInventory(&names).available.count);
+}
+
+test "Kitty inventory requires the complete declared extent at both metadata limits" {
+    var names: clip.Inventory = .{};
+    var expected: [4096]u8 = undefined;
+    for (0..256) |i| {
+        const token = expected[i * 16 ..][0..16];
+        try std.testing.expectEqual(15, (try std.fmt.bufPrint(token, "application/x{x:0>2}", .{i})).len);
+        token[15] = '\n';
+        @memcpy(names.bytes[i * 16 ..][0..16], token);
+        names.bytes[i * 16 + 15] = 0;
+    }
+    names.len = 4096;
+    names.count = 256;
+    const full = kittyInventory(&names);
+    try std.testing.expectEqual(256, full.available.count);
+    try std.testing.expectEqualStrings(&expected, full.available.bytes[0..full.available.len]);
+    names.count -= 1;
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.count = 0;
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.count = 256;
+    names.len -= 1;
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.len += 1;
+    names.bytes[4094] = ' ';
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.bytes[4094] = 0xff;
+    try std.testing.expect(kittyInventory(&names) == .busy);
+    names.len = 0;
+    names.count = 0;
     try std.testing.expectEqual(0, kittyInventory(&names).available.count);
 }
 

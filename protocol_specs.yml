@@ -12620,6 +12620,9 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory pressure retries the snapshot without another provider call and revokes before admission
         relation: protocol-family
+      - file: howl-app/src/consequences.zig
+        test: maximum inventory survives blocked worker turns only while its exact selection remains authorized
+        relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory reset and dead owner retire outstanding provider results
         relation: protocol-family
@@ -12754,6 +12757,12 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory pressure retries the snapshot without another provider call and revokes before admission
+        relation: protocol-family
+      - file: howl-app/src/consequences.zig
+        test: maximum inventory survives blocked worker turns only while its exact selection remains authorized
+        relation: protocol-family
+      - file: howl-app/src/clipboard.zig
+        test: Kitty inventory requires the complete declared extent at both metadata limits
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory reset and dead owner retire outstanding provider results
@@ -13176,6 +13185,9 @@ specifications:
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory pressure retries the snapshot without another provider call and revokes before admission
         relation: protocol-family
+      - file: howl-app/src/consequences.zig
+        test: maximum inventory survives blocked worker turns only while its exact selection remains authorized
+        relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory reset and dead owner retire outstanding provider results
         relation: protocol-family
@@ -13434,6 +13446,12 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory pressure retries the snapshot without another provider call and revokes before admission
+        relation: protocol-family
+      - file: howl-app/src/consequences.zig
+        test: maximum inventory survives blocked worker turns only while its exact selection remains authorized
+        relation: protocol-family
+      - file: howl-app/src/clipboard.zig
+        test: Kitty inventory requires the complete declared extent at both metadata limits
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory admits complete owned metadata or rejects without a partial name
@@ -25748,6 +25766,12 @@ specifications:
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory pressure retries the snapshot without another provider call and revokes before admission
+        relation: protocol-family
+      - file: howl-app/src/consequences.zig
+        test: maximum inventory survives blocked worker turns only while its exact selection remains authorized
+        relation: protocol-family
+      - file: howl-app/src/clipboard.zig
+        test: Kitty inventory requires the complete declared extent at both metadata limits
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard inventory reset and dead owner retire outstanding provider results
@@ -43329,6 +43353,12 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: primary read permissions bind the selection through snapshot admission
       relation: protocol-family
+    - file: howl-app/src/consequences.zig
+      test: maximum inventory survives blocked worker turns only while its exact selection remains authorized
+      relation: protocol-family
+    - file: howl-app/src/clipboard.zig
+      test: Kitty inventory requires the complete declared extent at both metadata limits
+      relation: protocol-family
     verified_subset: VT and broker tests cover rollback, slot contention, allocation retry without provider replay,
       reset, expiry and dead owners. On private KWin, an independent SDL 3.4.22 Wayland provider recorded zero data
       callbacks and one cleanup each across seven offers. The app returned exact ordered lists for initial, replacement,
@@ -43340,10 +43370,18 @@ reconciliation:
       A separate client retrieved the original bytes from a one-shot primary source after listing and denial.
       On both selections, kitten 0.51.1 listed the external binary offer without a gesture, then retrieved
       the exact set of direct binary, text and alias names after an approved multi-format write.
+      Both selections now exercise 256 distinct names at 4096 bytes together, with maximum routing,
+      allocation failure, reply saturation and one-byte recovery. Replacement, focus loss and return,
+      selection withdrawal, expiry and RIS suppress the list. Changing only the other selection preserves it.
+      An inconsistent source count or byte length returns busy before any prefix can escape, including
+      a hidden marker followed by undeclared bytes. The pinned provider normally constructs exact snapshots.
+      A separate VT sweep checked all id lengths at OK, DATA and DONE, plus every interior split of
+      each maximum request. All 4096 threaded retries yielded one complete list or one routed denial.
     boundary: An oversized offer identifies the focused error recipient only. It cannot authorize a write, payload
       transfer or metadata prefix. The Wattle inventory bound applies before transport marker filtering.
-    not_full_because: Offer replacement, focus loss and reset while retrying a maximum inventory under
-      combined allocation and reply pressure have incomplete coverage. Payload and gesture policies are separate.
+    not_full_because: Maximum pressure and revocation used synthetic provider results. Live Wayland
+      offer turnover during blocked admission, arbitrary metadata and framing combinations and the
+      full range of concurrent provider schedules remain unproved. Payload and gesture policies are separate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

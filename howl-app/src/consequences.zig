@@ -985,3 +985,134 @@ test "selected inventory retries reply allocation without repeating provider acc
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=meta\x1b\\\x1b]5522;type=read:status=DATA:id=meta:mime=Lg==;dGV4dC9wbGFpbgo=\x1b\\\x1b]5522;type=read:status=DONE:id=meta\x1b\\", terminal.replyBytes());
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
 }
+
+test "maximum inventory survives blocked worker turns only while its exact selection remains authorized" {
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var inventory: clipboard_broker.Inventory = .{};
+    var wire: [4096]u8 = undefined;
+    for (0..256) |index| {
+        const token = wire[index * 16 ..][0..16];
+        try inventory.append(try std.fmt.bufPrint(token, "application/x{x:0>2}", .{index}));
+        token[15] = if (index == 255) '\n' else ' ';
+    }
+    try std.testing.expectEqual(256, inventory.count);
+    try std.testing.expectEqual(4096, inventory.len);
+    var encoded: [5464]u8 = undefined;
+    try std.testing.expectEqual(encoded.len, std.base64.standard.Encoder.encode(&encoded, &wire).len);
+    const Action = enum { retry, other, replace, refocus, withdraw, expiry, reset, stop };
+    const ready = clipboard_broker.Broker.Selections{ .primary = .ready };
+    const route: [8192]u8 = @splat('R');
+    const osc = "\x1b]5522;type=read";
+    for (std.enums.values(vt.Terminal.KittyLocation)) |location| {
+        const loc = if (location == .primary) ":loc=primary" else "";
+        const id = route[0 .. 8192 - "type=read:id=;Lg==".len - loc.len];
+        const request = try std.fmt.allocPrint(allocator, osc ++ "{s}:id={s};Lg==\x07", .{ loc, id });
+        defer allocator.free(request);
+        const success = try std.fmt.allocPrint(allocator, osc ++ ":status=OK{s}:id={s}\x1b\\" ++
+            osc ++ ":status=DATA:id={s}:mime=Lg==;{s}\x1b\\" ++ osc ++ ":status=DONE:id={s}\x1b\\", .{ loc, id, id, &encoded, id });
+        defer allocator.free(success);
+        const denied = try std.fmt.allocPrint(allocator, osc ++ ":status=EPERM:id={s}\x1b\\", .{id});
+        defer allocator.free(denied);
+        for ([_]bool{ false, true }) |pressure| for (std.enums.values(Action)) |action| {
+            var failing = std.testing.FailingAllocator.init(allocator, .{});
+            var terminal = try vt.Terminal.init(failing.allocator(), 3, 8);
+            defer terminal.deinit();
+            var statuses = host_status.Index.init(allocator);
+            defer statuses.deinit();
+            var broker = clipboard_broker.Broker.init(threaded.io());
+            defer broker.deinit();
+            const owner = terminal.observation().occurrenceIdentity();
+            try std.testing.expect(broker.updateFocus(owner, ready, 0));
+            if (pressure) {
+                // A real retained OSC 52 reply leaves room for OK and DATA but not DONE.
+                const bytes: [27000]u8 = @splat(0);
+                try std.testing.expect((try terminal.feed("\x1b]52;;?\x07")).stateChanged());
+                try std.testing.expect(try terminal.replyClipboard(terminal.consequenceHead().?.id(), &bytes));
+                try std.testing.expectEqual(36008, terminal.replyBytes().len);
+            }
+            try std.testing.expect((try terminal.feed(request)).stateChanged());
+            try std.testing.expect((try terminal.feed(osc ++ ":id=next;Lg==\x07")).stateChanged());
+            try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&terminal, 1));
+            const ticket = broker.noticeFor(owner).?.inventory;
+            try std.testing.expectEqual(location, ticket.location);
+            try std.testing.expect(broker.takeInventory(ticket, 1));
+            try std.testing.expect(broker.recordInventory(ticket, .{ .available = inventory }, 1));
+            const prefix = try allocator.dupe(u8, terminal.replyBytes());
+            defer allocator.free(prefix);
+            const sequence = terminal.semanticSequence();
+            failing.fail_index = failing.alloc_index;
+            failing.resize_fail_index = failing.resize_index;
+            for (0..if (pressure) @as(usize, 2) else 1) |turn| {
+                var blocked = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 2, null);
+                defer blocked.deinit(allocator);
+                try std.testing.expect(!blocked.worked and blocked.clipboard_waiting);
+                try std.testing.expectEqual(turn == 0, blocked.status_blocked);
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+                try std.testing.expectEqual(sequence, terminal.semanticSequence());
+                try std.testing.expectEqual(ticket.start, terminal.consequenceHead().?.id());
+                try std.testing.expect(!broker.takeInventory(ticket, 2));
+                if (pressure) {
+                    failing.fail_index = std.math.maxInt(usize);
+                    failing.resize_fail_index = std.math.maxInt(usize);
+                }
+            }
+            var now: u64 = 3;
+            switch (action) {
+                .retry => {},
+                .other => try std.testing.expect(!broker.supersede(if (location == .primary) .clipboard else .primary)),
+                .replace => try std.testing.expect(broker.supersede(location)),
+                .refocus => {
+                    try std.testing.expect(broker.updateFocus(null, ready, now));
+                    try std.testing.expect(broker.updateFocus(owner, ready, now));
+                },
+                .withdraw => {
+                    const unavailable = clipboard_broker.Broker.Selections{ .clipboard = .unknown };
+                    try std.testing.expect(broker.updateFocus(owner, unavailable, now));
+                    try std.testing.expect(!broker.updateFocus(owner, ready, now));
+                },
+                .expiry => now = broker.deadlineFor(owner).?,
+                .reset => try std.testing.expect((try terminal.feed("\x1bc")).stateChanged()),
+                .stop => {
+                    broker.retireOwner(owner);
+                    try std.testing.expect(broker.deadlineFor(owner) == null);
+                    try std.testing.expect(!broker.recordInventory(ticket, .busy, now));
+                    try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+                    continue;
+                },
+            }
+            const expected = if (action == .retry or action == .other) success else denied;
+            if (pressure) {
+                // Leave even the shorter denial exactly one byte short.
+                while (terminal.replyBytes().len < 65536) {
+                    const before = terminal.replyBytes().len;
+                    try std.testing.expect(!(try terminal.feed("\x1b[5n")).titleChanged());
+                    try std.testing.expectEqual(before + 4, terminal.replyBytes().len);
+                }
+                try terminal.consumeReplyBytes(expected.len - 1);
+            }
+            const retained = try allocator.dupe(u8, terminal.replyBytes());
+            defer allocator.free(retained);
+            try std.testing.expectError(if (pressure) error.ReplyLimit else error.OutOfMemory, broker.service(&terminal, now));
+            try std.testing.expectEqualStrings(retained, terminal.replyBytes());
+            try std.testing.expectEqual(ticket.start, terminal.consequenceHead().?.id());
+            try std.testing.expect(!broker.recordInventory(ticket, .busy, now));
+            try std.testing.expect(broker.noticeFor(owner) == null);
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            const released = @intFromBool(pressure);
+            try terminal.consumeReplyBytes(released);
+            try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&terminal, now));
+            const split = retained.len - released;
+            try std.testing.expectEqualStrings(retained[released..], terminal.replyBytes()[0..split]);
+            try std.testing.expectEqualStrings(expected, terminal.replyBytes()[split..]);
+            try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&terminal, now));
+            const next = broker.noticeFor(owner).?.inventory;
+            try std.testing.expect(next.start != ticket.start);
+            try std.testing.expect(!broker.takeInventory(ticket, now));
+            try std.testing.expect(broker.takeInventory(next, now));
+        };
+    }
+}
