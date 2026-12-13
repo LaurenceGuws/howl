@@ -42673,7 +42673,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Selected OSC5522 exact transport, host refusal and unsupported-mode detection
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/parser.zig:OscControl
     - howl-vt/src/clipboard.zig:appendKittyRefusal
@@ -42728,6 +42728,21 @@ reconciliation:
     - file: howl-app/src/pty_vt.zig
       test: MIME clipboard request yields before later device status reply
       relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty fallback metadata field order and optional defaults preserve refusal classification
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty blocked packet admission preserves saved paste intent across consumer registration
+      relation: protocol-family
+    - file: howl-vt/src/clipboard.zig
+      test: Kitty refusal route filter admits exactly the author ASCII alphabet
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty OSC 5522 packet and FIFO bounds preserve prior occurrences
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_modes_test.zig
+      test: Kitty paste reporting requires a consumer and each active mode has a fresh identity
+      relation: protocol-family
     verified_subset: Exact malformed payload transport, filtered selector rejection, valid and invalid selected start refusal
       with safe routing id, no host clipboard result, FIFO identity and allocation/reply failure recovery, 7-bit status
       framing, ordered host boundary, unsupported DECRPM and ordinary DEC2004 fallback. The standalone C peer
@@ -42747,11 +42762,17 @@ reconciliation:
       Reset drops only pending input in these cases. All 248 CAN and SUB cuts across two starts distinguish incomplete selectors from recognized
       packets. A full FIFO can replace its head on recovery or cancellation without admitting a later
       device reply first. The app backs off with and without a remaining PTY suffix.
-    boundary: Covers fallback refusal and detection. The selected host handles writes to both selections, focused inventory
-      and approved payload requests under separate decisions.
-    not_full_because: The metadata and routing corpus samples field orderings and malformed values.
-      Interleaving saved-mode restoration or consumer registration with blocked admission remains
-      unqualified. The fallback grants no clipboard access.
+      The finite metadata grammar matrix covers all 325 ordered nonempty subsets of the five known start keys,
+      4816 executions with valid and empty optional values, invalid location/name/password, duplicate, unknown and
+      malformed fields. The exact ASCII route predicate covers every byte and actual refusal serialization covers
+      254 non-delimiter byte values. Eight retained-packet allocation schedules cross saved set/reset intent,
+      registration/revocation and seven/eight-bit report framing. A failed retry consumes no suffix. After recovery
+      the older and retained heads refuse exactly once before the saved mode restores and reports 0, 1 or 2.
+      Re-registering an active consumer changes its generation without altering requested mode intent.
+    boundary: FULL applies only to the selected bounded raw packet transport, refusal grammar and truthful fallback
+      detection, not the complete OSC 5522 exchange. The exact grammar classes, defaults, transport bounds, framing,
+      retained failure/retry and mode-state transitions are qualified through the shared owners. No clipboard access
+      is granted here. Selected positive read/write, host permission and paste-event behavior are separate assessments.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42867,10 +42888,9 @@ reconciliation:
     boundary: The stream caller supplies data and permission and must service the pending read before later
       reply-generating input. The host uses separate admission policies for kitty-clipboard-focused-native-inventory
       and kitty-clipboard-focused-payload-read.
-    not_full_because: The exhaustive length sweeps use fixed request shapes. Wire splits and filtered
-      ids are checked separately from the full pressure sweep. Arbitrary MIME repetitions, malformed
-      field permutations and their combinations with partial transport drains remain sampled.
-      Paste gestures and desktop consent are independent host obligations.
+    not_full_because: Qualify failed allocation of the C detached-stream descriptor array and handle before the canonical
+      take, preserving the exact request and retryable null output slot. Qualify decoded aggregate size admission at UINT32_MAX
+      and its first excess byte in the detached owner without allocating wire-sized storage. Host consent is separate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42993,8 +43013,10 @@ reconciliation:
       actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. C ABI
       delegates to the same owner. The direct capacity tests cover decoded ownership. Private end-to-end 64 MiB
       exchanges are assessed under kitty-clipboard-native-local-submission.
-    not_full_because: Remaining complete metadata/routing/allocator matrix and hostile boundary combinations
-      require qualification. Desktop provider permission and paste gestures are separate obligations.
+    not_full_because: Qualify each continuation allocation site when reserving a forward alias target, adding alias/direct
+      names, growing entry storage and growing decoded bytes. Each failure must discard staging and retain the first EIO
+      through reply pressure. Also close the continuation field-order/default and raw-id mismatch classes across both
+      destinations. Desktop provider permission and paste gestures are separate obligations.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43110,9 +43132,9 @@ reconciliation:
       clipboard bytes. Complete cross-thread stress remains open. Reusable write permission is intentionally excluded;
       caller-side C transaction helpers are assessed separately.
       Inventory and approved payload reads have separate assessments.
-    not_full_because: Tested two-pane pending, staging and prepared contention includes cancellation allocation failure.
-      Concurrent selection changes around admission, other provider failure schedules and wider pre/post-admission
-      interleavings remain open.
+    not_full_because: Qualify the two legal lock orders of selected-selection supersession versus takePublication on prepared
+      data, and the complete recorded provider failure-status set on the admitted side. Retain exact ownership and one outcome
+      across reset/retirement and blocked acknowledgement. Two-pane pre-admission contention is already qualified.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43205,9 +43227,9 @@ reconciliation:
       passed, with conservative stationary-click refusal preserved. No source behavior changed.
     boundary: Synthetic and kitten PTY clients with private input on one host and compositor, including trace-only
       actual expiry and presentation interleavings. No inferred surface-local pointer coordinate after resize.
-    not_full_because: Held press through expiry, selected replacement and geometry changes with successor
-      presentation is qualified in the tested schedules. Unpresented-frame admission and other concurrent
-      input/presentation orders and admitted backends remain open.
+    not_full_because: Qualify actual input arriving before the first prompt frame callback and a held pre-arm press released
+      after arming; neither may decide the prompt. Qualify the fail-closed minimum geometry boundary with a fresh recovery.
+      Held press through expiry, replacement and reconfiguration is already qualified on the selected host.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43305,8 +43327,9 @@ reconciliation:
     boundary: Each selection has four sources sharing 128 MiB of retained payload allocated on demand. This permits capture
       before the previous source retires. VT staging is separately bounded at 64 MiB. Source or budget contention
       maps to EBUSY. DONE still guarantees only local acceptance.
-    not_full_because: The tested schedules do not exhaust cancellation races, allocation failures,
-      metadata combinations or compositor and backend combinations.
+    not_full_because: Qualify Howl's composed provider allocation failure after the prepared move, retaining the previous
+      selection and mapping the real failure to EIO without replay when acknowledgement allocation or capacity blocks.
+      Wattle's independent capture tests cover its own three allocation sites and preflight. No unselected backend mandate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43346,7 +43369,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Focused Wayland clipboard and primary inventory through Wattle
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:replyKittyClipboardInventory
     - howl-app/src/clipboard_broker.zig:Broker
@@ -43391,6 +43414,12 @@ reconciliation:
     - file: howl-app/src/clipboard.zig
       test: Kitty inventory requires the complete declared extent at both metadata limits
       relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: Kitty atomic inventory rolls back at each frame admission failure
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard in-flight inventory outcome cannot cross selection or owner revocation
+      relation: protocol-family
     verified_subset: VT and broker tests cover rollback, slot contention, allocation retry without provider replay,
       reset, expiry and dead owners. On private KWin, an independent SDL 3.4.22 Wayland provider recorded zero data
       callbacks and one cleanup each across seven offers. The app returned exact ordered lists for initial, replacement,
@@ -43419,12 +43448,17 @@ reconciliation:
       only EPERM. Fresh oversized requests returned EBUSY. Exited workers relinquished authority before successor reads;
       both PID anchors reaped on pane close. Exactly one metadata-provider record per blocked request and no data fetches.
       Fault injection was test-only; no runtime code changed.
-    boundary: An oversized offer identifies the focused error recipient only. It cannot authorize a write, payload
-      transfer or metadata prefix. The Wattle inventory bound applies before transport marker filtering.
-    not_full_because: Live turnover and worker retirement during injected reply-allocation failure are qualified on both selections.
-      Exact ReplyLimit boundaries remain deterministically qualified, not reproduced by exhausting the live VT reply buffer.
-      Other allocation positions, arbitrary metadata/framing combinations, and wider provider orderings remain unproved.
-      Payload and gesture policies are separate.
+      A finite 12-schedule VT proof forces allocation failure and one-byte ReplyLimit shortage separately at OK,
+      DATA and DONE for each maximum route. Each attempt preserves the exact prefix, head, cursor and semantic/content
+      revisions; recovery admits the complete response once. A 42-schedule broker proof crosses all three in-flight
+      provider outcomes with unchanged authority, opposite or selected replacement, focus round trip, expiry, reset
+      and retirement on both selections. Duplicate results cannot publish; revoked results yield EPERM or retire
+      silently after owner teardown. Valid results retain exact OK/DATA/DONE, ENOSYS or EBUSY and release the slot.
+    boundary: FULL applies to the selected focused, bounded metadata-only listing on the existing Wattle host and caller-neutral
+      atomic serializer. An oversized offer identifies only the focused error recipient; no write, payload transfer or
+      metadata prefix is authorized. Wattle's bound applies before marker filtering. Exact ReplyLimit and each allocation
+      position are deterministically qualified; actual provider turnover is separately witnessed with live allocation faults.
+      No unselected backend, positive payload permission or paste gesture claim.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43625,10 +43659,10 @@ reconciliation:
       disturbing the successor. All twelve final cases passed; neither provider was asked to replay a fetch.
     boundary: Private KWin and synthetic payloads. No persistent grant or external delivery acknowledgement.
       The shared capacity counts mapped payload bytes, not other app or provider memory.
-    not_full_because: Maximum-routing deterministic allocation pressure and live blocked-PTY turnover/retirement
-      are qualified separately. Live allocation fault injection at the same admission boundary, other concurrent
-      provider orderings and the wider provider/backend matrix remain unqualified. Paste gestures have a separate
-      assessment.
+    not_full_because: Qualify actual atomic payload reply allocation failure at the selected host with a named timed approval,
+      including recovery versus selected-offer revocation before commitment. Verify exact batch charge and absence of
+      reusable authority until successful admission. The existing maximum-route detached and deterministic pressure
+      tests remain authoritative for their separate boundaries. Paste gestures are assessed separately.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43748,12 +43782,10 @@ reconciliation:
       opt-in tmux passthrough, not successful native multipane support. The outer host owns one PTY and
       cannot independently identify tmux's internal panes. Do not treat passthrough as pane isolation.
     boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
-    not_full_because: Stalled delivery with mode cycling, replacement and expiry is qualified in the tested
-      worker and real PTY schedules. Direct and opt-in single-pane tmux transport are qualified; native
-      tmux and Zellij MIME negotiation are not supported in the tested releases. Actual tmux 3.8a passthrough
-      delivers delayed replies to the active rather than originating pane; this external routing limitation
-      is not a missing outer-terminal mechanism. Native multipane routing is not claimed. Other concurrent
-      delivery/permission schedules remain open.
+    not_full_because: Qualify replacement between the worker's pasteDelivery check and commit, when the listing enters
+      ordered input but the credential must stay powerless. Qualify notification allocation failure and startup capability
+      with the ordinary clipboard provider absent but primary available. The tested native mux limitations are external;
+      neither arbitrary passthrough pane isolation nor native support by those multiplexers is a Howl obligation.
   applies_to:
     clauses:
     - kitty_clipboard.password

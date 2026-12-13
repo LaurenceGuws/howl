@@ -1440,6 +1440,71 @@ test "clipboard inventory reset and dead owner retire outstanding provider resul
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
 }
 
+test "clipboard in-flight inventory outcome cannot cross selection or owner revocation" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const Action = enum { keep, other, replace, refocus, expire, reset, retire };
+    const Result = enum { available, unavailable, busy };
+    const ready = Broker.Selections{ .primary = .ready };
+    var inventory: Inventory = .{};
+    try inventory.append("a");
+    for (std.enums.values(Terminal.KittyLocation)) |location| for (std.enums.values(Action)) |action| for (std.enums.values(Result)) |result| {
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        var terminal = try Terminal.init(a, 3, 8);
+        defer terminal.deinit();
+        const owner = terminal.observation().occurrenceIdentity();
+        const loc = if (location == .primary) ":loc=primary" else "";
+        var packet: [128]u8 = undefined;
+        try std.testing.expect(broker.updateFocus(owner, ready, 0));
+        try feed(&terminal, try std.fmt.bufPrint(&packet, "\x1b]5522;type=read{s}:id=r;Lg==\x07", .{loc}));
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+        const ticket = broker.noticeFor(owner).?.inventory;
+        try std.testing.expect(broker.takeInventory(ticket, 1));
+        try std.testing.expect(!broker.takeInventory(ticket, 1));
+        var now: u64 = 2;
+        switch (action) {
+            .keep => {},
+            .other => try std.testing.expect(!broker.supersede(if (location == .primary) .clipboard else .primary)),
+            .replace => try std.testing.expect(broker.supersede(location)),
+            .refocus => {
+                try std.testing.expect(broker.updateFocus(null, ready, now));
+                try std.testing.expect(broker.updateFocus(owner, ready, now));
+            },
+            .expire => now = broker.deadlineFor(owner).?,
+            .reset => {
+                terminal.hardReset();
+                try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, now));
+            },
+            .retire => broker.retireOwner(owner),
+        }
+        try std.testing.expect(broker.recordInventory(ticket, switch (result) {
+            .available => .{ .available = inventory },
+            .unavailable => .unavailable,
+            .busy => .busy,
+        }, now));
+        try std.testing.expect(!broker.recordInventory(ticket, .busy, now));
+        if (action == .retire) {
+            try std.testing.expectEqualStrings("", terminal.replyBytes());
+        } else {
+            if (action != .reset) try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, now));
+            const allowed = action == .keep or action == .other;
+            if (allowed and result == .available) {
+                var expected: [256]u8 = undefined;
+                try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "\x1b]5522;type=read:status=OK{s}:id=r\x1b\\\x1b]5522;type=read:status=DATA:id=r:mime=Lg==;YQo=\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\", .{loc}), terminal.replyBytes());
+            } else {
+                var expected: [128]u8 = undefined;
+                const status = if (!allowed) "EPERM" else if (result == .unavailable) "ENOSYS" else "EBUSY";
+                try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "\x1b]5522;type=read:status={s}:id=r\x1b\\", .{status}), terminal.replyBytes());
+            }
+            try std.testing.expect(terminal.consequenceHead() == null);
+        }
+        try std.testing.expect(broker.slot == null);
+        try std.testing.expect(broker.noticeFor(owner) == null);
+    };
+}
+
 test "clipboard inventory admits complete owned metadata or rejects without a partial name" {
     var value: Inventory = .{};
     var mime = "text/plain".*;

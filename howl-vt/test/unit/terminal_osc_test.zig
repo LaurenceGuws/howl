@@ -4719,6 +4719,133 @@ test "Kitty fallback refuses only unambiguous starts at every wire split" {
     };
 }
 
+test "Kitty fallback metadata field order and optional defaults preserve refusal classification" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    const Variant = enum { valid, empty_optional, invalid_location, invalid_name, invalid_password, duplicate, unknown, missing_equals };
+    var combinations: usize = 1;
+    // Enumerate each ordered subset of the five known start fields. Missing
+    // type, duplicate keys and unknown keys are structurally ambiguous.
+    for (1..6) |count| {
+        combinations *= 5;
+        for (0..combinations) |word| {
+            var remaining = word;
+            var seen: u8 = 0;
+            var order: [5]u3 = undefined;
+            for (order[0..count]) |*field| {
+                field.* = @intCast(remaining % 5);
+                remaining /= 5;
+                seen |= @as(u8, 1) << field.*;
+            }
+            if (@popCount(seen) != count) continue;
+            for ([_]bool{ false, true }) |write| for (std.enums.values(Variant)) |variant| {
+                if (variant == .invalid_location and seen & 4 == 0) continue;
+                if (variant == .invalid_name and seen & 8 == 0) continue;
+                if (variant == .invalid_password and seen & 16 == 0) continue;
+                const values = [_][]const u8{
+                    if (write) "type=write" else "type=read",
+                    if (variant == .empty_optional) "id=" else "id=A9-_+./!z",
+                    if (variant == .invalid_location) "loc=" else "loc=primary",
+                    if (variant == .invalid_name) "name=/w==" else if (variant == .empty_optional) "name=" else "name=w6k=",
+                    if (variant == .invalid_password) "pw=QR==" else if (variant == .empty_optional) "pw=" else "pw=QQ==",
+                };
+                var buf: [256]u8 = undefined;
+                var wire = std.Io.Writer.fixed(&buf);
+                try wire.writeAll("\x1b]5522;");
+                for (order[0..count], 0..) |field, index| {
+                    if (index != 0) try wire.writeByte(':');
+                    try wire.writeAll(values[field]);
+                }
+                switch (variant) {
+                    .duplicate => try wire.print(":{s}", .{values[order[count - 1]]}),
+                    .unknown => try wire.writeAll(":unknown=x"),
+                    .missing_equals => try wire.writeAll(":id"),
+                    else => {},
+                }
+                if (!write) try wire.writeAll(";Lg==");
+                try wire.writeAll("\x07");
+                const bytes = wire.buffered();
+                try feed(&terminal, bytes);
+                const head = terminal.consequenceHead().?.clipboard;
+                try std.testing.expectEqualStrings(bytes[7 .. bytes.len - 1], head.payload);
+                try terminal.declineKittyClipboard(head.generation);
+                try std.testing.expect(terminal.consequenceHead() == null);
+                const invalid = variant == .invalid_location or variant == .invalid_name or variant == .invalid_password;
+                if (seen & 1 == 0 or variant == .duplicate or variant == .unknown or variant == .missing_equals or (invalid and !write)) {
+                    try std.testing.expectEqualStrings("", terminal.replyBytes());
+                } else {
+                    var expected: [128]u8 = undefined;
+                    const reply = try std.fmt.bufPrint(&expected, "\x1b]5522;type={s}:status={s}{s}\x1b\\", .{
+                        if (write) "write" else "read",
+                        if (invalid) "EINVAL" else "EPERM",
+                        if (seen & 2 != 0 and variant != .empty_optional) ":id=A9-_+.z" else "",
+                    });
+                    try std.testing.expectEqualStrings(reply, terminal.replyBytes());
+                    try consumeReplies(&terminal);
+                }
+                try std.testing.expect(!terminal.pasteEvents() and terminal.pasteEventGeneration() == null);
+            };
+        }
+    }
+}
+
+test "Kitty blocked packet admission preserves saved paste intent across consumer registration" {
+    const a = std.testing.allocator;
+    const packet = "type=write:id=A/+";
+    const suffix = "\x1b[?5522r\x1b[?5522$p";
+    for ([_]bool{ false, true }) |saved| for ([_]bool{ false, true }) |registered| for ([_]bool{ false, true }) |eight_bit| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        terminal.setPasteEventConsumer(!registered);
+        try feed(&terminal, if (saved) "\x1b[?5522h\x1b[?5522s\x1b[?5522l" else "\x1b[?5522l\x1b[?5522s\x1b[?5522h");
+        if (eight_bit) try feed(&terminal, "\x1b G");
+        try feed(&terminal, "\x1b]5522;type=write:id=old\x07\x1b]5522;" ++ packet);
+        const before = terminal.semanticSequence();
+        const first = terminal.consequenceHead().?.id();
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        const blocked = try terminal.feedAtServiceBoundary("\x07" ++ suffix, 1);
+        try std.testing.expectEqual(error.OutOfMemory, blocked.input_blocked.?);
+        try std.testing.expectEqual(@as(usize, 1), blocked.consumed);
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        terminal.setPasteEventConsumer(registered);
+        const generation = terminal.pasteEventGeneration();
+        try std.testing.expectEqual(!saved, terminal.pasteEvents());
+        try std.testing.expectEqual(registered and !saved, generation != null);
+        const stalled = try terminal.feedAtServiceBoundary(suffix, 2);
+        try std.testing.expectEqual(error.OutOfMemory, stalled.input_blocked.?);
+        try std.testing.expectEqual(@as(usize, 0), stalled.consumed);
+        try std.testing.expectEqual(first, terminal.consequenceHead().?.id());
+        try std.testing.expectEqual(generation, terminal.pasteEventGeneration());
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        const recovered = try terminal.feedAtServiceBoundary(suffix, 3);
+        try std.testing.expect(recovered.input_blocked == null and recovered.summary.stateChanged());
+        try std.testing.expectEqual(@as(usize, 0), recovered.consumed);
+        try terminal.declineKittyClipboard(first);
+        try std.testing.expectEqualStrings(packet, terminal.consequenceHead().?.clipboard.payload);
+        try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
+        try std.testing.expect(!terminal.inputBlocked() and terminal.consequenceHead() == null);
+        try std.testing.expectEqual(!saved, terminal.pasteEvents());
+        try std.testing.expectEqual(suffix.len, (try terminal.feedAtServiceBoundary(suffix, 4)).consumed);
+        try std.testing.expectEqual(saved, terminal.pasteEvents());
+        try std.testing.expectEqual(registered and saved, terminal.pasteEventGeneration() != null);
+        if (registered and saved) {
+            const active = terminal.pasteEventGeneration().?;
+            terminal.setPasteEventConsumer(false);
+            try std.testing.expect(terminal.pasteEventGeneration() == null and terminal.pasteEvents());
+            terminal.setPasteEventConsumer(true);
+            try std.testing.expect(active != terminal.pasteEventGeneration().?);
+        }
+        const report = if (!registered) "0" else if (saved) "1" else "2";
+        var expected: [160]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&expected, "\x1b]5522;type=write:status=EPERM:id=old\x1b\\\x1b]5522;type=write:status=EPERM:id=A+\x1b\\{s}?5522;{s}$y", .{ if (eight_bit) "\x9b" else "\x1b[", report });
+        try std.testing.expectEqualStrings(reply, terminal.replyBytes());
+    };
+}
+
 test "Kitty maximum routed refusals preserve exact FIFO state on allocation and reply pressure" {
     const a = std.testing.allocator;
     for ([_]struct { prefix: []const u8, suffix: []const u8, status: []const u8 }{

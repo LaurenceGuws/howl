@@ -14031,3 +14031,61 @@ test "Kitty graphics reset distinguishes DECSTR and complete RIS ownership" {
         try std.testing.expectEqualStrings("", terminal.replyBytes());
     }
 }
+
+test "Kitty atomic inventory rolls back at each frame admission failure" {
+    const a = std.testing.allocator;
+    const padding: [replies.max_bytes]u8 = @splat('p');
+    const route: [8192]u8 = @splat('R');
+    for (std.enums.values(Terminal.KittyLocation)) |location| {
+        const loc = if (location == .primary) ":loc=primary" else "";
+        const id = route[0 .. route.len - "type=read:id=;Lg==".len - loc.len];
+        const request = try std.fmt.allocPrint(a, "\x1b]5522;type=read{s}:id={s};Lg==\x07", .{ loc, id });
+        defer a.free(request);
+        const opening = try std.fmt.allocPrint(a, "\x1b]5522;type=read:status=OK{s}:id={s}\x1b\\", .{ loc, id });
+        defer a.free(opening);
+        const listed = try std.fmt.allocPrint(a, "\x1b]5522;type=read:status=DATA:id={s}:mime=Lg==;YQo=\x1b\\", .{id});
+        defer a.free(listed);
+        const done = try std.fmt.allocPrint(a, "\x1b]5522;type=read:status=DONE:id={s}\x1b\\", .{id});
+        defer a.free(done);
+        const expected = try std.mem.concat(a, u8, &.{ opening, listed, done });
+        defer a.free(expected);
+        var preceding: usize = 0;
+        for ([_][]const u8{ opening, listed, done }) |frame| {
+            for ([_]Terminal.KittyReadReplyError{ error.OutOfMemory, error.ReplyLimit }) |failure| {
+                var failing = std.testing.FailingAllocator.init(a, .{});
+                var terminal = try Terminal.init(failing.allocator(), 3, 8);
+                defer terminal.deinit();
+                try std.testing.expect((try terminal.feed(request)).stateChanged());
+                const head = terminal.consequenceHead().?.id();
+                const prefix = padding[0..if (failure == error.ReplyLimit) replies.max_bytes - preceding - frame.len + 1 else 4];
+                try terminal.reply_buffer.append(prefix);
+                try terminal.reply_buffer.bytes_storage.shrinkToLen(failing.allocator());
+                if (failure == error.OutOfMemory)
+                    try terminal.reply_buffer.bytes_storage.ensureTotalCapacityPrecise(failing.allocator(), prefix.len + preceding);
+                const before = terminal.semanticSequence();
+                const content = terminal.contentSequence();
+                if (failure == error.OutOfMemory) {
+                    failing.fail_index = failing.alloc_index;
+                    failing.resize_fail_index = failing.resize_index;
+                }
+                try std.testing.expectError(failure, terminal.replyKittyClipboardInventory(head, location, &.{"a"}));
+                try std.testing.expectEqual(failure == error.OutOfMemory, failing.has_induced_failure);
+                try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+                try std.testing.expectEqual(head, terminal.consequenceHead().?.id());
+                try std.testing.expect(!terminal.consequenceHead().?.requiresReply());
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                const drain = @min(prefix.len, @as(usize, if (prefix.len + expected.len > replies.max_bytes) prefix.len + expected.len - replies.max_bytes else 0));
+                try terminal.consumeReplyBytes(drain);
+                try terminal.replyKittyClipboardInventory(head, location, &.{"a"});
+                try std.testing.expectEqualStrings(prefix[drain..], terminal.replyBytes()[0 .. prefix.len - drain]);
+                try std.testing.expectEqualStrings(expected, terminal.replyBytes()[prefix.len - drain ..]);
+                try std.testing.expect(terminal.consequenceHead() == null);
+                try std.testing.expectError(error.StaleClipboardRequest, terminal.replyKittyClipboardInventory(head, location, &.{}));
+            }
+            preceding += frame.len;
+        }
+    }
+}

@@ -996,6 +996,26 @@ test "OSC 52 query failures preserve prior reply bytes" {
     try std.testing.expectEqualStrings("kept", output.bytes());
 }
 
+test "Kitty refusal route filter admits exactly the author ASCII alphabet" {
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_+.";
+    var output = replies.Buffer.init(std.testing.allocator);
+    defer output.deinit();
+    for (0..256) |n| {
+        const byte: u8 = @intCast(n);
+        const allowed = std.mem.indexOfScalar(u8, alphabet, byte) != null;
+        try std.testing.expectEqual(allowed, routeByte(byte));
+        // Colon and semicolon belong to the envelope grammar, not an id.
+        if (byte == ':' or byte == ';') continue;
+        var raw = "type=write:id=AZZ".*;
+        raw[raw.len - 2] = byte;
+        try appendKittyRefusal(&output, &raw);
+        var expected: [64]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&expected, "\x1b]5522;type=write:status=EPERM:id=A{s}Z\x1b\\", .{if (allowed) &.{byte} else ""});
+        try std.testing.expectEqualStrings(reply, output.bytes());
+        output.truncate(0);
+    }
+}
+
 test "Kitty incremental read echoes every legal route length through DONE" {
     // One byte of MIME needs four Base64 bytes. This leaves 8174 bytes
     // for the longest possible id in an 8192-byte read request.
