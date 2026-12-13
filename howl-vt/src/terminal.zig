@@ -1307,9 +1307,9 @@ fn decodePrivateEraseDisplay(mode: ScreenEraseMode, protected: bool) SemanticEve
 
 fn modeReport(final: u8, params: []const i32, intermediates: []const u8) ?SemanticEvent {
     // Accepted protocol_specs.yml collision: CSI ?4m is xterm XTQMODKEYS,
-    // not old DEC printer superscript. Xterm names one Pp resource; never
-    // reinterpret trailing operands as a successful query or rendition state.
-    if (final == 'm' and params.len == 1 and params[0] == 4) return SemanticEvent.modify_other_keys_query;
+    // not old DEC printer superscript. The selected scope names one Pp
+    // resource; never reinterpret trailing operands as query or rendition.
+    if (final == 'm' and intermediates.len == 0 and params.len == 1 and params[0] == 4) return SemanticEvent.modify_other_keys_query;
     if (final == 'p' and intermediates.len == 1 and intermediates[0] == '$') {
         const mode = queryParam(params) orelse return null;
         return SemanticEvent{ .dec_mode_query = mode };
@@ -2649,7 +2649,11 @@ fn appendModifyOtherKeysReport(
     encode_buf: []u8,
     value: i8,
 ) replies.AppendError!void {
-    const payload = std.fmt.bufPrint(encode_buf, ">4;{d}m", .{value}) catch return error.ReplyLimit;
+    // Xterm report_mod_fkeys stores the resource in ParmType, and
+    // unparseseq emits UParmOf (unsigned short). Disabled -1 is 65535,
+    // not a minus-sign intermediate in a CSI parameter field.
+    const wire_value: u16 = @bitCast(@as(i16, value));
+    const payload = std.fmt.bufPrint(encode_buf, ">4;{d}m", .{wire_value}) catch return error.ReplyLimit;
     try output.appendCsi(.terminal, payload);
 }
 
@@ -3709,6 +3713,10 @@ fn routeParserEvent(event: parser_mod.Event) ?SemanticEvent {
             // shared saturated coordinate and count grammar.
             if (sc.numeric_overflow and sc.final == 'u' and
                 (sc.leader == '=' or sc.leader == '>' or sc.leader == '<')) return null;
+            // The legacy count omits a trailing empty parameter. Exact
+            // resource-four query admission must not forget that syntax.
+            if (sc.leader == '?' and sc.final == 'm' and
+                (sc.trailing_separator or !sc.separators.eql(parser_mod.CsiSeparatorList.empty))) return null;
             const params = sc.params[0..sc.param_count];
             const intermediates = sc.intermediates[0..sc.intermediates_len];
             if (sc.final == 'w' and std.mem.eql(u8, intermediates, "'") and
@@ -5031,6 +5039,7 @@ const TerminalStream = struct {
                 .intermediates_len = csi.intermediates_len,
                 .numeric_overflow = csi.numeric_overflow,
                 .omitted = csi.omitted,
+                .trailing_separator = csi.trailing_separator,
             } }),
             .osc_dispatch => |osc| try self.applyEvent(.{ .osc = osc }),
             .iterm_multipart_cancel => cancel: {
@@ -14214,4 +14223,69 @@ test "Kitty continuation routing cannot substitute the sanitized start id" {
         try std.testing.expectEqual(Terminal.KittyWriteProgress.ignored, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
         try std.testing.expect(terminal.consequenceHead() == null);
     }
+}
+
+test "XTQMODKEYS reply pressure preserves prior output and permits exact whole-query retry" {
+    const padding: [replies.max_bytes]u8 = @splat('p');
+    for ([_]i8{ 0, 1, 2, 3, 127, -1 }) |value| for ([_]bool{ false, true }) |eight_bit| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 4, 8);
+        defer terminal.deinit();
+        var command: [32]u8 = undefined;
+        try std.testing.expect((try terminal.feed("\x1b[1;21mA")).stateChanged());
+        const set = if (value == -1) "\x1b[>4n" else try std.fmt.bufPrint(&command, "\x1b[>4;{d}m", .{value});
+        try std.testing.expectEqual(value != 0, (try terminal.feed(set)).stateChanged());
+        try std.testing.expectEqual(value, terminal.interactionState().modify_other_keys);
+        if (eight_bit) try std.testing.expect((try terminal.feed("\x1b G")).stateChanged());
+        var expected: [32]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&expected, "{s}>4;{d}m", .{ if (eight_bit) "\x9b" else "\x1b[", if (value == -1) @as(u16, 65535) else @as(u16, @intCast(value)) });
+        const query = if (eight_bit) "\x9b?4m" else "\x1b[?4m";
+        const prefix = padding[0 .. replies.max_bytes - reply.len + 1];
+        try terminal.reply_buffer.append(prefix);
+        const modes = terminal.interactionState();
+        const view = terminal.semanticView(0);
+        const cell = view.cellInfoAt(0, 0);
+        const before = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        try std.testing.expectError(error.ReplyLimit, terminal.feed(query));
+        try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqual(content, terminal.contentSequence());
+        try std.testing.expect(!terminal.inputBlocked());
+        try terminal.consumeReplyBytes(1);
+        try terminal.reply_buffer.bytes_storage.shrinkToLen(failing.allocator());
+        const drained = terminal.semanticSequence();
+        const drained_content = terminal.contentSequence();
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        try std.testing.expectError(error.OutOfMemory, terminal.feed(query));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes());
+        try std.testing.expectEqual(drained, terminal.semanticSequence());
+        try std.testing.expectEqual(drained_content, terminal.contentSequence());
+        try std.testing.expect(!terminal.inputBlocked());
+        try std.testing.expectEqualDeep(modes, terminal.interactionState());
+        try std.testing.expectEqualDeep(cell, terminal.semanticView(0).cellInfoAt(0, 0));
+        try std.testing.expectEqual(view.cursor_row, terminal.semanticView(0).cursor_row);
+        try std.testing.expectEqual(view.cursor_col, terminal.semanticView(0).cursor_col);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        const empty = try terminal.feedAtServiceBoundary("", 0);
+        try std.testing.expectEqual(@as(usize, 0), empty.consumed);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes());
+        // These fixed reports return a whole-query failure, not retained
+        // input. Retry the complete query explicitly after resource relief.
+        const request = if (eight_bit) "\x9b?4mZ" else "\x1b[?4mZ";
+        const progress = try terminal.feedAtServiceBoundary(request, 0);
+        try std.testing.expectEqual(query.len, progress.consumed);
+        try std.testing.expect(progress.input_blocked == null);
+        try std.testing.expectEqual(@as(usize, replies.max_bytes), terminal.replyBytes().len);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes()[0 .. prefix.len - 1]);
+        try std.testing.expectEqualStrings(reply, terminal.replyBytes()[prefix.len - 1 ..]);
+        try std.testing.expectEqualDeep(modes, terminal.interactionState());
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        try std.testing.expectEqual(@as(usize, 1), (try terminal.feedAtServiceBoundary("Z", 0)).consumed);
+        try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(0, 1));
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+    };
 }

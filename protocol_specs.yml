@@ -36355,11 +36355,11 @@ reconciliation:
     source, without adding a printer rendition profile.
   compatibility_mode: none
   implementation_assessment:
-    as_of: '2026-11-23'
+    as_of: '2026-12-13'
     scope: CSI ? 4 m sends xterm modifyOtherKeys resource-4 reply, not DEClaser superscript
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:modeReport
     - howl-vt/src/terminal.zig:appendModifyOtherKeysReport
@@ -36370,11 +36370,44 @@ reconciliation:
       test: libvterm private DECSGR baseline collides with native modifyOtherKeys query
     - file: howl-vt/test/unit/terminal_modes_test.zig
       test: modifyOtherKeys set query disable and encoding
-    verified_subset: Query correctly replies for tested keyboard mode settings, fragmented and 8-bit framing; the single-resource
-      query no longer accepts unsourced trailing operands; printer baseline is not mutated.
-    not_full_because: Full source-parameter/state coverage for every relevant query result, invalid selector form, and bounded
-      reply failure has not been proved as one complete trace.
-    boundary: Current canonical VT only; app/render/backend conformance and broad discovery inventory have not been assessed.
+    - file: howl-vt/test/unit/terminal_modes_test.zig
+      test: XTQMODKEYS reports every retained resource-four value across framing and splits
+    - file: howl-vt/test/unit/terminal_modes_test.zig
+      test: XTQMODKEYS refuses foreign resources operands and every CSI intermediate
+    - file: howl-vt/test/unit/terminal_modes_test.zig
+      test: XTQMODKEYS preserves global resource identity through bank save restore and reset
+    - file: howl-vt/src/terminal.zig
+      test: XTQMODKEYS reply pressure preserves prior output and permits exact whole-query retry
+    - file: howl-vt/src/parser.zig
+      test: CSI actions retain trailing separator syntax independently of legacy parameter count
+    verified_subset: >-
+      The preserved author ctlseqs snapshot (SHA-256 8c62d6c9f72af9f53c4744526132fee39630f465fd8d431766929faf1454e47f)
+      identifies resource 4 and XTMODKEYS reply encoding. Pinned xterm 5afc76e089167da6d07c49334d0bf350377f6c0a,
+      charproc.c report_mod_fkeys (2467 onward), CASE_SET_MOD_FKEYS0 (6359 onward), unparseseq (9358 onward),
+      DEFAULT at line 176 and ptyx.h ParmType/UParmOf (439-446) establish the unsigned 16-bit disabled report 65535.
+      Red tests reproduced a minus-sign reply and acceptance of extraneous query syntax. Correct the unsigned
+      encoding, require no intermediates, and preserve trailing-empty-operand provenance through the canonical
+      parser action without changing the existing parameter count or other controls' defaults. The selected
+      query refuses colon separators and trailing empty operands. All 129 retained resource values (0 through
+      127 and separately admitted disable -1), both incoming and outgoing C1 representations independently,
+      leading zeroes and every byte split are exercised (7224 exact reply schedules).
+      Thirty-seven foreign-resource, extra-operand, overflow, omitted-operand and intermediate-byte forms
+      preserve existing reply prefix, cell, cursor, interaction state and revisions in both incoming
+      representations at every split. Seven parser fixtures check unchanged legacy counts and exact trailing
+      separator provenance through scalar and batched parsing and owned action recording. Global query
+      state survives cursor save/restore, alternate-bank transitions, independent Kitty keyboard and format
+      state, and existing DECSTR policy; resource reset and RIS restore zero. Twelve exact reply-capacity
+      schedules cover source levels 0-3, retained upper bound 127 and disable, with both outgoing framings.
+      One-byte shortage and exact-fit allocation failure preserve prefix, revisions and state; fixed reports
+      are not retained work, so recovery explicitly retries the whole query and respects its service boundary.
+      No setter acceptance, input-key encoding or reset policy was changed.
+    boundary: >-
+      FULL applies only to the previously selected single-resource CSI ? 4 m query and its bounded canonical
+      report, not the complete xterm modifier-resource family. The pinned author CASE_XTERM_REPORT_MOD_FKEYS
+      iterates multiple resources; the existing single-resource selection deliberately does not claim that
+      wider grammar. The author separately disables with CSI > 4 n; ordinary setter acceptance remains
+      unchanged, and no claim of general disabled-state XTMODKEYS round-trip or full key-encoding semantics
+      is made. Other resource selectors, setter/default/mask semantics and hosted rendering remain separate.
   applies_to:
     clauses:
     - xterm_controls.xtqmodkeys

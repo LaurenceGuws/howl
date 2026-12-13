@@ -4189,6 +4189,119 @@ test "modifyOtherKeys set query disable and encoding" {
     ));
 }
 
+test "XTQMODKEYS reports every retained resource-four value across framing and splits" {
+    var terminal = try Terminal.init(std.testing.allocator, 4, 8);
+    defer terminal.deinit();
+    // The selected query is resource four, not the author's wider set
+    // of modifier resources. Exercise every existing representable
+    // nonnegative value and the separately admitted disable sentinel.
+    for ([_]bool{ false, true }) |eight_bit| {
+        const csi = if (eight_bit) "\x9b" else "\x1b[";
+        try feed(&terminal, if (eight_bit) "\x1b G" else "\x1b F");
+        try feed(&terminal, "\x1b[1;31mA\x1b[>4;1f\x1b[>8u");
+        for (0..129) |index| {
+            const disabled = index == 128;
+            var set_buf: [32]u8 = undefined;
+            const set = if (disabled) "\x1b[>4n" else try std.fmt.bufPrint(&set_buf, "\x1b[>4;{d}m", .{index});
+            try feed(&terminal, set);
+            const expected_value: i8 = if (disabled) -1 else @intCast(index);
+            const modes = terminal.interactionState();
+            try std.testing.expectEqual(expected_value, modes.modify_other_keys);
+            var reply_buf: [32]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&reply_buf, "{s}>4;{d}m", .{ csi, if (disabled) @as(usize, 65535) else index });
+            for ([_][]const u8{ "\x1b[", "\x9b" }) |input_csi| for ([_][]const u8{ "?4m", "?0004m" }) |body| {
+                var query_buf: [16]u8 = undefined;
+                const query = try std.fmt.bufPrint(&query_buf, "{s}{s}", .{ input_csi, body });
+                for (0..query.len + 1) |split| {
+                    const view = terminal.semanticView(0);
+                    const cell = view.cellInfoAt(0, 0);
+                    const before = terminal.semanticSequence();
+                    const first = try terminal.feed(query[0..split]);
+                    try std.testing.expectEqual(split == query.len, first.stateChanged());
+                    if (split != query.len) {
+                        try std.testing.expectEqualStrings("", terminal.replyBytes());
+                        try std.testing.expectEqual(before, terminal.semanticSequence());
+                    }
+                    const second = try terminal.feed(query[split..]);
+                    try std.testing.expectEqual(split != query.len, second.stateChanged());
+                    try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+                    try std.testing.expectEqualDeep(modes, terminal.interactionState());
+                    const after = terminal.semanticView(0);
+                    try std.testing.expectEqual(view.cursor_row, after.cursor_row);
+                    try std.testing.expectEqual(view.cursor_col, after.cursor_col);
+                    try std.testing.expectEqualDeep(cell, after.cellInfoAt(0, 0));
+                    try consumeReplies(&terminal);
+                }
+            };
+        }
+    }
+}
+
+test "XTQMODKEYS refuses foreign resources operands and every CSI intermediate" {
+    var terminal = try Terminal.init(std.testing.allocator, 4, 8);
+    defer terminal.deinit();
+    try feed(&terminal, "\x1b[>4;3m\x1b[1;21;32mA\x1b[5n");
+    const initial = terminal.interactionState();
+    const prefix = "\x1b[0n";
+    const bodies = [_][]const u8{
+        "?m",      "?0m",          "?1m",          "?2m", "?3m",  "?5m",  "?6m",   "?7m",   "?24m",
+        "?65535m", "?2147483647m", "?2147483648m", "?;m", "?;4m", "?4;m", "?4;0m", "?4;4m", "?4;5;24m",
+        "?4:m",    "?4:0m",        "?4:4m",
+    };
+    for ([_][]const u8{ "\x1b[", "\x9b" }) |csi| {
+        for (0..bodies.len + 16) |case| {
+            var intermediate: [4]u8 = .{ '?', '4', ' ', 'm' };
+            const body = if (case < bodies.len) bodies[case] else value: {
+                intermediate[2] += @intCast(case - bodies.len);
+                break :value &intermediate;
+            };
+            var raw: [40]u8 = undefined;
+            const query = try std.fmt.bufPrint(&raw, "{s}{s}", .{ csi, body });
+            for (0..query.len + 1) |split| {
+                const before = terminal.semanticSequence();
+                const content = terminal.contentSequence();
+                const view = terminal.semanticView(0);
+                const cell = view.cellInfoAt(0, 0);
+                try std.testing.expect(!(try terminal.feed(query[0..split])).stateChanged());
+                if ((try terminal.feed(query[split..])).stateChanged()) {
+                    std.debug.print("Unexpected private query mutation: {any}, split={d}\n", .{ query, split });
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expectEqualDeep(initial, terminal.interactionState());
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+                try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+                try std.testing.expectEqualDeep(cell, terminal.semanticView(0).cellInfoAt(0, 0));
+                try std.testing.expectEqual(view.cursor_row, terminal.semanticView(0).cursor_row);
+                try std.testing.expectEqual(view.cursor_col, terminal.semanticView(0).cursor_col);
+            }
+        }
+    }
+    try feed(&terminal, "\x1b[?4mZ");
+    try std.testing.expectEqualStrings(prefix ++ "\x1b[>4;3m", terminal.replyBytes());
+    try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(0, 1));
+}
+
+test "XTQMODKEYS preserves global resource identity through bank save restore and reset" {
+    var terminal = try Terminal.init(std.testing.allocator, 4, 8);
+    defer terminal.deinit();
+    // Global resource, independent of cursor savepoints and screen-local
+    // Kitty keyboard negotiation. DECSTR retains this existing resource;
+    // RIS resets it along with global terminal modes and reply framing.
+    try feed(&terminal, "\x1b[>4;2m\x1b7\x1b[>4;3m\x1b8\x1b[?4m");
+    try std.testing.expectEqualStrings("\x1b[>4;3m", terminal.replyBytes());
+    try consumeReplies(&terminal);
+    try feed(&terminal, "\x1b[?1049h\x1b[>8u\x1b[?4m\x1b[>4n\x1b[?1049l\x1b[?4m");
+    try std.testing.expectEqualStrings("\x1b[>4;3m\x1b[>4;65535m", terminal.replyBytes());
+    try consumeReplies(&terminal);
+    try feed(&terminal, "\x1b G\x1b[!p\x1b[?4m");
+    try std.testing.expectEqualStrings("\x1b[>4;65535m", terminal.replyBytes());
+    try consumeReplies(&terminal);
+    try feed(&terminal, "\x1b[>4m\x1b[?4m\x1b[>4;2m\x1b G\x1bc\x1b[?4m");
+    try std.testing.expectEqualStrings("\x1b[>4;0m\x1b[>4;0m", terminal.replyBytes());
+    try std.testing.expectEqual(@as(i8, 0), terminal.interactionState().modify_other_keys);
+}
+
 test "modifyOtherKeys rejects unrepresentable values across every split" {
     const invalid = [_][]const u8{
         "\x1b[>4;128m",

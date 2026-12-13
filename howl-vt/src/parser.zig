@@ -229,6 +229,8 @@ pub const CsiAction = struct {
     intermediates_len: u8,
     numeric_overflow: bool = false,
     omitted: u32 = 0,
+    // Preserve an empty trailing operand without changing legacy counts.
+    trailing_separator: bool = false,
 };
 
 /// Carries one ordered parser phase action with parser-borrowed slices.
@@ -1046,6 +1048,7 @@ pub const Parser = struct {
             .intermediates_len = intermediates_len,
             .numeric_overflow = self.csi_numeric_overflow,
             .omitted = self.csi_omitted,
+            .trailing_separator = self.csi_count != 0 and !self.csi_in_param,
         };
         return action;
     }
@@ -1511,6 +1514,8 @@ const StyleChange = struct {
     intermediates_len: u8,
     numeric_overflow: bool = false,
     omitted: u32 = 0,
+    // Preserve an empty trailing operand without changing legacy counts.
+    trailing_separator: bool = false,
 };
 
 const DcsEvent = struct {
@@ -3013,6 +3018,7 @@ fn appendOwnedAction(
                 .separators = csi.separators,
                 .omitted = csi.omitted,
                 .numeric_overflow = csi.numeric_overflow,
+                .trailing_separator = csi.trailing_separator,
                 .count = csi.count,
                 .leader = csi.leader,
                 .private = csi.private,
@@ -3156,6 +3162,7 @@ test "ordinary SGR final preserves canonical parameters guarded states and pendi
         try std.testing.expectEqual(expected.private, actual.private);
         try std.testing.expectEqualSlices(u8, expected.intermediates, actual.intermediates);
         try std.testing.expectEqual(expected.intermediates_len, actual.intermediates_len);
+        try std.testing.expectEqual(expected.trailing_separator, actual.trailing_separator);
         try std.testing.expectEqual(canonical.state, direct.state);
     }
     const refused = [_]struct { prefix: []const u8, final: u8 }{
@@ -3208,4 +3215,40 @@ test "OSC 66 terminators emit one isolated dispatch phase" {
         }
         try std.testing.expectEqual(@as(usize, 1), dispatches);
     }
+}
+
+test "CSI actions retain trailing separator syntax independently of legacy parameter count" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { wire: []const u8, count: u8, trailing: bool }{
+        .{ .wire = "\x1b[?4m", .count = 1, .trailing = false },
+        .{ .wire = "\x1b[?4;m", .count = 1, .trailing = true },
+        .{ .wire = "\x1b[?4:m", .count = 1, .trailing = true },
+        .{ .wire = "\x1b[?4;0m", .count = 2, .trailing = false },
+        .{ .wire = "\x1b[?4;;m", .count = 2, .trailing = true },
+        .{ .wire = "\x1b[?4:0m", .count = 2, .trailing = false },
+        .{ .wire = "\x1b[?m", .count = 0, .trailing = false },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |batched| {
+        var parser = try Parser.init(a);
+        defer parser.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var actions = try std.ArrayList(Action).initCapacity(a, 8);
+        defer actions.deinit(a);
+        var offset: usize = 0;
+        while (offset < case.wire.len) {
+            const count = if (batched) parser.consumeCsiParamPrefix(case.wire[offset..]) else 0;
+            if (count != 0) {
+                offset += count;
+                continue;
+            }
+            try appendOwnedPhases(a, arena.allocator(), &actions, parser.next(case.wire[offset]));
+            offset += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), actions.items.len);
+        const action = actions.items[0].csi_dispatch;
+        try std.testing.expectEqual(case.count, action.count);
+        try std.testing.expectEqual(case.trailing, action.trailing_separator);
+        try std.testing.expectEqual(@as(u8, '?'), action.leader);
+    };
 }
