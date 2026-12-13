@@ -1,6 +1,6 @@
 .{
     .name = .howl_app,
-    .version = "0.1.9-dev",
+    .version = "0.1.10-dev",
     .fingerprint = 0xf47649779279c0da,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

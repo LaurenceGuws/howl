@@ -440,11 +440,12 @@ retirement cancel a pending paste. Field copy/cut/paste shares checked
 editor policy; terminal paste uses canonical VT framing. Non-text,
 malformed UTF-8, embedded NUL and excess bytes refuse without partial
 delivery. Expected paste admission, transfer, field and copy-drop refusals
-use the same bounded visible notice path without synchronous stderr output.
+use the same bounded visible notice path without synchronous stderr output,
+including allocation failure.
 Refusal never authorizes a partial payload or a drop finish. Unexpected
 transport and invariant failures retain diagnostic reporting. The Kitty
-clipboard broker owns consent requests. Wattle arms a successfully submitted
-prompt after its frame callback and earlier input drain. A matching
+clipboard broker owns consent requests. Howl arms a successfully submitted
+prompt after its Wattle frame callback and earlier input drain. A matching
 fresh press/release authorizes only that broker ticket; publication uses
 the release's exact one-use selection authority, retired on newer input,
 focus loss, replacement of that selection or expiry. Each prompt names
@@ -458,7 +459,7 @@ returns EFBIG. These refusals preserve the previous selection.
 Each approved Kitty write can carry up to 64 MiB of unique payload. Each selection retains
 up to 128 MiB across four sources so a full replacement can coexist
 with the previous offer. It allocates on demand. VT staging has its own
-64 MiB bound. Source or byte contention returns EBUSY. DONE acknowledges local queue admission.
+64 MiB bound. Source or byte contention returns EBUSY. DONE acknowledges local provider acceptance, not compositor or external-client receipt.
 
 Each selection can serve four outgoing transfers at once. An extra reader gets EOF.
 Replacing or clearing an offer leaves admitted readers on their original bytes.
@@ -486,8 +487,10 @@ separate button, the user can choose **Allow same request for 30s**.
 Howl displays trusted pane and selection information. A program cannot
 supply the prompt text or approve itself.
 
-With the clipboard host available, DEC mode 5522 reports reset (2) or
-set (1). Standalone VT callers default to unsupported (0). When enabled,
+With the ordinary clipboard provider and payload reads available, DEC mode
+5522 reports reset (2) or set (1). Standalone VT callers default to unsupported
+(0); a primary-only host also reports unsupported and retains ordinary middle
+paste. When enabled,
 a terminal paste gesture sends an unsolicited OSC 5522 MIME list instead
 of text, even if bracketed paste is enabled. Middle-click lists the
 primary selection. No content is fetched until the child requests it.
@@ -497,8 +500,11 @@ The list carries a fresh password. Return it with a nonempty name such
 as **Paste event** on a read from the same selection. Only the newest
 password per selection works, for five seconds from the gesture, once
 the entire notification has entered the PTY queue. Howl spends it before
-starting the receive, even if the receive fails. Changing focus, replacing
-the offer, disabling the mode or resetting the terminal ends permission.
+starting the receive, even if the receive fails. A failed task submission
+retires the unarmed reservation. Replacement between queue admission and
+credential commitment leaves an already queued notification powerless.
+Changing focus, replacing the offer, disabling the mode or resetting the
+terminal ends permission.
 A missing or stale password follows the ordinary consent policy. A paste
 password cannot authorize writes. Timed access requires separate consent.
 
