@@ -43191,8 +43191,23 @@ reconciliation:
       the previous owner; a fresh real pointer approval authorizes the successor. A disposable prepared-admission
       pause and cancellation allocation fault additionally verify that focus changes cannot publish the old offer.
       No production code or approval policy changed.
-    boundary: Synthetic and kitten PTY clients with private input on one host and compositor.
-    not_full_because: Concurrent expiry and presentation races and other backends remain open.
+      Actual held approval across both 30-second deadlines denies the original request before its following DSR.
+      A new prompt for the opposite selection is presented while the old button remains held. Same-selection
+      replacement also revokes the original ticket during a held press. A separate trace-only archived-source
+      build verifies the accepted old press, successor arm and release with fresh input serial but no retained press.
+      Window resize invalidates an accepted press even when its physical button coordinates remain unchanged;
+      the same request is rearmed under the new configure identity without extending its deadline. Only a new
+      press and release on the current presented prompt authorizes publication. Eleven completed live scenarios
+      across normal and trace-only builds include four expiry, three replacement and four resize schedules.
+      Independent readers and actual set-selection traces verify eleven fresh publications and no stale release
+      publication. One incomplete resize recovery exposed absent KWin motion at a stationary screen point;
+      the old surface-local coordinate was outside the new hitbox. Both targeted refreshed-motion controls
+      passed, with conservative stationary-click refusal preserved. No source behavior changed.
+    boundary: Synthetic and kitten PTY clients with private input on one host and compositor, including trace-only
+      actual expiry and presentation interleavings. No inferred surface-local pointer coordinate after resize.
+    not_full_because: Held press through expiry, selected replacement and geometry changes with successor
+      presentation is qualified in the tested schedules. Unpresented-frame admission and other concurrent
+      input/presentation orders and admitted backends remain open.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
