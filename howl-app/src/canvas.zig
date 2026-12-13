@@ -620,6 +620,12 @@ fn testDraw(canvas: *Canvas, bytes: []u8, snapshot: *const Snapshot, mode: polic
     try frame.end();
 }
 
+// Seven written spaces isolate decoration ink from glyph coverage.
+// Single, double, dim double, default-colour double, reset, concealed,
+// and blinking double; the final pen reset does not change stored cells.
+const sgr21_pixels = "\x1b[0m\x1b[2J\x1b[H\x1b[?25l\x1b]11;#000000\x07" ++
+    "\x1b[38;2;0;255;0;58;2;255;0;0;4m \x1b[21m \x1b[2m \x1b[22;59m \x1b[24m \x1b[21;8m \x1b[28;5m \x1b[0m";
+
 const proof_cuts = [_][]const u8{
     "alpha\r\nbeta\r\ngamma",
     "\x1b[2;2H\x1b[31;44mZ",
@@ -637,6 +643,9 @@ const proof_cuts = [_][]const u8{
     "\x1b[2;9He\u{0301}",
     "\x1b[2;3H\x1b_Ga=T,i=3,C=1,q=2,s=1,v=1;/wAA/w==\x1b\\",
     "\x1b_Ga=d,d=I,i=3,q=2;\x1b\\",
+    sgr21_pixels,
+    "",
+    "",
 };
 
 test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
@@ -666,6 +675,11 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
             try owner.flush();
         }
         try owner.feed(bytes);
+        if (index >= 16) {
+            const phase = owner.serviceAnimations(@as(u64, @intCast(index - 16)) * 500 * std.time.ns_per_ms);
+            try std.testing.expectEqual(@as(?u32, 500), phase.next_ms);
+            try std.testing.expectEqual(index != 16, phase.changed);
+        }
         try owner.flush();
         const cut = try owner.hold();
         // zig-audit: acknowledge catch_unreachable
@@ -680,6 +694,10 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
         reference.invalidateContent();
         try reference.prepareCut(1, snap);
         try std.testing.expectEqualSlices(u8, reference.pixels, retained.pixels);
+        if (index >= 16) {
+            try std.testing.expectEqual(index != 17, snap.text_blink_visible);
+            try expectSgr21Pixels(retained.pixels, snap, font.metrics());
+        }
         const pixels = try a.alloc(u8, retained.pixels.len);
         defer a.free(pixels);
         const other = try a.alloc(u8, retained.pixels.len);
@@ -735,6 +753,38 @@ fn fixtureSnapshot() Snapshot {
 fn expectPixel(bytes: []const u8, size: commands.Size, x: usize, y: usize, value: u32) !void {
     const at = (y * size.width + x) * 4;
     try std.testing.expectEqual(value, std.mem.readInt(u32, bytes[at..][0..4], @import("builtin").target.cpu.arch.endian()));
+}
+
+fn expectSgr21Pixels(pixels: []const u8, snap: *const Snapshot, metrics: @import("wattle_text").Metrics) !void {
+    const w: usize = snap.cell_width;
+    const h: usize = snap.cell_height;
+    const thickness: usize = @max(1, metrics.underline_height);
+    try std.testing.expect(h >= 2 * thickness + 1);
+    const nominal = @divFloor(@as(i32, snap.cell_height) - metrics.line_height, 2) + metrics.underline_y;
+    const single_y: usize = @intCast(std.math.clamp(nominal, 0, @as(i32, @intCast(h - thickness))));
+    const double_y: usize = @intCast(std.math.clamp(nominal, 0, @as(i32, @intCast(h - 2 * thickness - 1))));
+    try std.testing.expectEqual(@as(usize, 0), snap.glyphs[0].len);
+    try std.testing.expectEqual(@as(usize, 9), snap.decorations[0].len);
+    for (0..h) |y| {
+        const single = y >= single_y and y < single_y + thickness;
+        const pair = (y >= double_y and y < double_y + thickness) or
+            (y >= double_y + thickness + 1 and y < double_y + 2 * thickness + 1);
+        const red = if (pair) @as(u8, 255) else 0;
+        const green = if (pair) @as(u8, 255) else 0;
+        const colors = [_][4]u8{
+            .{ if (single) 255 else 0, 0, 0, 255 },
+            .{ red, 0, 0, 255 },
+            .{ if (pair) 140 else 0, 0, 0, 255 },
+            .{ 0, green, 0, 255 },
+            .{ 0, 0, 0, 255 },
+            .{ 0, 0, 0, 255 },
+            .{ 0, if (snap.text_blink_visible) green else 0, 0, 255 },
+        };
+        for (colors, 0..) |expected, col| for (0..w) |x| {
+            const actual = sampleInk(pixels, snap.surface, col * w + x, y);
+            try std.testing.expectEqualDeep(expected, actual);
+        };
+    }
 }
 
 test "Wattle independent pixels prove depth order selection ink cursor and clipped pane" {
@@ -1097,6 +1147,11 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
             try owner.flush();
         }
         try owner.feed(bytes);
+        if (index >= 16) {
+            const phase = owner.serviceAnimations(@as(u64, @intCast(index - 16)) * 500 * std.time.ns_per_ms);
+            try std.testing.expectEqual(@as(?u32, 500), phase.next_ms);
+            try std.testing.expectEqual(index != 16, phase.changed);
+        }
         try owner.flush();
         const cut = try owner.hold();
         // zig-audit: acknowledge catch_unreachable
@@ -1107,6 +1162,10 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
         try cpu.prepareCut(generation, snap);
         try direct.prepareCut(generation, snap);
         try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
+        if (index >= 16) {
+            try std.testing.expectEqual(index != 17, snap.text_blink_visible);
+            try expectSgr21Pixels(cpu.pixels, snap, font.metrics());
+        }
         cpu.selection_paint = .{ .rows = snap.rows };
         cpu.selection_paint.add(0, 0, 1);
         direct.selection_paint = cpu.selection_paint;

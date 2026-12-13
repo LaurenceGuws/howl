@@ -36480,21 +36480,78 @@ reconciliation:
   implementation_mapping: The protocol decision did not itself establish implementation conformance. See the separately scoped,
     evidence-qualified implementation_assessment below.
   implementation_assessment:
-    as_of: '2026-11-23'
+    as_of: '2026-12-13'
     scope: CSI 21 m selects ECMA-48 double underline rather than Linux console single underline
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/screen.zig:applySgr
+    - howl-vt/src/screen.zig:hasBlinkingInk
+    - howl-vt/src/terminal.zig:serviceAnimations
+    - howl-vt/src/output/glyph_rows.zig:appendDecorationLayer
+    - howl-app/src/canvas.zig
     tests:
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: 'terminal: SGR 21 means double underline rather than Linux console single underline'
-    verified_subset: Direct VT cell-attribute proof distinguishes SGR 4 single, SGR 21 double, and SGR 24 disabled, with idempotent
-      reset.
-    not_full_because: Full source-to-renderer and all combined SGR attribute/reset interaction proof, including hosted presentation/negative
-      variants, is not yet complete.
-    boundary: Current canonical VT only; app/render/backend conformance and broad discovery inventory have not been assessed.
+    - file: howl-vt/src/terminal.zig
+      test: "SGR21 preserves independent rendition fields across both banks framings and splits"
+    - file: howl-vt/src/terminal.zig
+      test: "SGR21 decorated spaces participate in caller-clocked blink and retire exactly"
+    - file: howl-vt/src/terminal.zig
+      test: "SGR21 savepoints bank switches history and resets preserve exact retained rendition"
+    - file: howl-vt/test/output_owner.zig
+      test: "Kitty double underline remains visible at small font and fractional heights"
+    - file: howl-vt/test/output_owner.zig
+      test: "SGR21 space-only blink publishes immutable double-underline decoration phases"
+    - file: howl-app/src/canvas.zig
+      test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
+    - file: howl-app/src/canvas.zig
+      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+    verified_subset: >-
+      The indexed ECMA-48 SGR parameter 21 choice and preserved xterm ctlseqs
+      snapshot (SHA-256 8c62d6c9f72af9f53c4744526132fee39630f465fd8d431766929faf1454e47f,
+      lines 1184-1200) establish double underline, independent normal intensity
+      and underline cancellation. Pinned xterm 5afc76e089167da6d07c49334d0bf350377f6c0a
+      charproc.c 4377-4432 confirms those distinct selectors. Howl retains the
+      existing single selected underline-style value, not xterm's complete
+      independent attribute-bit implementation. Nineteen SGR operand groups,
+      both screen banks and both incoming CSI framings at every byte split
+      give 642 exact schedules. SGR21 sets double underline without changing
+      intensity, foreground/background, explicit underline colour, protection,
+      hyperlink or other rendition fields. Verify reset and selector ordering,
+      existing colon-group isolation and colour-component consumption, exact
+      subsequent cells, unchanged earlier cells/hidden pen and idempotence
+      without attempted allocation or remap during SGR. Savepoints, 1049 bank
+      switching, DECSTR, projected history, resize and RIS retain or reset
+      the exact selected rendition according to existing owner policies.
+      Red VT reproduced a missing blink deadline for a blinking double-underlined
+      space with no glyph ink. The existing Screen blink-presence predicate now
+      includes painted underline/strike decoration ink for nonempty cells.
+      Four decorated-space controls establish caller-clocked 500 ms phases
+      with unchanged semantic/content revisions; plain spaces, concealed ink
+      and erased blanks remain idle. Erasure retires the deadline. The immutable
+      output-owner proof verifies double-underline geometry, no glyph commands,
+      exact blink tags and unchanged held commands/resource/content identity.
+      SGR21 and SGR 4:2 have identical row-local decoration commands for five
+      font sizes and both full-height and fractional-height cases, including
+      the existing one-pixel degradation boundary. The actual CPU pane proof
+      adds a seven-space independent pixel oracle for single, double, dim,
+      default-colour, reset, concealed and blinking underline. Three phase
+      cuts exercise visible/hidden/visible without rewriting the cells.
+      The same cuts qualify actual Vulkan compute readback against CPU pixels
+      on RTX 3060, with four clipping extents and three cursor presentations
+      per cut. The complete pane proof reports 250 comparisons, 36 added here.
+      No renderer geometry, public ABI, Wattle pin or clock owner changed.
+    boundary: >-
+      FULL applies only to selected SGR21 meaning, retained rendition and
+      its actual CPU/Vulkan compute pane projection on the qualified host.
+      Existing SGR4 style replacement, colon-group policy, narrow-height
+      degradation, colour resolution and blink lifetime remain explicit.
+      No blanket SGR grammar, Linux console compatibility, DEC regional
+      rendition family, all fonts/backends or physical presentation claim.
+      The ECMA original is the prior indexed evidence, not a newly acquired
+      manual. No change to the accepted same-wire interpretation.
   applies_to:
     clauses:
     - ecma48.sgr

@@ -3732,7 +3732,9 @@ pub const Screen = struct {
             proof.possible = true;
             if (!cell.attrs.invisible and cell.x == 0 and
                 (cell.codepoint != 0 and cell.codepoint != ' ' and cell.codepoint != 0x10eeee or
-                    cell.combining_len != 0 or (cell.y == 0 and cell.attrs.enclosure != .none)))
+                    cell.combining_len != 0 or
+                    (cell.codepoint != 0 and (cell.attrs.underline or cell.attrs.strikethrough)) or
+                    (cell.y == 0 and cell.attrs.enclosure != .none)))
             {
                 proof.present = true;
                 break;

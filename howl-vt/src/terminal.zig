@@ -10306,10 +10306,11 @@ fn expectBlinkPresence(terminal: *Terminal, expected: bool, now_ms: u64) !void {
     const screen = terminal.screen_state.active();
     var found = false;
     for (screen.cells.?) |cell| {
-        if (cell.attrs.blink and !cell.attrs.invisible and cell.x == 0 and
-            (cell.codepoint != 0 and cell.codepoint != ' ' and cell.codepoint != 0x10eeee or
-                cell.combining_len != 0 or (cell.y == 0 and cell.attrs.enclosure != .none)))
-        {
+        if (!cell.attrs.blink or cell.attrs.invisible or cell.x != 0) continue;
+        const glyph = cell.codepoint != 0 and cell.codepoint != ' ' and cell.codepoint != 0x10eeee;
+        const decoration = if (cell.codepoint == 0) false else cell.attrs.underline or cell.attrs.strikethrough;
+        const enclosure = cell.y == 0 and cell.attrs.enclosure != .none;
+        if (glyph or decoration or enclosure or cell.combining_len != 0) {
             found = true;
             break;
         }
@@ -15171,4 +15172,160 @@ test "ED3 empty history preserves cells and follows existing pending-wrap cancel
         try std.testing.expect(!(try terminal.feed(clear)).stateChanged());
         try std.testing.expectEqual(before + 1, terminal.semanticSequence());
     };
+}
+
+test "SGR21 preserves independent rendition fields across both banks framings and splits" {
+    // The chosen style is a single underline selector, not Linux-console
+    // intensity reset. Other SGR groups keep their existing ownership.
+    const cases = [_]struct {
+        body: []const u8,
+        style: ?Screen.UnderlineStyle = .double,
+        intensity_reset: bool = false,
+        color_reset: bool = false,
+        complete_reset: bool = false,
+        indexed_fg: bool = false,
+        indexed_underline: bool = false,
+    }{
+        .{ .body = "21" },
+        .{ .body = "00021" },
+        .{ .body = "21;" },
+        .{ .body = "4:2" },
+        .{ .body = "21;22", .intensity_reset = true },
+        .{ .body = "22;21", .intensity_reset = true },
+        .{ .body = "24;21" },
+        .{ .body = "21;24", .style = null },
+        .{ .body = "4;21" },
+        .{ .body = "21;4", .style = .straight },
+        .{ .body = "21;59", .color_reset = true },
+        .{ .body = "59;21", .color_reset = true },
+        .{ .body = "21;0", .style = null, .complete_reset = true },
+        .{ .body = "21:24:22" },
+        .{ .body = "999:21", .style = .curly },
+        .{ .body = "4:21", .style = .curly },
+        .{ .body = "38;5;21", .style = .curly, .indexed_fg = true },
+        .{ .body = "58;5;21", .style = .curly, .indexed_underline = true },
+        .{ .body = "38:5:21", .style = .curly, .indexed_fg = true },
+    };
+    for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |csi| for (cases) |case| {
+        var raw: [64]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&raw, "{s}{s}m", .{ csi, case.body });
+        for (0..wire.len + 1) |split| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var terminal = try Terminal.init(failing.allocator(), 3, 8);
+            defer terminal.deinit();
+            if (alternate) try std.testing.expect((try terminal.feed("\x1b[?47h")).stateChanged());
+            try std.testing.expect((try terminal.feed("\x1b]8;;https://example.invalid\x07\x1b[1\"q\x1b[1;1:2;2;3;4:3;5;7;8;9;31;44;58;2;70;80;90;51;73mA\x1b[5n")).stateChanged());
+            const active = terminal.screen_state.active();
+            const hidden = if (alternate) &terminal.screen_state.primary else &terminal.screen_state.alternate;
+            const before_attrs = active.current_attrs;
+            const hidden_attrs = hidden.current_attrs;
+            const before_cell = active.cellInfoAt(0, 0);
+            const row_generation = active.rowGeneration(0);
+            const cursor = active.cursor;
+            const modes = terminal.interactionState();
+            try std.testing.expect(before_attrs.underline and before_attrs.underline_style == .curly);
+            try std.testing.expect(before_attrs.bold and before_attrs.dim and before_attrs.shadow and before_attrs.link_id != 0 and before_attrs.protected != .none);
+            var expected = before_attrs;
+            if (case.complete_reset) {
+                expected = Screen.default_cell_attrs;
+                expected.protected = before_attrs.protected;
+                expected.link_id = before_attrs.link_id;
+            }
+            expected.underline = case.style != null;
+            expected.underline_style = case.style orelse .straight;
+            if (case.intensity_reset) {
+                expected.bold = false;
+                expected.dim = false;
+                expected.shadow = false;
+            }
+            if (case.color_reset) expected.underline_color = Screen.default_underline_color;
+            if (case.indexed_fg) expected.fg = Screen.Color.indexed(21);
+            if (case.indexed_underline) expected.underline_color = Screen.Color.indexed(21);
+            const changed = !std.meta.eql(expected, before_attrs);
+            const sequence = terminal.semanticSequence();
+            const allocation = failing.alloc_index;
+            const remap = failing.resize_index;
+            failing.fail_index = allocation;
+            failing.resize_fail_index = remap;
+            const first = try terminal.feed(wire[0..split]);
+            try std.testing.expectEqual(changed and split == wire.len, first.stateChanged());
+            const last = try terminal.feed(wire[split..]);
+            try std.testing.expectEqual(changed and split != wire.len, last.stateChanged());
+            try std.testing.expectEqualDeep(expected, active.current_attrs);
+            try std.testing.expectEqualDeep(hidden_attrs, hidden.current_attrs);
+            try std.testing.expectEqualDeep(before_cell, active.cellInfoAt(0, 0));
+            try std.testing.expectEqual(row_generation, active.rowGeneration(0));
+            try std.testing.expectEqualDeep(cursor, active.cursor);
+            try std.testing.expectEqualDeep(modes, terminal.interactionState());
+            try std.testing.expectEqual(sequence + @as(u64, @intFromBool(changed)), terminal.semanticSequence());
+            try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+            try std.testing.expect(!(try terminal.feed(wire)).stateChanged());
+            try std.testing.expectEqual(allocation, failing.alloc_index);
+            try std.testing.expectEqual(remap, failing.resize_index);
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expect((try terminal.feed("B")).stateChanged());
+            try std.testing.expectEqualDeep(expected, active.cellInfoAt(0, 1).attrs);
+        }
+    };
+}
+
+test "SGR21 decorated spaces participate in caller-clocked blink and retire exactly" {
+    for ([_][]const u8{ "\x1b[21;5m", "\x9b4:2;5m", "\x1b[4;5m", "\x1b[9;5m" }) |style| {
+        var terminal = try Terminal.init(std.testing.allocator, 2, 8);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed(style)).stateChanged());
+        try std.testing.expect((try terminal.feed(" \x1b[0m")).stateChanged());
+        const before = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        const cell = terminal.semanticView(0).cellInfoAt(0, 0);
+        try std.testing.expectEqual(@as(u32, ' '), cell.codepoint);
+        const start = terminal.serviceAnimations(100 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(?u32, 500), start.next_ms);
+        try std.testing.expect(!start.changed and terminal.textBlinkVisible());
+        const hidden = terminal.serviceAnimations(600 * std.time.ns_per_ms);
+        try std.testing.expect(hidden.changed and !terminal.textBlinkVisible());
+        try std.testing.expectEqual(@as(?u32, 500), hidden.next_ms);
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqual(content, terminal.contentSequence());
+        try std.testing.expectEqualDeep(cell, terminal.semanticView(0).cellInfoAt(0, 0));
+        try std.testing.expect((try terminal.feed("\x1b[H\x1b[2K")).stateChanged());
+        try std.testing.expectEqual(@as(?u32, null), terminal.serviceAnimations(1100 * std.time.ns_per_ms).next_ms);
+        try std.testing.expect(terminal.textBlinkVisible());
+    }
+    for ([_][]const u8{ "\x1b[5m ", "\x1b[21;5;8m ", "\x1b[21;5m\x1b[2J" }) |wire| {
+        var terminal = try Terminal.init(std.testing.allocator, 2, 8);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed(wire)).stateChanged());
+        try std.testing.expectEqual(@as(?u32, null), terminal.serviceAnimations(0).next_ms);
+    }
+}
+
+test "SGR21 savepoints bank switches history and resets preserve exact retained rendition" {
+    var terminal = try Terminal.initWithHistory(std.testing.allocator, 3, 8, 8);
+    defer terminal.deinit();
+    try std.testing.expect((try terminal.feed("\x1b[21;1;58;2;70;80;90mA\x1b7\x1b[24;22;59mB\x1b8C")).stateChanged());
+    const primary = &terminal.screen_state.primary;
+    const alternate = &terminal.screen_state.alternate;
+    const expected = primary.cellInfoAt(0, 0).attrs;
+    try std.testing.expect(expected.underline and expected.underline_style == .double and expected.bold);
+    try std.testing.expectEqualDeep(expected, primary.cellInfoAt(0, 1).attrs);
+    try std.testing.expectEqualDeep(expected, primary.current_attrs);
+    try std.testing.expect((try terminal.feed("\x1b[?1049h\x1b[4mX\x1b7\x1b[21mY\x1b8Z")).stateChanged());
+    try std.testing.expectEqual(Screen.UnderlineStyle.straight, alternate.cellInfoAt(0, 1).attrs.underline_style);
+    try std.testing.expectEqualDeep(expected, primary.current_attrs);
+    try std.testing.expect((try terminal.feed("\x1b[?1049l\x1b[!p")).stateChanged());
+    try std.testing.expect(!primary.current_attrs.underline);
+    try std.testing.expectEqualDeep(expected, primary.cellInfoAt(0, 0).attrs);
+    try std.testing.expectEqualDeep(expected, primary.cellInfoAt(0, 1).attrs);
+    try std.testing.expect((try terminal.feed("\x1b[3;1H\n")).stateChanged());
+    try std.testing.expectEqual(@as(u32, 1), primary.historyCount());
+    try std.testing.expectEqualDeep(expected, primary.historyCellAt(0, 0).attrs);
+    try terminal.resize(3, 10);
+    // The widened grid may bring the retained row back into view.
+    const oldest = terminal.semanticView(terminal.semanticView(0).history_count);
+    try std.testing.expectEqualDeep(expected, oldest.cellInfoAt(0, 0).attrs);
+    try std.testing.expect((try terminal.feed("\x1bcN")).stateChanged());
+    try std.testing.expectEqualDeep(Screen.default_cell_attrs, primary.cellInfoAt(0, 0).attrs);
+    try std.testing.expectEqual(@as(u32, 0), primary.historyCount());
+    try std.testing.expect(!primary.current_attrs.underline and !alternate.current_attrs.underline);
 }

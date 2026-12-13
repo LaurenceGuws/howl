@@ -2165,12 +2165,15 @@ test "Kitty double underline remains visible at small font and fractional height
         defer f.deinit();
         const owner = try output.Terminal.init(a, f);
         defer destroy(owner);
-        try owner.resize(3, 8);
-        try owner.feed("\x1b[?25l\x1b[4:2mX\x1b[2;1H\x1b]66;s=1:n=1:d=7:v=1;X\x07");
+        try owner.resize(4, 8);
+        try owner.feed("\x1b[?25l\x1b[4:2mX\x1b[2;1H\x1b]66;s=1:n=1:d=7:v=1;X\x07" ++
+            "\x1b[3;1H\x1b[21mX\x1b[4;1H\x1b]66;s=1:n=1:d=7:v=1;X\x07");
         try owner.flush();
         const held = try checkedHold(owner);
         defer release(owner, held);
         const snap = held.snapshot;
+        try std.testing.expectEqualSlices(output.commands.Command, snap.decorations[0], snap.decorations[2]);
+        try std.testing.expectEqualSlices(output.commands.Command, snap.decorations[1], snap.decorations[3]);
         for ([_]u16{ snap.cell_height, (snap.cell_height + 6) / 7 }, 0..) |height, row| {
             const lines = snap.decorations[row];
             try std.testing.expectEqual(@as(usize, if (height >= 2) 2 else 1), lines.len);
@@ -3106,4 +3109,49 @@ test "iTerm2 multipart publishes one immutable image cut only after FileEnd" {
     try std.testing.expectEqual(@as(usize, 1), complete.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 0), owner.observation().images(0).placementCount());
     try std.testing.expectEqual(@as(usize, 0), owner.observation().images(0).imageCount());
+}
+
+test "SGR21 space-only blink publishes immutable double-underline decoration phases" {
+    const f = try font(20);
+    defer f.deinit();
+    const owner = try output.Terminal.init(a, f);
+    defer destroy(owner);
+    try owner.resize(2, 8);
+    try owner.feed("\x1b[?25l\x1b[21;5;58;2;255;0;0m \x1b[25m \x1b[0m");
+    const start = owner.serviceAnimations(100 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?u32, 500), start.next_ms);
+    try owner.flush();
+    const old = try checkedHold(owner);
+    var held = true;
+    defer if (held) release(owner, old);
+    const snap = old.snapshot;
+    try std.testing.expect(snap.text_blink_visible and snap.text_blink_rows[0]);
+    try std.testing.expectEqual(@as(usize, 0), snap.glyphs[0].len);
+    try std.testing.expectEqual(@as(usize, 4), snap.decorations[0].len);
+    const expected: output.commands.Color = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    for (snap.decorations[0], 0..) |command, i| {
+        try std.testing.expect(command == .solid);
+        try std.testing.expectEqual(expected, command.solid.color);
+        try std.testing.expectEqual(i < 2, output.commands.blinks(command));
+    }
+    const saved = try a.dupe(output.commands.Command, snap.decorations[0]);
+    defer a.free(saved);
+    const semantic = owner.observation().semanticSequence();
+    const revision = snap.content_revision;
+    const resource = snap.resource;
+    const hidden = owner.serviceAnimations(600 * std.time.ns_per_ms);
+    try std.testing.expect(hidden.changed);
+    try std.testing.expectEqual(@as(?u32, 500), hidden.next_ms);
+    try std.testing.expectEqual(semantic, owner.observation().semanticSequence());
+    try owner.flush();
+    try std.testing.expect(snap.text_blink_visible);
+    try std.testing.expectEqualSlices(output.commands.Command, saved, snap.decorations[0]);
+    release(owner, old);
+    held = false;
+    const next = try checkedHold(owner);
+    defer release(owner, next);
+    try std.testing.expect(!next.snapshot.text_blink_visible and next.snapshot.text_blink_rows[0]);
+    try std.testing.expectEqual(revision, next.snapshot.content_revision);
+    try std.testing.expectEqualDeep(resource, next.snapshot.resource);
+    try std.testing.expectEqualSlices(output.commands.Command, saved, next.snapshot.decorations[0]);
 }
