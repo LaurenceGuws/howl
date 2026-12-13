@@ -43491,6 +43491,9 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: Kitty repeated routing overhead selects the worker stream and remains revocable
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty approved payload crosses the routing cutoff under allocation pressure and retirement
+      relation: protocol-family
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty batch preserves order across absent types and rolls back a blocked final packet
       relation: protocol-family
@@ -43561,10 +43564,18 @@ reconciliation:
       stream and a fresh primary read completed with exact bytes, 16384 DATA packets each, DONE then DSR.
       Unmodified kitten 0.51.1 read each 64 MiB wl-copy offer byte for byte. It also retrieved an alias
       followed by the binary representation from a multi-format Howl offer on both selections.
+      A 36-schedule broker proof crosses the conservative routing cutoff, its next byte and the maximum
+      request route on both selections, with exactly 12 KiB split into 8193 and 4095 decoded bytes.
+      An earlier retained DSR and injected allocation failure preserve the head, revision, bytes and read
+      charge. Commit, replacement, reset, expiry, owner retirement and failed mapping growth are exercised.
+      Detached commitment and complete packet encoding succeed with allocation disabled. Retiring the owner
+      and resetting after commitment preserves the exact response; revocation before commitment yields only
+      EPERM, failed growth yields only EBUSY, and retirement suppresses a reply. All batch charges retire.
     boundary: Private KWin and synthetic payloads. No persistent grant or external delivery acknowledgement.
       The shared capacity counts mapped payload bytes, not other app or provider memory.
-    not_full_because: Maximum routing overhead combined with allocation failure, offer revocation and
-      concurrent worker retirement remains incompletely tested. Paste gestures have a separate assessment.
+    not_full_because: Maximum-routing deterministic pressure and retirement schedules are qualified, but concurrent
+      provider turnover and worker retirement under those same blocked admission conditions remain open. Paste
+      gestures have a separate assessment.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

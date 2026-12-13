@@ -1827,6 +1827,145 @@ test "Kitty repeated routing overhead selects the worker stream and remains revo
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=" ++ routing ++ "\x1b\\", terminal.replyBytes());
 }
 
+test "Kitty approved payload crosses the routing cutoff under allocation pressure and retirement" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const route: [8192]u8 = @splat('R');
+    const osc = "\x1b]5522;type=read";
+    const first: [8193]u8 = @splat(0xff);
+    const second: [4095]u8 = @splat(0);
+    const full = @as([5461]u8, @splat('/')) ++ "w==";
+    const last: [5460]u8 = @splat('A');
+    const window = try a.create([Terminal.KittyReadStream.window]u8);
+    defer a.destroy(window);
+    @memset(window, 0);
+    const Action = enum { commit, replace, reset, expire, stop, growth_failure };
+    for (std.enums.values(Terminal.KittyLocation)) |location| {
+        const loc = if (location == .primary) ":loc=primary" else "";
+        // Two requested formats can occupy four independently padded DATA
+        // packets at exactly 12 KiB. Include both sides of the conservative
+        // snapshot estimate and the largest possible id for this request.
+        const cutoff: usize = if (location == .primary) 8143 else 8145;
+        const maximum = 8192 - "type=read:id=;YSBi".len - loc.len;
+        for ([_]usize{ cutoff, cutoff + 1, maximum }) |length| {
+            const id = route[0..length];
+            const packet = try std.fmt.allocPrint(a, osc ++ "{s}:id={s};YSBi\x07", .{ loc, id });
+            defer a.free(packet);
+            const expected = try std.fmt.allocPrint(a, osc ++ ":status=OK{s}:id={s}\x1b\\" ++
+                osc ++ ":status=DATA:id={s}:mime=YQ==;{s}\x1b\\" ++ osc ++ ":status=DATA:id={s}:mime=YQ==;{s}\x1b\\" ++
+                osc ++ ":status=DATA:id={s}:mime=YQ==;/w==\x1b\\" ++ osc ++ ":status=DATA:id={s}:mime=Yg==;{s}\x1b\\" ++
+                osc ++ ":status=DONE:id={s}\x1b\\", .{ loc, id, id, full, id, full, id, id, &last, id });
+            defer a.free(expected);
+            try std.testing.expectEqual(length == maximum, expected.len > window.len);
+            for (std.enums.values(Action)) |action| {
+                var failing = std.testing.FailingAllocator.init(a, .{});
+                var pages = std.testing.FailingAllocator.init(std.heap.page_allocator, .{});
+                var terminal = try Terminal.init(failing.allocator(), 3, 8);
+                defer terminal.deinit();
+                var broker = Broker.init(threaded.io());
+                defer broker.deinit();
+                broker.payload_reads = true;
+                broker.read_budget.pages = pages.allocator();
+                const owner = terminal.observation().occurrenceIdentity();
+                try std.testing.expect(broker.updateFocus(owner, .{ .primary = .ready }, 0));
+                try feed(&terminal, packet);
+                try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+                const ticket = broker.prompt(1).?.ticket;
+                try std.testing.expectEqual(location, ticket.location);
+                try std.testing.expectEqual(length > cutoff, broker.slot.?.stream_required);
+                try std.testing.expect(broker.decide(ticket, .once, 1));
+                const request = broker.takeRead(ticket, 1).?.requested;
+                try std.testing.expectEqualStrings("a\nb\n", request.bytes[0..request.len]);
+                const batch = try Batch.create(a, &broker.read_budget, ticket, request, deadline_ns);
+                try batch.append(&first);
+                batch.finish();
+                if (action == .growth_failure) {
+                    // The first format is complete when the second fails.
+                    pages.resize_fail_index = pages.resize_index;
+                    try std.testing.expectError(error.OutOfMemory, batch.append(window));
+                    try std.testing.expectEqual(65536, broker.read_budget.retained());
+                    batch.destroy();
+                    try std.testing.expect(broker.recordRead(ticket, null, 2));
+                } else {
+                    try batch.append(&second);
+                    batch.finish();
+                    try std.testing.expect(broker.recordRead(ticket, batch, 2));
+                }
+                try std.testing.expect(!(try terminal.feed("\x1b[5n")).titleChanged());
+                const before = terminal.semanticSequence();
+                var out: ?*Batch = null;
+                defer if (out) |owned| owned.destroy();
+                failing.fail_index = failing.alloc_index;
+                failing.resize_fail_index = failing.resize_index;
+                const stream = length > cutoff and action != .growth_failure;
+                if (stream) try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2));
+                try std.testing.expectError(if (stream) error.ReplyLimit else error.OutOfMemory, broker.serviceInto(&terminal, 2, &out));
+                try std.testing.expectEqual(!stream, failing.has_induced_failure);
+                try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(ticket.start, terminal.consequenceHead().?.id());
+                try std.testing.expect(out == null and broker.takeRead(ticket, 2) == null);
+                try std.testing.expectEqual(if (action == .growth_failure) @as(usize, 0) else 65536, broker.read_budget.retained());
+                try terminal.consumeReplyBytes(4);
+                var now: u64 = 3;
+                switch (action) {
+                    .commit, .growth_failure => {},
+                    .replace => try std.testing.expect(broker.supersede(location)),
+                    .reset => terminal.hardReset(),
+                    .expire => now = broker.deadlineFor(owner).?,
+                    .stop => {
+                        broker.retireOwner(owner);
+                        try std.testing.expectEqual(0, broker.read_budget.retained());
+                        try std.testing.expect(broker.slot == null and out == null);
+                        try std.testing.expectEqualStrings("", terminal.replyBytes());
+                        continue;
+                    },
+                }
+                if (action != .commit) {
+                    try std.testing.expectError(error.OutOfMemory, broker.serviceInto(&terminal, now, &out));
+                    try std.testing.expectEqual(0, broker.read_budget.retained());
+                    try std.testing.expect(out == null);
+                    try std.testing.expectEqualStrings("", terminal.replyBytes());
+                }
+                // A detached transfer must succeed with allocation still disabled.
+                if (!stream or action != .commit) {
+                    failing.fail_index = std.math.maxInt(usize);
+                    failing.resize_fail_index = std.math.maxInt(usize);
+                }
+                try std.testing.expectEqual(Service.progressed, try broker.serviceInto(&terminal, now, &out));
+                try std.testing.expect(terminal.consequenceHead() == null and broker.slot == null);
+                try std.testing.expect(!broker.recordRead(ticket, null, now));
+                try std.testing.expectEqual(stream and action == .commit, out != null);
+                if (action != .commit) {
+                    const status = if (action == .growth_failure) "EBUSY" else "EPERM";
+                    const refusal = try std.fmt.allocPrint(a, osc ++ ":status={s}:id={s}\x1b\\", .{ status, id });
+                    defer a.free(refusal);
+                    try std.testing.expectEqualStrings(refusal, terminal.replyBytes());
+                } else {
+                    broker.retireOwner(owner);
+                    terminal.hardReset();
+                    if (out) |owned| {
+                        try std.testing.expectEqual(65536, broker.read_budget.retained());
+                        try std.testing.expectEqualStrings("", terminal.replyBytes());
+                        var offset: usize = 0;
+                        while (owned.stream.remaining != 0) {
+                            try std.testing.expectEqual(expected.len - offset, owned.stream.remaining);
+                            const n = owned.stream.fill(window);
+                            try std.testing.expectEqualStrings(expected[offset..][0..n], window[0..n]);
+                            offset += n;
+                        }
+                        try std.testing.expectEqual(expected.len, offset);
+                        owned.destroy();
+                        out = null;
+                    } else try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+                }
+                try std.testing.expectEqual(0, broker.read_budget.retained());
+            }
+        }
+    }
+}
+
 test "primary read permissions bind the selection through snapshot admission" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
