@@ -43571,11 +43571,21 @@ reconciliation:
       Detached commitment and complete packet encoding succeed with allocation disabled. Retiring the owner
       and resetting after commitment preserves the exact response; revocation before commitment yields only
       EPERM, failed growth yields only EBUSY, and retirement suppresses a reply. All batch charges retire.
+      Two private KWin seats exercised actual maximum-route requests (8174 ordinary and 8162 primary routing
+      bytes) for two formats totalling 12 KiB. The raw child emitted 12288 DSR queries before the read and
+      did not read their 49152 reply bytes. Independent ext-data-control sources supplied both exact format
+      pipes, with EOF and descriptor retirement observed before the child resumed. Same-selection turnover
+      yielded only routed EPERM after all earlier replies; opposite-selection turnover and concurrent
+      replacement/drain preserved the original four DATA packets and DONE, followed by the later DSR.
+      Child exit while admission was blocked and simultaneous selection replacement freed authority for a
+      successor tab to read the new offer. Both exited PID anchors were reaped on pane destruction without
+      disturbing the successor. All twelve final cases passed; neither provider was asked to replay a fetch.
     boundary: Private KWin and synthetic payloads. No persistent grant or external delivery acknowledgement.
       The shared capacity counts mapped payload bytes, not other app or provider memory.
-    not_full_because: Maximum-routing deterministic pressure and retirement schedules are qualified, but concurrent
-      provider turnover and worker retirement under those same blocked admission conditions remain open. Paste
-      gestures have a separate assessment.
+    not_full_because: Maximum-routing deterministic allocation pressure and live blocked-PTY turnover/retirement
+      are qualified separately. Live allocation fault injection at the same admission boundary, other concurrent
+      provider orderings and the wider provider/backend matrix remain unqualified. Paste gestures have a separate
+      assessment.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
