@@ -36475,23 +36475,70 @@ reconciliation:
   implementation_mapping: The protocol decision did not itself establish implementation conformance. See the separately scoped,
     evidence-qualified implementation_assessment below.
   implementation_assessment:
-    as_of: '2026-11-23'
+    as_of: '2026-12-13'
     scope: CSI Ps ^ is the xterm SD alias for CSI Ps T (not ECMA SIMD)
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:decodeCsi
-    - howl-vt/src/terminal.zig:scrollCount
+    - howl-vt/src/terminal.zig:paramAtOrDefault1
+    - howl-vt/src/terminal.zig:scrollGraphicsRegion
     - howl-vt/src/screen.zig:scrollDownRegion
     tests:
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: 'terminal: CSI caret is an SD alias for CSI T within accepted count and region bounds'
-    verified_subset: Fragmented 7-/8-bit input, omitted and positive counts, scroll-region effects, cursor and cell state
-      match CSI T; explicit zero and extra operands are rejected exactly as the existing SD path.
-    not_full_because: The original xterm exact Ps=0 semantics and all source-defined count bounds/interactions have not been
-      independently qualified; using existing CSI T semantics is not by itself FULL.
-    boundary: Current canonical VT only; app/render/backend conformance and broad discovery inventory have not been assessed.
+    - file: howl-vt/src/terminal.zig
+      test: "SD caret follows xterm default counts and bounded regions across every split"
+    - file: howl-vt/src/terminal.zig
+      test: "SD caret rejects unsupported syntax without moving cells graphics or pending wrap"
+    - file: howl-vt/src/terminal.zig
+      test: "SD caret clips and retires only admitted active-bank image placements"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: Kitty margin scroll clips image source and geometric deletion coordinates"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: CSI row scrolls respect horizontal margins for graphics as for cells"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "Kitty row scrolls keep horizontal margin crossing image stationary"
+    verified_subset: >-
+      The preserved xterm ctlseqs snapshot (SHA-256 8c62d6c9f72af9f53c4744526132fee39630f465fd8d431766929faf1454e47f,
+      lines 751-753) and pinned xterm 5afc76e089167da6d07c49334d0bf350377f6c0a
+      charproc.c CASE_SD (4052-4060), use_default_value (2223-2235), CASE_ESC_DIGIT
+      (3847-3856), ptyx.h MAX_I_PARAM (406), and util.c RevScroll (869 onward)
+      establish omitted/zero defaults of one, maximum count 65535 and clamping to
+      the vertical margin height. CASE_TRACK_MOUSE (4027-4050) distinguishes
+      the historical ordinary T zero collision from caret SD. A red regression
+      reproduced zero incorrectly ignored and a trailing colon incorrectly admitted.
+      Caret now uses the existing default-one count conversion, rejecting colon
+      subparameters and retaining the bounded existing scalar arity and trailing
+      semicolon convention. S/T/+T retain their selected Kitty-compatible zero
+      policy. Both admitted SD spellings share the existing scroll-down owner.
+      Twelve count spellings, full-screen, vertical-only and rectangular regions,
+      both banks and both CSI input framings at every split give 888 exact
+      positive schedules. Independently compute expected cell positions and blank
+      rows; preserve inactive cells/row generations, cursor, savepoints, history
+      frontier and retained logical output. Allocation and remap denied throughout.
+      Twenty-nine malformed or neighboring-zero forms across both banks/framings
+      yield 642 nonmutation schedules, retaining wrap, images, cell and
+      prior reply. No change to S/T/+T zero semantics.
+      Existing alias and graphics tests now include caret and zero-default caret,
+      exact cell/image movement, vertical source clipping and geometric deletion,
+      and stationary horizontal-crossing references. Both-bank composed controls
+      scroll a two-row image by two lines, verify exact source/placement clipping,
+      then saturate a 65536 count and retire only the admitted placement.
+      Hidden-bank, crossing and outside placements and all named decoded contents
+      survive. Retained history and earlier replies remain unchanged, without
+      attempted allocation or remap. No parallel scrolling implementation.
+    boundary: >-
+      FULL applies to the selected xterm caret SD meaning, its count default and
+      bounded Howl scroll-owner behavior, not the complete xterm parser or ECMA
+      SIMD. The author accepts first-operand forms more broadly; Howl retains its
+      existing extra-operand refusal and trailing-semicolon compatibility.
+      Caret explicit zero now means one per originating source, while ordinary
+      T zero remains a no-op under the existing Kitty policy, not mouse tracking.
+      Geometry, named-image lifetime and margin crossing are the established
+      Howl/Kitty policies; no assertion of universal xterm or other-terminal
+      graphics equivalence, host presentation or automatic history restoration.
   applies_to:
     clauses:
     - ecma48.simd

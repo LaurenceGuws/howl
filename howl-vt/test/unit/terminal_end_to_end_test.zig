@@ -3681,7 +3681,7 @@ test "terminal: CSI caret is an SD alias for CSI T within accepted count and reg
         .{ .caret = "\x1b[1^", .ordinary = "\x1b[1T", .changes = true },
         .{ .caret = "\x1b[2^", .ordinary = "\x1b[2T", .changes = true },
         .{ .caret = "\x9b2^", .ordinary = "\x9b2T", .changes = true },
-        .{ .caret = "\x1b[0^", .ordinary = "\x1b[0T", .changes = false },
+        .{ .caret = "\x1b[0^", .ordinary = "\x1b[1T", .changes = true },
         .{ .caret = "\x1b[2;1^", .ordinary = "\x1b[2;1T", .changes = false },
     };
     for (cases) |case| {
@@ -5777,6 +5777,8 @@ test "terminal: Kitty margin scroll clips image source and geometric deletion co
     const pixels = "\x1b_Ga=T,f=32,s=1,v=2,i=72,C=1,q=2;AQIDBAUGBwg=\x1b\\";
     for ([_]struct { scroll: []const u8, row: u16, source_y: u32, miss: []const u8, hit: []const u8 }{
         .{ .scroll = "\x1b[T", .row = 2, .source_y = 0, .miss = "\x1b_Ga=d,d=y,y=4\x1b\\", .hit = "\x1b_Ga=d,d=y,y=3\x1b\\" },
+        .{ .scroll = "\x1b[^", .row = 2, .source_y = 0, .miss = "\x1b_Ga=d,d=y,y=4\x1b\\", .hit = "\x1b_Ga=d,d=y,y=3\x1b\\" },
+        .{ .scroll = "\x9b0^", .row = 2, .source_y = 0, .miss = "\x1b_Ga=d,d=y,y=4\x1b\\", .hit = "\x1b_Ga=d,d=y,y=3\x1b\\" },
         .{ .scroll = "\x1b[S", .row = 1, .source_y = 1, .miss = "\x1b_Ga=d,d=y,y=1\x1b\\", .hit = "\x1b_Ga=d,d=y,y=2\x1b\\" },
     }) |case| {
         var terminal = try Terminal.init(std.testing.allocator, 4, 8);
@@ -6294,6 +6296,7 @@ test "terminal: CSI row scrolls respect horizontal margins for graphics as for c
         .{ .bytes = "\x1b[M", .expected_row = 1 },
         .{ .bytes = "\x1b[S", .expected_row = 1 },
         .{ .bytes = "\x1b[T", .expected_row = 3 },
+        .{ .bytes = "\x1b[0^", .expected_row = 3 },
     }) |operation| {
         var terminal = try Terminal.init(std.testing.allocator, 4, 8);
         defer terminal.deinit();
@@ -7347,7 +7350,7 @@ test "Kitty partial text erasures preserve physical placements and remove only e
 }
 
 test "Kitty row scrolls keep horizontal margin crossing image stationary" {
-    for ([_][]const u8{ "\x1b[L", "\x1b[M", "\x1b[S", "\x1b[T" }) |wire| {
+    for ([_][]const u8{ "\x1b[L", "\x1b[M", "\x1b[S", "\x1b[T", "\x1b[^" }) |wire| {
         var terminal = try Terminal.init(std.testing.allocator, 4, 8);
         defer terminal.deinit();
         try terminal.setCellPixelSize(1, 1);
@@ -7365,7 +7368,7 @@ test "Kitty row scrolls keep horizontal margin crossing image stationary" {
         try std.testing.expectEqualDeep(left, after.placement(0).?);
         try std.testing.expectEqualDeep(right, after.placement(1).?);
         var expected = inside;
-        expected.row = if (wire[2] == 'L' or wire[2] == 'T') 3 else 1;
+        expected.row = if (wire[2] == 'L' or wire[2] == 'T' or wire[2] == '^') 3 else 1;
         try std.testing.expectEqualDeep(expected, after.placement(2).?);
         try std.testing.expectEqual(before.content_generation, after.content_generation);
     }

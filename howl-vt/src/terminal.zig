@@ -1126,7 +1126,14 @@ fn decodeCsi(
         'M' => return SemanticEvent{ .delete_lines = paramAtOrDefault1(params, 0) },
         'P' => return SemanticEvent{ .delete_chars = paramAtOrDefault1(params, 0) },
         'S' => return SemanticEvent{ .scroll_up_lines = scrollCount(params) orelse return null },
-        'T', '^' => return SemanticEvent{ .scroll_down_lines = scrollCount(params) orelse return null },
+        'T' => return SemanticEvent{ .scroll_down_lines = scrollCount(params) orelse return null },
+        '^' => {
+            // Xterm CASE_SD defaults zero to one; CASE_TRACK_MOUSE ('T')
+            // has a different zero boundary. Preserve the selected Kitty
+            // count policy for S/T/+T and share the existing scroll owner.
+            if (params.len > 1 or !separators.eql(parser_mod.CsiSeparatorList.empty)) return null;
+            return .{ .scroll_down_lines = paramAtOrDefault1(params, 0) };
+        },
         'h' => return SemanticEvent{ .ansi_mode_set = collectParams(params) },
         'l' => return SemanticEvent{ .ansi_mode_reset = collectParams(params) },
         'm' => return SemanticEvent{ .sgr = screenSgrOperands(params, separators, omitted) },
@@ -11756,7 +11763,8 @@ const CsiMappingOwnerTests = struct {
         try std.testing.expectEqual(@as(u16, 1), routeParserEvent(makeStyleChange('T', 0, 0, 0)).?.scroll_down_lines);
         try std.testing.expectEqual(@as(u16, 1), routeParserEvent(makeStyleChange('^', 0, 0, 0)).?.scroll_down_lines);
         try std.testing.expectEqual(@as(u16, 2), routeParserEvent(makeStyleChange('^', 2, 0, 1)).?.scroll_down_lines);
-        try std.testing.expect(routeParserEvent(makeStyleChange('^', 0, 0, 1)) == null);
+        try std.testing.expectEqual(@as(u16, 1), routeParserEvent(makeStyleChange('^', 0, 0, 1)).?.scroll_down_lines);
+        try std.testing.expect(routeParserEvent(makeStyleChange('T', 0, 0, 1)) == null);
         try std.testing.expect(routeParserEvent(makeStyleChange('^', 2, 3, 2)) == null);
 
         var intermediates = @as([4]u8, @splat(0));
@@ -14701,4 +14709,228 @@ test "DECXCPR atomic reply pressure preserves exact state and explicit whole-que
         try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(before.cursor.row, before.cursor.col));
         try std.testing.expectEqualStrings("", terminal.replyBytes());
     };
+}
+
+test "SD caret follows xterm default counts and bounded regions across every split" {
+    const cases = [_]struct { body: []const u8, count: u16 }{
+        .{ .body = "^", .count = 1 },
+        .{ .body = "0^", .count = 1 },
+        .{ .body = "0000^", .count = 1 },
+        .{ .body = "1^", .count = 1 },
+        .{ .body = "2^", .count = 2 },
+        .{ .body = "2;^", .count = 2 },
+        .{ .body = "3^", .count = 3 },
+        .{ .body = "4^", .count = 4 },
+        .{ .body = "5^", .count = 5 },
+        .{ .body = "65535^", .count = 65535 },
+        .{ .body = "65536^", .count = 65535 },
+        .{ .body = "2147483648^", .count = 65535 },
+    };
+    const regions = [_]struct { setup: []const u8, top: u16, bottom: u16, left: u16, right: u16 }{
+        .{ .setup = "", .top = 0, .bottom = 4, .left = 0, .right = 7 },
+        .{ .setup = "\x1b[2;4r", .top = 1, .bottom = 3, .left = 0, .right = 7 },
+        .{ .setup = "\x1b[2;4r\x1b[?69h\x1b[3;6s", .top = 1, .bottom = 3, .left = 2, .right = 5 },
+    };
+    const seed = "\x1b[1;1HAAAAAAAA\x1b[2;1HBBBBBBBB\x1b[3;1HCCCCCCCC\x1b[4;1HDDDDDDDD\x1b[5;1HEEEEEEEE";
+    for (cases) |case| for (regions) |region| for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |csi| {
+        var raw: [32]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&raw, "{s}{s}", .{ csi, case.body });
+        for (0..wire.len + 1) |split| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var terminal = try Terminal.initWithHistory(failing.allocator(), 5, 8, 4);
+            defer terminal.deinit();
+            try std.testing.expect((try terminal.feed("HISTORY\x1b[S" ++ seed ++ "\x1b[?47h" ++ seed)).stateChanged());
+            if (!alternate) try std.testing.expect((try terminal.feed("\x1b[?47l")).stateChanged());
+            const setup = try terminal.feed(region.setup);
+            try std.testing.expect(!setup.historyLost());
+            try std.testing.expect((try terminal.feed("\x1b[5;8HX\x1b[5n")).stateChanged());
+            const active = terminal.screen_state.active();
+            const hidden = if (alternate) &terminal.screen_state.primary else &terminal.screen_state.alternate;
+            try std.testing.expect(active.wrap_pending);
+            const primary = &terminal.screen_state.primary;
+            try std.testing.expectEqual(@as(u32, 1), primary.historyCount());
+            const history = primary.historyCellAt(0, 0);
+            try std.testing.expectEqual(@as(u32, 'H'), history.codepoint);
+            const frontier = primary.historyRowBase();
+            const logical = terminal.logicalOutputRange();
+            var original: [5][8]Screen.Cell = undefined;
+            var hidden_cells: [5][8]Screen.Cell = undefined;
+            var hidden_generations: [5]?u64 = undefined;
+            for (0..5) |r| {
+                original[r] = active.visibleRowCells(@intCast(r))[0..8].*;
+                hidden_cells[r] = hidden.visibleRowCells(@intCast(r))[0..8].*;
+                hidden_generations[r] = hidden.rowGeneration(@intCast(r));
+            }
+            const hidden_cursor = hidden.cursor;
+            const hidden_origin = hidden.row_origin;
+            const cursor = active.cursor;
+            const modes = terminal.interactionState();
+            const before = terminal.semanticSequence();
+            const content = terminal.contentSequence();
+            const primary_saved = terminal.primary_savepoint;
+            const alternate_saved = terminal.alternate_savepoint;
+            const alloc_index = failing.alloc_index;
+            const resize_index = failing.resize_index;
+            failing.fail_index = alloc_index;
+            failing.resize_fail_index = resize_index;
+            const first = try terminal.feed(wire[0..split]);
+            if (split != wire.len) {
+                try std.testing.expect(!first.stateChanged());
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+            }
+            const second = try terminal.feed(wire[split..]);
+            if (!first.stateChanged() and !second.stateChanged()) {
+                std.debug.print("SD caret refused expected scroll wire={any} split={d}\n", .{ wire, split });
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(before + 1, terminal.semanticSequence());
+            try std.testing.expect(!first.historyLost() and !second.historyLost());
+            const amount = @min(case.count, region.bottom - region.top + 1);
+            for (0..5) |r| {
+                for (0..8) |c| {
+                    if (r < region.top or r > region.bottom or c < region.left or c > region.right) {
+                        try std.testing.expectEqualDeep(original[r][c], active.cellInfoAt(@intCast(r), @intCast(c)));
+                    } else if (r < region.top + amount) {
+                        try std.testing.expectEqual(@as(u21, 0), active.cellAt(@intCast(r), @intCast(c)));
+                    } else {
+                        try std.testing.expectEqualDeep(original[r - amount][c], active.cellInfoAt(@intCast(r), @intCast(c)));
+                    }
+                }
+                try std.testing.expectEqualDeep(hidden_cells[r], hidden.visibleRowCells(@intCast(r))[0..8].*);
+                try std.testing.expectEqual(hidden_generations[r], hidden.rowGeneration(@intCast(r)));
+            }
+            try std.testing.expectEqualDeep(cursor, active.cursor);
+            try std.testing.expect(!active.wrap_pending);
+            try std.testing.expectEqualDeep(hidden_cursor, hidden.cursor);
+            try std.testing.expectEqual(hidden_origin, hidden.row_origin);
+            try std.testing.expectEqualDeep(modes, terminal.interactionState());
+            try std.testing.expectEqualDeep(primary_saved, terminal.primary_savepoint);
+            try std.testing.expectEqualDeep(alternate_saved, terminal.alternate_savepoint);
+            try std.testing.expectEqual(@as(u32, 1), primary.historyCount());
+            try std.testing.expectEqual(frontier, primary.historyRowBase());
+            try std.testing.expectEqualDeep(history, primary.historyCellAt(0, 0));
+            try std.testing.expectEqualDeep(logical, terminal.logicalOutputRange());
+            try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+            try std.testing.expectEqual(alloc_index, failing.alloc_index);
+            try std.testing.expectEqual(resize_index, failing.resize_index);
+            try std.testing.expect(!failing.has_induced_failure);
+        }
+    };
+}
+
+test "SD caret rejects unsupported syntax without moving cells graphics or pending wrap" {
+    const bodies = [_][]const u8{
+        "0:^", "2:^", "2:0^", "2;0^", "2;;^", ";2^",
+        "?2^", ">2^", "=2^",  "<2^",  "0T",   "0S",
+        "0+T",
+    };
+    for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |csi| {
+        var terminal = try Terminal.initWithHistory(std.testing.allocator, 5, 8, 4);
+        defer terminal.deinit();
+        if (alternate) try std.testing.expect((try terminal.feed("\x1b[?47h")).stateChanged());
+        try terminal.setCellPixelSize(1, 1);
+        try std.testing.expect((try terminal.feed("\x1b[2;3H\x1b_Ga=T,f=32,s=1,v=1,i=9,C=1,q=2;AQIDBA==\x1b\\\x1b[5;8HX\x1b[5n")).stateChanged());
+        const active = terminal.screen_state.activeConst();
+        try std.testing.expect(active.wrap_pending);
+        const observation = MutationObservation.capture(&terminal);
+        const revision = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        const placement = terminal.images(0).placement(0).?;
+        const pixel_generation = terminal.images(0).content_generation;
+        const cell = active.cellInfoAt(4, 7);
+        for (0..bodies.len + 16) |i| {
+            var intermediate: [3]u8 = .{ '2', ' ', '^' };
+            const body = if (i < bodies.len) bodies[i] else value: {
+                intermediate[1] += @intCast(i - bodies.len);
+                break :value &intermediate;
+            };
+            var raw: [32]u8 = undefined;
+            const wire = try std.fmt.bufPrint(&raw, "{s}{s}", .{ csi, body });
+            for (0..wire.len + 1) |split| {
+                try std.testing.expect(!(try terminal.feed(wire[0..split])).stateChanged());
+                if ((try terminal.feed(wire[split..])).stateChanged()) {
+                    std.debug.print("SD unexpected mutation wire={any} split={d}\n", .{ wire, split });
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expectEqual(revision, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+                try std.testing.expectEqualDeep(observation, MutationObservation.capture(&terminal));
+                try std.testing.expectEqualDeep(cell, active.cellInfoAt(4, 7));
+                try std.testing.expectEqualDeep(placement, terminal.images(0).placement(0).?);
+                try std.testing.expectEqual(pixel_generation, terminal.images(0).content_generation);
+                try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+            }
+        }
+    };
+}
+
+test "SD caret clips and retires only admitted active-bank image placements" {
+    // All images are named so removing their placement is not permission
+    // to free their decoded content. A horizontal crossing stays stationary.
+    const seed =
+        "\x1b[2;4H\x1b_Ga=T,f=32,s=1,v=2,i=7,C=1,q=2;AQIDBAUGBwg=\x1b\\" ++
+        "\x1b[2;2H\x1b_Ga=T,f=32,s=2,v=1,i=8,C=1,q=2;CQoLDA0ODxA=\x1b\\" ++
+        "\x1b[5;4H\x1b_Ga=T,f=32,s=1,v=1,i=9,C=1,q=2;ERITFA==\x1b\\";
+    for ([_]bool{ false, true }) |alternate| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.initWithHistory(failing.allocator(), 5, 8, 4);
+        defer terminal.deinit();
+        try terminal.setCellPixelSize(1, 1);
+        try std.testing.expect((try terminal.feed("HISTORY\x1b[S" ++ seed ++ "\x1b[?47h" ++ seed)).stateChanged());
+        if (!alternate) try std.testing.expect((try terminal.feed("\x1b[?47l")).stateChanged());
+        try std.testing.expect((try terminal.feed("\x1b[2;4r\x1b[?69h\x1b[3;6s\x1b[5;8HX\x1b[5n")).stateChanged());
+        const plane = terminal.graphics;
+        try std.testing.expectEqual(@as(usize, 6), terminal.images(0).placementCount());
+        const Placement = @TypeOf(plane.placement(0).?);
+        var prior: [6]Placement = undefined;
+        for (&prior, 0..) |*value, i| value.* = plane.placement(i).?;
+        const inside = if (alternate) @as(usize, 3) else 0;
+        try std.testing.expectEqual(graphicsBank(&terminal), prior[inside].bank);
+        try std.testing.expectEqual(@as(u16, 2), prior[inside].rows);
+        const content = plane.imageGeneration();
+        const history = terminal.screen_state.primary.historyCellAt(0, 0);
+        const logical = terminal.logicalOutputRange();
+        const allocations = failing.alloc_index;
+        const remaps = failing.resize_index;
+        failing.fail_index = allocations;
+        failing.resize_fail_index = remaps;
+        // Two lines leave only the first pixel row of the admitted image
+        // within the vertical margins. Its source allocation is retained.
+        try std.testing.expect((try terminal.feed("\x1b[2^")).stateChanged());
+        try std.testing.expectEqual(@as(usize, 6), terminal.images(0).placementCount());
+        for (prior, 0..) |value, i| {
+            var expected = value;
+            if (i == inside) {
+                expected.row += 2;
+                expected.rows = 1;
+                expected.pixel_height = 1;
+                expected.source_height = 1;
+            }
+            try std.testing.expectEqualDeep(expected, plane.placement(i).?);
+        }
+        // Saturate at u16 and then at region height. Only the admitted
+        // placement retires; crossing/outside/hidden references survive.
+        try std.testing.expect((try terminal.feed("\x9b65536^")).stateChanged());
+        try std.testing.expectEqual(@as(usize, 5), terminal.images(0).placementCount());
+        for (prior, 0..) |value, i| {
+            var found = false;
+            for (0..5) |j| {
+                const current = plane.placement(j).?;
+                if (current.identity != value.identity) continue;
+                try std.testing.expectEqualDeep(value, current);
+                found = true;
+            }
+            try std.testing.expectEqual(i != inside, found);
+        }
+        try std.testing.expectEqual(content, plane.imageGeneration());
+        try std.testing.expectEqual(@as(usize, 6), terminal.images(0).imageCount());
+        try std.testing.expectEqual(@as(u32, 1), terminal.screen_state.primary.historyCount());
+        try std.testing.expectEqualDeep(history, terminal.screen_state.primary.historyCellAt(0, 0));
+        try std.testing.expectEqualDeep(logical, terminal.logicalOutputRange());
+        try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+        try std.testing.expectEqual(allocations, failing.alloc_index);
+        try std.testing.expectEqual(remaps, failing.resize_index);
+        try std.testing.expect(!failing.has_induced_failure);
+    }
 }
