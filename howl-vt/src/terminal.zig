@@ -3720,6 +3720,10 @@ fn routeParserEvent(event: parser_mod.Event) ?SemanticEvent {
             // resource-four query admission must not forget that syntax.
             if (sc.leader == '?' and sc.final == 'm' and
                 (sc.trailing_separator or !sc.separators.eql(parser_mod.CsiSeparatorList.empty))) return null;
+            // DSR has scalar operands, not subparameters. Preserve the
+            // shared legacy count while refusing even an empty colon tail.
+            if (sc.final == 'n' and (sc.leader == 0 or sc.leader == '?') and
+                !sc.separators.eql(parser_mod.CsiSeparatorList.empty)) return null;
             const params = sc.params[0..sc.param_count];
             const intermediates = sc.intermediates[0..sc.intermediates_len];
             if (sc.final == 'w' and std.mem.eql(u8, intermediates, "'") and
@@ -9829,9 +9833,15 @@ test "1049 saved primary cursor follows hidden-screen resize reflow" {
     try std.testing.expectEqual(@as(u16, 1), terminal.screen_state.primary.cursor.row);
     try std.testing.expectEqual(@as(u16, 9), terminal.screen_state.primary.cursor.col);
     try std.testing.expect(terminal.screen_state.primary.wrap_pending);
+    try std.testing.expect((try terminal.feed("\x1b[?6n")).stateChanged());
+    try std.testing.expectEqualStrings("\x1b[?2;10;1R", terminal.replyBytes());
+    try terminal.consumeReplyBytes(terminal.replyBytes().len);
 
     try std.testing.expect((try terminal.feed("\x1b[?1049h")).stateChanged());
     try std.testing.expect(terminal.screen_state.alt_active);
+    try std.testing.expect((try terminal.feed("\x1b[?6n")).stateChanged());
+    try std.testing.expectEqualStrings("\x1b[?1;1;1R", terminal.replyBytes());
+    try terminal.consumeReplyBytes(terminal.replyBytes().len);
     try std.testing.expectEqual(@as(u16, 1), terminal.primary_savepoint.cursor.row);
     try std.testing.expectEqual(@as(u16, 9), terminal.primary_savepoint.cursor.col);
     try std.testing.expect(terminal.primary_savepoint.wrap_pending);
@@ -9848,6 +9858,10 @@ test "1049 saved primary cursor follows hidden-screen resize reflow" {
     try std.testing.expect(!terminal.screen_state.alt_active);
     try std.testing.expectEqual(@as(u16, 2), terminal.screen_state.primary.cursor.row);
     try std.testing.expectEqual(@as(u16, 4), terminal.screen_state.primary.cursor.col);
+    try std.testing.expect(terminal.screen_state.primary.wrap_pending);
+    try std.testing.expect((try terminal.feed("\x1b[?6n\x1b[6n")).stateChanged());
+    try std.testing.expectEqualStrings("\x1b[?3;5;1R\x1b[3;5R", terminal.replyBytes());
+    try std.testing.expectEqual(@as(u32, 1), terminal.semanticView(1).history_offset);
     try std.testing.expect(terminal.screen_state.primary.wrap_pending);
 }
 
@@ -14508,4 +14522,183 @@ test "tab owner reports only actual stop mutations and retains pending wrap" {
         try std.testing.expect(active.tabStopAt(8) and active.tabStopAt(16) and !active.tabStopAt(19));
         try std.testing.expectEqualStrings("", terminal.replyBytes());
     }
+}
+
+test "DECXCPR reports exact single-page origin coordinates across framings and splits" {
+    const cases = [_]struct {
+        setup: []const u8,
+        row: u16,
+        col: u16,
+        coordinates: []const u8,
+        origin: bool = false,
+        pending_wrap: bool = false,
+    }{
+        .{ .setup = "\x1b[1;1H", .row = 0, .col = 0, .coordinates = "1;1" },
+        .{ .setup = "\x1b[3;7r\x1b[?69h\x1b[4;10s\x1b[5;7H", .row = 4, .col = 6, .coordinates = "5;7" },
+        .{ .setup = "\x1b[3;7r\x1b[?6h\x1b[2;7H", .row = 3, .col = 6, .coordinates = "2;7", .origin = true },
+        .{ .setup = "\x1b[3;7r\x1b[?69h\x1b[4;10s\x1b[?6h\x1b[2;3H", .row = 3, .col = 5, .coordinates = "2;3", .origin = true },
+        .{ .setup = "\x1b[3;7r\x1b[?69h\x1b[4;10s\x1b[?6h\x1b[999;999H", .row = 6, .col = 9, .coordinates = "5;7", .origin = true },
+        .{ .setup = "\x1b[?69h\x1b[2;6r\x1b[2;8s\x1b[?6h\x1b[2;2H\x1b7\x1b[5;8r\x1b[7;12s\x1b8", .row = 4, .col = 2, .coordinates = "1;1", .origin = true },
+        .{ .setup = "\x1b[8;12HX", .row = 7, .col = 11, .coordinates = "8;12", .pending_wrap = true },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |output_csi| {
+        var terminal = try Terminal.init(std.testing.allocator, 8, 12);
+        defer terminal.deinit();
+        if (alternate) try std.testing.expect((try terminal.feed("\x1b[?1049h")).stateChanged());
+        try std.testing.expect((try terminal.feed("\x1b[1;31mA")).stateChanged());
+        const setup = try terminal.feed(case.setup);
+        try std.testing.expect(!setup.historyLost());
+        if (output_csi.len == 1) try std.testing.expect((try terminal.feed("\x1b G")).stateChanged());
+        const active = terminal.screen_state.activeConst();
+        try std.testing.expectEqual(case.row, active.cursor.row);
+        try std.testing.expectEqual(case.col, active.cursor.col);
+        try std.testing.expectEqual(case.origin, active.origin_mode);
+        try std.testing.expectEqual(case.pending_wrap, active.wrap_pending);
+        const before_state = MutationObservation.capture(&terminal);
+        const modes = terminal.interactionState();
+        const primary_savepoint = terminal.primary_savepoint;
+        const alternate_savepoint = terminal.alternate_savepoint;
+        const row_generation = active.rowGeneration(case.row);
+        const cell = active.cellInfoAt(case.row, case.col);
+        const logical = terminal.logicalOutputRange();
+        for ([_][]const u8{ "\x1b[", "\x9b" }) |input_csi| for ([_][]const u8{ "?6n", "?0006n", "?6;n", "6n", "0006n", "6;n" }) |body| {
+            var request_buf: [20]u8 = undefined;
+            const request = try std.fmt.bufPrint(&request_buf, "{s}{s}", .{ input_csi, body });
+            var reply_buf: [32]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&reply_buf, "{s}{s}{s}{s}R", .{ output_csi, if (body[0] == '?') "?" else "", case.coordinates, if (body[0] == '?') ";1" else "" });
+            for (0..request.len + 1) |split| {
+                const sequence = terminal.semanticSequence();
+                const content = terminal.contentSequence();
+                const first = try terminal.feed(request[0..split]);
+                try std.testing.expectEqual(split == request.len, first.stateChanged());
+                if (split != request.len) {
+                    try std.testing.expectEqual(sequence, terminal.semanticSequence());
+                    try std.testing.expectEqual(content, terminal.contentSequence());
+                    try std.testing.expectEqualStrings("", terminal.replyBytes());
+                }
+                const second = try terminal.feed(request[split..]);
+                try std.testing.expectEqual(split != request.len, second.stateChanged());
+                try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+                try std.testing.expectEqual(sequence + 1, terminal.semanticSequence());
+                try std.testing.expectEqualDeep(before_state, MutationObservation.capture(&terminal));
+                try std.testing.expectEqualDeep(modes, terminal.interactionState());
+                try std.testing.expectEqualDeep(primary_savepoint, terminal.primary_savepoint);
+                try std.testing.expectEqualDeep(alternate_savepoint, terminal.alternate_savepoint);
+                try std.testing.expectEqual(row_generation, active.rowGeneration(case.row));
+                try std.testing.expectEqualDeep(cell, active.cellInfoAt(case.row, case.col));
+                try std.testing.expectEqualDeep(logical, terminal.logicalOutputRange());
+                try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
+                try terminal.consumeReplyBytes(terminal.replyBytes().len);
+            }
+        };
+    };
+}
+
+test "DSR rejects colon syntax without disturbing valid cursor and status reports" {
+    const bodies = [_][]const u8{
+        "?n",     "?0n",   "?1n",  "?7n",   "?65535n", "?2147483647n", "?2147483648n",
+        "?6:n",   "6:n",   "?5:n", "5:n",   "?55:n",   "?56:n",        "?996:n",
+        "?998:n", "?6:0n", "6:0n", "?6;0n", "6;0n",    "?6;;n",        "?;6n",
+        "?6;55n",
+    };
+    for ([_][]const u8{ "\x1b[", "\x9b" }) |input_csi| for ([_][]const u8{ "\x1b[", "\x9b" }) |output_csi| {
+        var terminal = try Terminal.init(std.testing.allocator, 8, 12);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed("\x1b[3;7r\x1b[?69h\x1b[4;10s\x1b[?6h\x1b[2;3H\x1b[5n")).stateChanged());
+        if (output_csi.len == 1) try std.testing.expect((try terminal.feed("\x1b G")).stateChanged());
+        const before = MutationObservation.capture(&terminal);
+        const modes = terminal.interactionState();
+        const revision = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        for (0..bodies.len + 16) |i| {
+            var intermediate: [4]u8 = .{ '?', '6', ' ', 'n' };
+            const body = if (i < bodies.len) bodies[i] else value: {
+                intermediate[2] += @intCast(i - bodies.len);
+                break :value &intermediate;
+            };
+            var request_buf: [32]u8 = undefined;
+            const request = try std.fmt.bufPrint(&request_buf, "{s}{s}", .{ input_csi, body });
+            for (0..request.len + 1) |split| {
+                try std.testing.expect(!(try terminal.feed(request[0..split])).stateChanged());
+                if ((try terminal.feed(request[split..])).stateChanged()) {
+                    std.debug.print("Unexpected DSR mutation wire={any} split={d}\n", .{ request, split });
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expectEqual(revision, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+                try std.testing.expectEqualDeep(before, MutationObservation.capture(&terminal));
+                try std.testing.expectEqualDeep(modes, terminal.interactionState());
+                try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+                try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
+            }
+        }
+        // Independent adjacent meanings still work and remain ordered.
+        try std.testing.expect((try terminal.feed("\x1b[?6n\x1b[6n\x1b[5n\x1b[?5n\x1b[?55n\x1b[?56n")).stateChanged());
+        var expected_buf: [128]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&expected_buf, "\x1b[0n{s}?2;3;1R{s}2;3R{s}0n{s}0n{s}?50n{s}?57;1n", .{ output_csi, output_csi, output_csi, output_csi, output_csi, output_csi });
+        try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+        try std.testing.expectEqualDeep(before, MutationObservation.capture(&terminal));
+    };
+}
+
+test "DECXCPR atomic reply pressure preserves exact state and explicit whole-query retry" {
+    const padding: [replies.max_bytes]u8 = @splat('p');
+    for ([_]bool{ false, true }) |alternate| for ([_]bool{ false, true }) |relative| for ([_][]const u8{ "\x1b[", "\x9b" }) |output_csi| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 8, 12);
+        defer terminal.deinit();
+        if (alternate) try std.testing.expect((try terminal.feed("\x1b[?1049h")).stateChanged());
+        try std.testing.expect((try terminal.feed("\x1b[3;7r\x1b[?69h\x1b[4;10s")).stateChanged());
+        try std.testing.expect((try terminal.feed(if (relative) "\x1b[?6h\x1b[2;3H" else "\x1b[5;7H")).stateChanged());
+        try std.testing.expect((try terminal.feed("\x1b7")).stateChanged());
+        if (output_csi.len == 1) try std.testing.expect((try terminal.feed("\x1b G")).stateChanged());
+        var reply_buf: [32]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&reply_buf, "{s}?{s};1R", .{ output_csi, if (relative) "2;3" else "5;7" });
+        const request = if (output_csi.len == 1) "\x1b[?6nZ" else "\x9b?6nZ";
+        const query = request[0 .. request.len - 1];
+        const prefix = padding[0 .. replies.max_bytes - reply.len + 1];
+        try terminal.reply_buffer.append(prefix);
+        const before = MutationObservation.capture(&terminal);
+        const modes = terminal.interactionState();
+        const saved = terminal.activeSavepointConst().*;
+        const revision = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        try std.testing.expectError(error.ReplyLimit, terminal.feed(query));
+        try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+        try std.testing.expectEqual(revision, terminal.semanticSequence());
+        try std.testing.expectEqual(content, terminal.contentSequence());
+        try std.testing.expect(!terminal.inputBlocked());
+        try terminal.consumeReplyBytes(1);
+        try terminal.reply_buffer.bytes_storage.shrinkToLen(failing.allocator());
+        const drained = terminal.semanticSequence();
+        const drained_content = terminal.contentSequence();
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        try std.testing.expectError(error.OutOfMemory, terminal.feedAtServiceBoundary(request, 0));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes());
+        try std.testing.expectEqual(drained, terminal.semanticSequence());
+        try std.testing.expectEqual(drained_content, terminal.contentSequence());
+        try std.testing.expectEqualDeep(before, MutationObservation.capture(&terminal));
+        try std.testing.expectEqualDeep(modes, terminal.interactionState());
+        try std.testing.expectEqualDeep(saved, terminal.activeSavepointConst().*);
+        try std.testing.expect(!terminal.inputBlocked());
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(@as(usize, 0), (try terminal.feedAtServiceBoundary("", 0)).consumed);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes());
+        const admitted = try terminal.feedAtServiceBoundary(request, 0);
+        try std.testing.expectEqual(query.len, admitted.consumed);
+        try std.testing.expect(admitted.input_blocked == null);
+        try std.testing.expectEqual(@as(usize, replies.max_bytes), terminal.replyBytes().len);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes()[0 .. prefix.len - 1]);
+        try std.testing.expectEqualStrings(reply, terminal.replyBytes()[prefix.len - 1 ..]);
+        try std.testing.expectEqualDeep(before, MutationObservation.capture(&terminal));
+        try std.testing.expectEqualDeep(modes, terminal.interactionState());
+        try std.testing.expectEqualDeep(saved, terminal.activeSavepointConst().*);
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        try std.testing.expectEqual(@as(usize, 1), (try terminal.feedAtServiceBoundary("Z", 0)).consumed);
+        try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(before.cursor.row, before.cursor.col));
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+    };
 }

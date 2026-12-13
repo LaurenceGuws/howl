@@ -36666,11 +36666,11 @@ reconciliation:
   implementation_mapping: The protocol decision did not itself establish implementation conformance. See the separately scoped,
     evidence-qualified implementation_assessment below.
   implementation_assessment:
-    as_of: '2026-11-23'
+    as_of: '2026-12-13'
     scope: CSI ? 6 n replies CSI ? row ; col ; 1 R (one DEC display page, unrelated to scrollback)
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:report
     - howl-vt/src/fixed_report.zig:appendDecCursorPosition
@@ -36681,11 +36681,53 @@ reconciliation:
       test: fragmented mixed report families preserve order and per-query rollback
     - file: howl-vt/src/fixed_report.zig
       test: cursor reports clamp restored origins and preserve full u16 extent
-    verified_subset: Exact single-page reply, 7- and 8-bit CSI, mixed report order, origin mode and full u16 coordinate encoding
-      pass; ordinary non-private CPR is still distinct.
-    not_full_because: Complete DECXCPR source/VT-level variant matrix, reply-queue failure boundaries and all cursor save/restore/margin
-      interactions are not proven source-exhaustively.
-    boundary: Current canonical VT only; app/render/backend conformance and broad discovery inventory have not been assessed.
+    - file: howl-vt/src/terminal.zig
+      test: DECXCPR reports exact single-page origin coordinates across framings and splits
+    - file: howl-vt/src/terminal.zig
+      test: DSR rejects colon syntax without disturbing valid cursor and status reports
+    - file: howl-vt/src/terminal.zig
+      test: DECXCPR atomic reply pressure preserves exact state and explicit whole-query retry
+    - file: howl-vt/src/terminal.zig
+      test: 1049 saved primary cursor follows hidden-screen resize reflow
+    verified_subset: >-
+      The indexed original DEC manual response without the private prefix and the chosen
+      private-prefixed single-page profile remain distinct. Pinned xterm
+      5afc76e089167da6d07c49334d0bf350377f6c0a charproc.c CASE_DSR/CASE_CPR
+      (4592-4641) derives row and column from current cursor and ORIGIN, and emits page
+      1 for VT420 or eligible VT330-level operation. The separate subparameter rejection
+      at charproc.c 3490-3537 excludes DSR. A red regression reproduced a reply to
+      CSI ? 6 : n because the shared legacy count omits the trailing empty operand.
+      Ordinary and private DSR now reject colon subparameters through the existing
+      parser separator fact, preserving legacy scalar and trailing-semicolon admission.
+      Seven actual coordinate states (home, absolute with margins, vertical-only origin,
+      combined origin margins, saturated CUP within the origin region, restored cursor
+      preceding changed margins, and right-edge pending wrap) are exercised on both
+      banks, both incoming and outgoing CSI encodings independently, normal and leading-zero
+      scalar forms and existing trailing-semicolon spellings, at every split.
+      2128 exact positive schedules compare ordinary CPR and private page-1 DECXCPR;
+      cursor, margins, wrap, cells/row identity, interaction state, savepoints, graphics,
+      logical-output range and consequence ownership remain unchanged. Thirty-eight
+      malformed or unsupported forms across both framings and all splits give
+      1080 negative schedules retaining exact earlier reply, revisions and state.
+      Valid neighboring ordinary/private status and locator reports retain exact order.
+      The maintained hidden-primary resize/reflow proof now observes primary page 1,
+      alternate page 1, and restored resized primary page 1 with retained scrollback
+      and pending wrap. Eight exact capacity/allocation schedules exercise both banks,
+      absolute and relative coordinates and both outgoing framings. A one-byte shortage
+      returns ReplyLimit; exact-fit allocation failure returns OutOfMemory, preserving
+      prefix and state. No retained input replay; explicit whole-query retry commits
+      one complete response before the following input suffix. Existing serializer proofs
+      cover full u16 coordinate arithmetic and short scratch failure.
+    boundary: >-
+      FULL applies only to the selected canonical VT single-page DECXCPR response
+      and existing origin-relative row/column policy, including saturating restored
+      origin coordinates. No change to report serialization, page ownership,
+      compatibility-level identity, margin/reset/savepoint policy or scalar DSR defaults.
+      Earlier xterm two-parameter levels, original DEC unprefixed reply, multipage
+      memory, other private DSR meanings and app/render integration remain distinct
+      scopes. The related ordinary CPR and status controls are qualified as regression
+      controls, not promoted as entire protocol families. Reply admission is not a claim
+      of automatic retry by an arbitrary embedder.
   applies_to:
     clauses:
     - dec_vt3xx_text.dsr-dec-private
