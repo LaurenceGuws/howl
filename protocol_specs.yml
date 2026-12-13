@@ -42386,13 +42386,15 @@ reconciliation:
     wave15 direct wire tests and qualified workspace graph.
   implementation_policy: targeted selected facet
   implementation_assessment:
-    as_of: '2026-11-27'
+    as_of: '2026-12-13'
     scope: Bounded direct data, color and reply profile
     intent: target
     status: PARTIAL
     owners:
     - howl-vt/src/graphics.zig:commandWithAnchors
     - howl-vt/src/graphics.zig:transmit
+    - howl-vt/src/graphics.zig:parseWireInteger
+    - howl-vt/src/graphics.zig:formatFeatureQuery
     - howl-vt/src/png.zig:decode
     - howl-vt/src/terminal.zig
     tests:
@@ -42417,12 +42419,72 @@ reconciliation:
     - file: howl-vt/src/graphics.zig
       test: Kitty graphics feature queries return exact advertised keys without changing the plane
       relation: protocol-family
-    verified_subset: Direct format admission, indexed recoloring, bounded compression/chunks and ordered/pressure-safe
-      replies have named positive and negative proofs. See the per-clause closing review for exact coverage and residuals.
-    boundary: Direct VT admission and selected reply/source format subcases. Source-complete grammar, dedicated slot254,
-      feature defaults, all format/limit/negative combinations and physical color presentation not proved.
-    not_full_because: Direct VT admission and selected reply/source format subcases. Source-complete grammar, dedicated
-      slot254, feature defaults, all format/limit/negative combinations and physical color presentation not proved.
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty direct numeric fields admit decimal wire syntax rather than Zig integer literals"
+      relation: protocol-family
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty unaddressed ordinary probes do not allocate or disturb either pending upload"
+      relation: protocol-family
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty feature size reports supported direct values without fabricating unrequested defaults"
+      relation: protocol-family
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty static direct formats commit only after every aligned chunk boundary validates"
+      relation: protocol-family
+    - file: howl-vt/src/graphics.zig
+      test: "Kitty compressed PNG replacement allocation sweep retains old pixels frame and other bank"
+      relation: protocol-family
+    verified_subset: >-
+      Preserve the prior wave01-15 per-clause evidence. Additional bounded
+      qualification uses pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184
+      docs/graphics-protocol.rst (direct transmission, compression, query and
+      feature sections), parse-graphics-command.h READ_UINT/INT and graphics.c
+      supported_keys_for_query and grman_handle_command. Three red regressions
+      reproduced broader Zig integer syntax admission, unaddressed ordinary
+      query reply preflight, and missing static S capability reporting.
+      The shared decoder now accepts at most ten decimal digits, with an
+      optional minus only for signed fields, retaining existing typed bounds
+      and bounding S to the author's u32 wire domain. Ordinary queries lacking
+      positive i (including I-only) are refused silently before allocation,
+      cancellation or reply reservation; conflicting addressed identities and
+      existing malformed-packet recovery remain distinct. Ten bank/probe
+      controls prove both pending loads and retained resources survive.
+      S feature reporting is bounded by the selected static input format:
+      f8/f16/f24/f32 source size ceilings and f100 with zlib inner-PNG size;
+      no new frame S semantics, host medium or offset capability. Twenty
+      exact feature-value fixtures check complete and one-byte-short scratch.
+      The originating source explicitly echoes supplied nonzero t=d/f=32
+      although the prose calls for omitting defaults; preserve existing
+      explicit-value echo rather than change accepted replies or fabricate
+      absent keys. Standalone C pressure proof checks new exact S response
+      admission and unaddressed query retirement with a full reply queue.
+      Ten independent small static vectors (RGB/RGBA/indexed8/16/PNG with
+      and without zlib), both banks, padded/unpadded Base64 and every aligned
+      two-packet split give 334 schedules. Each rejects malformed final data
+      without replacing old pixels/placement or changing generations, then
+      retries complete valid data, commits at the final cursor and runs an
+      addressed non-retaining probe. Compressed PNG final-admission allocation
+      sweep preserves old pixels, frame, placement, storage and opposite-bank
+      load on failure and recovers via fresh complete transfer.
+      All maintained VT, ReleaseSafe/native/foreign and full CPU/Vulkan
+      regression gates pass, including the existing 394 RTX3060 pane
+      comparisons. No new physical colour/pane oracle in this tranche.
+    boundary: >-
+      Bounded direct VT data/reply profile, with prior selected transfer
+      ownership and recovery policies retained. This tranche qualifies
+      specific numeric/query/size feature and small-vector transfer cases;
+      it does not establish whole-profile conformance. Source prose versus
+      explicit-default implementation divergence remains recorded.
+      No host-media permission, change to indexed animation, Wattle pin,
+      public ABI or installed build.
+    not_full_because: >-
+      Dedicated indexed hover-URL slot 254 still lacks its own colour
+      authority; source-complete grammar and the complete action/key/value
+      feature matrix (including default interpretation and conditional
+      capabilities) remain open. Full format/limit/malformed-compression
+      combinations and physical indexed-colour composition are not
+      exhausted. Existing explicit local frame continuation compatibility,
+      non-direct media and host lifetime remain separate decisions.
   applies_to:
     clauses:
     - kitty_graphics.envelope

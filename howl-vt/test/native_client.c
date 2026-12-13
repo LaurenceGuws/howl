@@ -102,12 +102,18 @@ static int graphics_reply_pressure_proof(void) {
     uint8_t bytes[65536];
     const char final[]="\033_Gm=0;BA==\033\\";
     const char ack[]="\033_Gi=71,p=3;OK\033\\";
-    const char query[]="\033_Ga=q,i=19,e=T,f=32;\033\\";
-    const char features[]="\033_Gi=19,e=T,f=32;OK\033\\";
+    const char query[]="\033_Ga=q,i=19,e=T,f=32,S=4;\033\\";
+    const char features[]="\033_Gi=19,e=T,f=32,S=4;OK\033\\";
+    const char unaddressed[]="\033_Ga=q,I=19,s=1,v=1;AQIDBA==\033\\";
     CHECK(hvt_create(HVT_NATIVE_VERSION,&config,&value)==HVT_OK);
     CHECK(feed_all(value,"\033_Ga=T,i=71,p=3,s=1,v=1,C=1,m=1;AQID\033\\")==HVT_OK);
     for (size_t n=0;n<sizeof bytes/4;++n) CHECK(feed_all(value,"\033[5n")==HVT_OK);
     CHECK(hvt_observe(value,0,&before)==HVT_OK);
+    /* Invalid unaddressed probes neither reserve reply space nor interrupt
+       the existing upload, even with the entire reply queue occupied. */
+    CHECK(hvt_feed(value,(const uint8_t *)unaddressed,sizeof unaddressed-1,17,&progress)==HVT_OK);
+    CHECK(progress.input_block==HVT_INPUT_READY && progress.consumed==sizeof unaddressed-1 && !progress.mutations);
+    CHECK(hvt_observe(value,0,&after)==HVT_OK && memcmp(&before,&after,sizeof before)==0);
     CHECK(hvt_feed(value,(const uint8_t *)final,sizeof final-1,17,&progress)==HVT_OK);
     CHECK(progress.input_block==HVT_INPUT_REPLY_LIMIT && progress.consumed==sizeof final-1 && !progress.mutations);
     CHECK(hvt_observe(value,0,&after)==HVT_OK && memcmp(&before,&after,sizeof before)==0);

@@ -558,6 +558,7 @@ pub const Plane = struct {
     pub fn mayRespond(self: *const Plane, bytes: []const u8, bank: Bank) bool {
         const value = parseCommand(bytes) orelse return true;
         if (value.quiet == 2) return false;
+        if (value.action == 'q' and value.feature_action == 0 and value.id == 0) return false;
         if (value.feature_action != 0)
             return value.action != 'q' or value.id == 0 or value.image_number != 0;
         // A conflicting identity pair is rejected before ordinary dispatch.
@@ -589,6 +590,10 @@ pub const Plane = struct {
             self.cancel(bank);
             return .{ .failure = .invalid };
         };
+        // An ordinary detection query requires a positive client ID.
+        // No addressed reply or upload admission exists for an ID-less probe.
+        if (command_value.action == 'q' and command_value.feature_action == 0 and command_value.id == 0)
+            return .{ .failure = .invalid, .quiet = 2 };
         const continuation_load = self.continuation(command_value, bank);
         const identity = if (continuation_load) |loading|
             ReplyIdentity.loading(loading)
@@ -2927,6 +2932,15 @@ pub const Plane = struct {
 // Kitty command grammar and pixel composition
 // =============================================================================
 
+// Kitty wire integers are one to ten decimal digits, with an optional
+// leading minus only for signed fields. Zig's literal grammar is broader.
+fn parseWireInteger(comptime T: type, bytes: []const u8) ?T {
+    const digits = if (@typeInfo(T).int.signedness == .signed and std.mem.startsWith(u8, bytes, "-")) bytes[1..] else bytes;
+    if (digits.len == 0 or digits.len > 10) return null;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return std.fmt.parseInt(T, bytes, 10) catch null;
+}
+
 fn parseCommand(bytes: []const u8) ?Command {
     const separator = std.mem.indexOfScalar(u8, bytes, ';');
     const metadata = if (separator) |index| bytes[0..index] else bytes;
@@ -2979,55 +2993,55 @@ fn parseCommand(bytes: []const u8) ?Command {
             't' => if (value.len == 1) {
                 result.medium = value[0];
             } else return null,
-            'f' => result.format = std.fmt.parseInt(u8, value, 10) catch return null,
-            'i' => result.id = std.fmt.parseInt(u32, value, 10) catch return null,
-            's' => result.width = std.fmt.parseInt(u32, value, 10) catch return null,
-            'v' => result.height = std.fmt.parseInt(u32, value, 10) catch return null,
+            'f' => result.format = parseWireInteger(u8, value) orelse return null,
+            'i' => result.id = parseWireInteger(u32, value) orelse return null,
+            's' => result.width = parseWireInteger(u32, value) orelse return null,
+            'v' => result.height = parseWireInteger(u32, value) orelse return null,
             'm' => {
-                const more = std.fmt.parseInt(u8, value, 10) catch return null;
+                const more = parseWireInteger(u8, value) orelse return null;
                 if (more > 1) return null;
                 result.more = more == 1;
             },
             'q' => {
-                const quiet = std.fmt.parseInt(u8, value, 10) catch return null;
+                const quiet = parseWireInteger(u8, value) orelse return null;
                 if (quiet > 2) return null;
                 result.quiet = @intCast(quiet);
             },
             'd' => if (value.len == 1) {
                 result.delete = value[0];
             } else return null,
-            'x' => result.x = std.fmt.parseInt(u32, value, 10) catch return null,
-            'y' => result.y = std.fmt.parseInt(u32, value, 10) catch return null,
-            'p' => result.placement_id = std.fmt.parseInt(u32, value, 10) catch return null,
-            'w' => result.source_width = std.fmt.parseInt(u32, value, 10) catch return null,
-            'h' => result.source_height = std.fmt.parseInt(u32, value, 10) catch return null,
-            'c' => result.columns = std.fmt.parseInt(u32, value, 10) catch return null,
-            'r' => result.rows = std.fmt.parseInt(u32, value, 10) catch return null,
-            'X' => result.cell_x = std.fmt.parseInt(u32, value, 10) catch return null,
-            'Y' => result.cell_y = std.fmt.parseInt(u32, value, 10) catch return null,
-            'z' => result.z = std.fmt.parseInt(i32, value, 10) catch return null,
-            'I' => result.image_number = std.fmt.parseInt(u32, value, 10) catch return null,
+            'x' => result.x = parseWireInteger(u32, value) orelse return null,
+            'y' => result.y = parseWireInteger(u32, value) orelse return null,
+            'p' => result.placement_id = parseWireInteger(u32, value) orelse return null,
+            'w' => result.source_width = parseWireInteger(u32, value) orelse return null,
+            'h' => result.source_height = parseWireInteger(u32, value) orelse return null,
+            'c' => result.columns = parseWireInteger(u32, value) orelse return null,
+            'r' => result.rows = parseWireInteger(u32, value) orelse return null,
+            'X' => result.cell_x = parseWireInteger(u32, value) orelse return null,
+            'Y' => result.cell_y = parseWireInteger(u32, value) orelse return null,
+            'z' => result.z = parseWireInteger(i32, value) orelse return null,
+            'I' => result.image_number = parseWireInteger(u32, value) orelse return null,
             'C' => {
-                result.compose_mode = std.fmt.parseInt(u2, value, 10) catch return null;
+                result.compose_mode = parseWireInteger(u2, value) orelse return null;
                 if (result.compose_mode > 1) return null;
             },
-            'N' => result.usage_hints = std.fmt.parseInt(u32, value, 10) catch return null,
+            'N' => result.usage_hints = parseWireInteger(u32, value) orelse return null,
             'o' => if (value.len == 1) {
                 result.compression = value[0];
             } else return null,
             'U' => {
-                const placement = std.fmt.parseInt(u8, value, 10) catch return null;
+                const placement = parseWireInteger(u8, value) orelse return null;
                 if (placement > 1) return null;
                 result.unicode_placement = placement == 1;
             },
-            'S' => result.uncompressed_bytes = std.fmt.parseInt(usize, value, 10) catch return null,
+            'S' => result.uncompressed_bytes = parseWireInteger(u32, value) orelse return null,
             'e' => if (value.len == 1 and std.ascii.isAlphabetic(value[0])) {
                 result.feature_action = value[0];
             } else return null,
-            'P' => result.parent_id = std.fmt.parseInt(u32, value, 10) catch return null,
-            'Q' => result.parent_placement_id = std.fmt.parseInt(u32, value, 10) catch return null,
-            'H' => result.parent_col_offset = std.fmt.parseInt(i32, value, 10) catch return null,
-            'V' => result.parent_row_offset = std.fmt.parseInt(i32, value, 10) catch return null,
+            'P' => result.parent_id = parseWireInteger(u32, value) orelse return null,
+            'Q' => result.parent_placement_id = parseWireInteger(u32, value) orelse return null,
+            'H' => result.parent_col_offset = parseWireInteger(i32, value) orelse return null,
+            'V' => result.parent_row_offset = parseWireInteger(i32, value) orelse return null,
             else => return null,
         }
     }
@@ -3099,6 +3113,19 @@ pub fn formatFeatureQuery(packet: []const u8, scratch: []u8) error{ReplyLimit}![
             try out.number('s', command_value.width);
         if (present & (1 << 5) != 0 and command_value.height > 0 and command_value.height <= max_dimension)
             try out.number('v', command_value.height);
+        // S declares the decoded input size, not the RGBA storage size.
+        // Only advertise sizes our selected static formats can admit.
+        const size_limit: usize = if (action == 'f') 0 else switch (command_value.format) {
+            8 => max_image_bytes / 4,
+            16 => max_image_bytes / 2,
+            24 => max_image_bytes / 4 * 3,
+            32 => max_image_bytes,
+            100 => if (command_value.compression == 'z') max_compressed_bytes else 0,
+            else => 0,
+        };
+        if (present & (1 << 24) != 0 and command_value.uncompressed_bytes != 0 and
+            command_value.uncompressed_bytes <= size_limit)
+            try out.number('S', @intCast(command_value.uncompressed_bytes));
         // N=1 is a permitted advisory no-op; other N bits are not claimed.
         if (present & (1 << 21) != 0 and command_value.usage_hints == 1) try out.number('N', 1);
     }
@@ -6766,4 +6793,254 @@ test "Kitty ED2 retires every nonhistory physical root including offviewport ref
     try std.testing.expectEqual(allocation, failing.alloc_index);
     try std.testing.expectEqual(remap, failing.resize_index);
     try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "Kitty direct numeric fields admit decimal wire syntax rather than Zig integer literals" {
+    const unsigned_keys = "fisvmqdpxywhcrXYICNUSPQ";
+    // d is a flag, not a numeric field.
+    for (unsigned_keys) |key| {
+        if (key == 'd') continue;
+        for ([_][]const u8{ "+1", "0_1", "1_", "_1", "00000000001", "4294967296" }) |value| {
+            var raw: [80]u8 = undefined;
+            const packet = try std.fmt.bufPrint(&raw, "a=q,e=T,{c}={s}", .{ key, value });
+            if (parseCommand(packet) != null) {
+                std.debug.print("unexpected graphics numeric admission {s}\n", .{packet});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    for ("zHV") |key| {
+        for ([_][]const u8{ "+1", "-0_1", "1_0", "-", "-00000000001", "2147483648", "-2147483649" }) |value| {
+            var raw: [80]u8 = undefined;
+            const packet = try std.fmt.bufPrint(&raw, "a=q,e=T,{c}={s}", .{ key, value });
+            try std.testing.expect(parseCommand(packet) == null);
+        }
+    }
+    const valid = parseCommand("a=q,e=T,i=4294967295,S=4294967295,z=-2147483648,H=2147483647,V=-0000000001") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(std.math.maxInt(u32), valid.id);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(u32)), valid.uncompressed_bytes);
+    try std.testing.expectEqual(std.math.minInt(i32), valid.z);
+    try std.testing.expectEqual(std.math.maxInt(i32), valid.parent_col_offset);
+    try std.testing.expectEqual(@as(i32, -1), valid.parent_row_offset);
+}
+
+test "Kitty unaddressed ordinary probes do not allocate or disturb either pending upload" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var plane = Plane.init(failing.allocator());
+    defer plane.deinit();
+    for ([_]Bank{ .primary, .alternate }) |bank| {
+        try std.testing.expect((try plane.command("a=T,i=7,s=1,v=1,C=1,q=2;AQIDBA==", bank, 0, 0, 0, 1, 1)).changed);
+        const first = try plane.command("a=T,i=7,s=1,v=1,C=1,q=2,m=1;BQYH", bank, 0, 0, 0, 1, 1);
+        try std.testing.expect(!first.changed and first.failure == null);
+    }
+    const generation = plane.generation();
+    const content = plane.imageGeneration();
+    const storage = plane.storage_bytes;
+    const primary = plane.loading[0].?;
+    const alternate = plane.loading[1].?;
+    const allocation = failing.alloc_index;
+    const remap = failing.resize_index;
+    failing.fail_index = allocation;
+    failing.resize_fail_index = remap;
+    for ([_]Bank{ .primary, .alternate }) |bank| for ([_][]const u8{
+        "a=q,s=1,v=1;AQIDBA==",     "a=q,i=0,s=1,v=1;AQIDBA==",
+        "a=q,I=9,s=1,v=1;AQIDBA==", "a=q;m=0",
+        "a=q",
+    }) |packet| {
+        try std.testing.expect(!plane.mayRespond(packet, bank));
+        const result = try plane.command(packet, bank, 0, 0, 0, 1, 1);
+        try std.testing.expectEqual(@as(?Failure, .invalid), result.failure);
+        try std.testing.expectEqual(@as(u2, 2), result.quiet);
+        try std.testing.expect(!result.changed);
+        try std.testing.expectEqualDeep(primary, plane.loading[0].?);
+        try std.testing.expectEqualDeep(alternate, plane.loading[1].?);
+        try std.testing.expectEqual(generation, plane.generation());
+        try std.testing.expectEqual(content, plane.imageGeneration());
+        try std.testing.expectEqual(storage, plane.storage_bytes);
+    };
+    try std.testing.expectEqual(allocation, failing.alloc_index);
+    try std.testing.expectEqual(remap, failing.resize_index);
+    try std.testing.expect(!failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    for ([_]Bank{ .primary, .alternate }) |bank| {
+        const done = try plane.command("m=0;CA==", bank, 0, 1, 2, 1, 1);
+        try std.testing.expect(done.changed and done.failure == null);
+    }
+    for (0..2) |i| try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, plane.image(i).?.pixels);
+}
+
+test "Kitty feature size reports supported direct values without fabricating unrequested defaults" {
+    const cases = [_]struct { packet: []const u8, expected: []const u8 }{
+        .{ .packet = "a=q,i=31,e=t", .expected = ",e=t" },
+        .{ .packet = "a=q,i=31,e=T,t=d,f=32,S=4", .expected = ",e=T,t=d,f=32,S=4" },
+        .{ .packet = "a=q,i=31,e=q,f=24,S=3", .expected = ",e=q,f=24,S=3" },
+        .{ .packet = "a=q,i=31,e=t,f=8,S=1", .expected = ",e=t,f=8,S=1" },
+        .{ .packet = "a=q,i=31,e=T,f=16,S=2", .expected = ",e=T,f=16,S=2" },
+        .{ .packet = "a=q,i=31,e=T,f=8,S=4194304", .expected = ",e=T,f=8,S=4194304" },
+        .{ .packet = "a=q,i=31,e=T,f=8,S=4194305", .expected = ",e=T,f=8" },
+        .{ .packet = "a=q,i=31,e=T,f=16,S=8388608", .expected = ",e=T,f=16,S=8388608" },
+        .{ .packet = "a=q,i=31,e=T,f=16,S=8388609", .expected = ",e=T,f=16" },
+        .{ .packet = "a=q,i=31,e=T,f=24,S=12582912", .expected = ",e=T,f=24,S=12582912" },
+        .{ .packet = "a=q,i=31,e=T,f=24,S=12582913", .expected = ",e=T,f=24" },
+        .{ .packet = "a=q,i=31,e=T,f=100,S=4", .expected = ",e=T,f=100" },
+        .{ .packet = "a=q,i=31,e=T,f=100,o=z,S=16908288", .expected = ",e=T,o=z,f=100,S=16908288" },
+        .{ .packet = "a=q,i=31,e=T,f=100,o=z,S=16908289", .expected = ",e=T,o=z,f=100" },
+        .{ .packet = "a=q,i=31,e=T,f=32,S=16777216", .expected = ",e=T,f=32,S=16777216" },
+        .{ .packet = "a=q,i=31,e=T,f=32,S=16777217", .expected = ",e=T,f=32" },
+        .{ .packet = "a=q,i=31,e=T,f=32,S=0", .expected = ",e=T,f=32" },
+        .{ .packet = "a=q,i=31,e=T,f=7,S=4", .expected = ",e=T" },
+        .{ .packet = "a=q,i=31,e=p,S=4", .expected = ",e=p" },
+        .{ .packet = "a=q,i=31,e=f,S=4", .expected = ",e=f" },
+    };
+    var output: [128]u8 = undefined;
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.expected, try formatFeatureQuery(case.packet, &output));
+        try std.testing.expectEqualStrings(case.expected, try formatFeatureQuery(case.packet, output[0..case.expected.len]));
+        try std.testing.expectError(error.ReplyLimit, formatFeatureQuery(case.packet, output[0 .. case.expected.len - 1]));
+    }
+}
+
+test "Kitty static direct formats commit only after every aligned chunk boundary validates" {
+    // Fixed independent two-pixel vectors, including zlib-wrapped PNG.
+    // The PNG fixture consists of RGBA8 IHDR, one filtered scanline and IEND.
+    const cases = [_]struct { header: []const u8, payload: []const u8, pixels: [8]u8 }{
+        .{ .header = "f=8,s=2,v=1", .payload = "AQI=", .pixels = .{ 11, 22, 33, 255, 44, 55, 66, 255 } },
+        .{ .header = "f=8,s=2,v=1,o=z,S=2", .payload = "eJxjZAIAAAYABA==", .pixels = .{ 11, 22, 33, 255, 44, 55, 66, 255 } },
+        .{ .header = "f=16,s=2,v=1", .payload = "AQACgA==", .pixels = .{ 11, 22, 33, 0, 44, 55, 66, 128 } },
+        .{ .header = "f=16,s=2,v=1,o=z,S=4", .payload = "eJxjZGBqAAAAjACE", .pixels = .{ 11, 22, 33, 0, 44, 55, 66, 128 } },
+        .{ .header = "f=24,s=2,v=1", .payload = "AQIDBQYH", .pixels = .{ 1, 2, 3, 255, 5, 6, 7, 255 } },
+        .{ .header = "f=24,s=2,v=1,o=z,S=6", .payload = "eJxjZGJmZWMHAABEABk=", .pixels = .{ 1, 2, 3, 255, 5, 6, 7, 255 } },
+        .{ .header = "f=32,s=2,v=1", .payload = "AQIDBAUGBwg=", .pixels = .{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+        .{ .header = "f=32,s=2,v=1,o=z,S=8", .payload = "eJxjZGJmYWVj5wAAAIAAJQ==", .pixels = .{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+        .{ .header = "f=100", .payload = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGNgZGJmYWVj5wAAAIEAJZh10J8AAAAASUVORK5CYII=", .pixels = .{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+        .{ .header = "f=100,o=z,S=74", .payload = "eJzrDPBz5+WS4mJgYOD19HAJAtJMQMzIwQYkvyjVdwEpQU8Xx5CKOckJKUlpianJz4FCjQyqM0ovzAeyGDxd/VzWOSU0AQAUfhFo", .pixels = .{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+    };
+    var colors: properties.ColorState = .{};
+    colors.palette[1] = .{ .r = 11, .g = 22, .b = 33 };
+    colors.palette[2] = .{ .r = 44, .g = 55, .b = 66 };
+    for (cases) |case| for ([_]Bank{ .primary, .alternate }) |bank| for ([_]bool{ false, true }) |unpadded| {
+        const payload = if (unpadded) std.mem.trimEnd(u8, case.payload, "=") else case.payload;
+        const other: Bank = if (bank == .primary) .alternate else .primary;
+        var split: usize = 0;
+        while (split <= payload.len) : (split += 4) {
+            var plane = Plane.init(std.testing.allocator);
+            defer plane.deinit();
+            try std.testing.expect((try plane.command("a=T,i=7,p=3,C=1,q=2,s=1,v=1;/wAA/w==", bank, 0, 0, 0, 1, 1)).changed);
+            try std.testing.expect((try plane.command("a=T,i=7,p=3,C=1,q=2,s=1,v=1;AAD//w==", other, 0, 0, 0, 1, 1)).changed);
+            const image_id = plane.image(0).?.id;
+            const other_image = plane.image(1).?;
+            const old_placement = plane.placement(0).?;
+            const generation = plane.generation();
+            const content = plane.imageGeneration();
+            const storage = plane.storage_bytes;
+            var first_buf: [256]u8 = undefined;
+            var last_buf: [256]u8 = undefined;
+            const first = try std.fmt.bufPrint(&first_buf, "a=T,i=7,p=3,C=1,q=2,m=1,{s};{s}", .{ case.header, payload[0..split] });
+            const final = try std.fmt.bufPrint(&last_buf, "m=0;{s}", .{payload[split..]});
+            for ([_]bool{ false, true }) |valid| {
+                const staged = try plane.command(first, bank, 0, 0, 0, 1, 1);
+                try std.testing.expect(!staged.changed and staged.failure == null);
+                try std.testing.expectEqual(generation, plane.generation());
+                try std.testing.expectEqual(content, plane.imageGeneration());
+                try std.testing.expectEqual(storage, plane.storage_bytes);
+                try std.testing.expectEqualDeep(old_placement, plane.placement(0).?);
+                try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, plane.image(0).?.pixels);
+                const result = try plane.commandWithAnchors(if (valid) final else "m=0;!", bank, 0, 2, 3, 1, 1, null, &colors);
+                try std.testing.expect(plane.loading[@backingInt(bank)] == null);
+                try std.testing.expectEqual(@as(?u32, 7), result.response_id);
+                try std.testing.expectEqual(@as(u2, 2), result.quiet);
+                if (!valid) {
+                    try std.testing.expectEqual(@as(?Failure, .invalid), result.failure);
+                    try std.testing.expect(!result.changed);
+                    try std.testing.expectEqual(generation, plane.generation());
+                    try std.testing.expectEqual(storage, plane.storage_bytes);
+                    try std.testing.expectEqualDeep(old_placement, plane.placement(0).?);
+                    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, plane.image(0).?.pixels);
+                } else {
+                    try std.testing.expect(result.changed and result.failure == null);
+                }
+            }
+            try std.testing.expectEqual(generation + 1, plane.generation());
+            try std.testing.expectEqual(@as(u16, 2), plane.image_count);
+            try std.testing.expectEqual(@as(u16, 2), plane.placement_count);
+            const image = plane.image(plane.imageIndex(image_id).?).?;
+            try std.testing.expectEqual(@as(u32, 2), image.width);
+            try std.testing.expectEqual(@as(u32, 1), image.height);
+            try std.testing.expectEqualSlices(u8, &case.pixels, image.pixels);
+            try std.testing.expectEqualDeep(other_image, plane.image(plane.imageIndex(other_image.id).?).?);
+            const placed = plane.placement(plane.placementIndex(image_id, 3).?).?;
+            try std.testing.expectEqual(@as(u64, 2), placed.row);
+            try std.testing.expectEqual(@as(u16, 3), placed.col);
+            try std.testing.expect(placed.identity != old_placement.identity);
+            var query_buf: [256]u8 = undefined;
+            const query = try std.fmt.bufPrint(&query_buf, "a=q,i=7,{s};{s}", .{ case.header, payload });
+            const prior_content = plane.imageGeneration();
+            const prior_storage = plane.storage_bytes;
+            const probed = try plane.command(query, bank, 0, 0, 0, 1, 1);
+            try std.testing.expectEqual(@as(?u32, 7), probed.response_id);
+            try std.testing.expect(!probed.changed and probed.failure == null);
+            try std.testing.expectEqual(prior_content, plane.imageGeneration());
+            try std.testing.expectEqual(prior_storage, plane.storage_bytes);
+            try std.testing.expectEqualDeep(placed, plane.placement(plane.placementIndex(image_id, 3).?).?);
+            try std.testing.expectEqualSlices(u8, &case.pixels, plane.image(plane.imageIndex(image_id).?).?.pixels);
+        }
+    };
+}
+
+test "Kitty compressed PNG replacement allocation sweep retains old pixels frame and other bank" {
+    const start = "a=T,i=7,p=3,C=1,q=2,m=1,f=100,o=z,S=74;eJzrDPBz";
+    const final = "m=0;5+WS4mJgYOD19HAJAtJMQMzIwQYkvyjVdwEpQU8Xx5CKOckJKUlpianJz4FCjQyqM0ovzAeyGDxd/VzWOSU0AQAUfhFo";
+    var failures: usize = 0;
+    var completed = false;
+    for (0..64) |offset| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var plane = Plane.init(failing.allocator());
+        defer plane.deinit();
+        try std.testing.expect((try plane.command("a=T,i=7,p=3,C=1,q=2,s=1,v=1;/wAA/w==", .primary, 0, 0, 0, 1, 1)).changed);
+        try std.testing.expect((try plane.command("a=f,i=7,r=2,C=1,q=2,s=1,v=1;AAD//w==", .primary, 0, 0, 0, 1, 1)).changed);
+        try std.testing.expect(!(try plane.command("a=t,i=8,s=1,v=1,q=2,m=1;CQoL", .alternate, 0, 0, 0, 1, 1)).changed);
+        const prior = plane.image(0).?;
+        const placement = plane.placement(0).?;
+        const other_load = plane.loading[1].?;
+        const revision = plane.generation();
+        const content = plane.imageGeneration();
+        const storage = plane.storage_bytes;
+        try std.testing.expect(!(try plane.command(start, .primary, 0, 0, 0, 1, 1)).changed);
+        failing.fail_index = failing.alloc_index + offset;
+        failing.resize_fail_index = failing.resize_index;
+        const result = plane.command(final, .primary, 0, 2, 3, 1, 1) catch |failure| {
+            try std.testing.expectEqual(error.OutOfMemory, failure);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expect(plane.loading[0] == null);
+            try std.testing.expectEqualDeep(other_load, plane.loading[1].?);
+            try std.testing.expectEqual(revision, plane.generation());
+            try std.testing.expectEqual(content, plane.imageGeneration());
+            try std.testing.expectEqual(storage, plane.storage_bytes);
+            try std.testing.expectEqual(@as(u16, 1), plane.image_count);
+            try std.testing.expectEqual(@as(u16, 1), plane.placement_count);
+            try std.testing.expectEqual(@as(u16, 1), plane.frame_count);
+            try std.testing.expectEqualDeep(prior, plane.image(0).?);
+            try std.testing.expectEqualDeep(placement, plane.placement(0).?);
+            try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, plane.image(0).?.pixels);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, plane.frameByNumber(prior.id, 2).?.pixels);
+            // Exact cleanup must allow a fresh complete transfer.
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            try std.testing.expect(!(try plane.command(start, .primary, 0, 0, 0, 1, 1)).changed);
+            const recovered = try plane.command(final, .primary, 0, 2, 3, 1, 1);
+            try std.testing.expect(recovered.changed and recovered.failure == null);
+            try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, plane.image(0).?.pixels);
+            failures += 1;
+            continue;
+        };
+        try std.testing.expect(result.changed and result.failure == null);
+        try std.testing.expectEqual(prior.id, plane.image(0).?.id);
+        try std.testing.expectEqual(@as(u16, 0), plane.frame_count);
+        try std.testing.expectEqualDeep(other_load, plane.loading[1].?);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, plane.image(0).?.pixels);
+        completed = true;
+        break;
+    }
+    try std.testing.expect(completed and failures >= 4);
 }
