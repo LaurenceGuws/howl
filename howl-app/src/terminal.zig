@@ -645,7 +645,8 @@ const State = struct {
         return self.copy(allocator, max_bytes, null, null);
     }
     fn copy(self: *State, allocator: std.mem.Allocator, max_bytes: usize, link: ?Link, serial: ?u64) CopyError![]const u8 {
-        if (max_bytes == 0 or max_bytes > input_byte_limit) return error.CopyLimit;
+        const limit: usize = if (link == null) selection.copy_limit else desktop.uri_limit;
+        if (max_bytes == 0 or max_bytes > limit) return error.CopyLimit;
         var request: Copy = .{ .allocator = allocator, .max_bytes = max_bytes, .link = link, .selection_serial = serial };
         try self.admit(.{ .copy = &request });
         self.mutex.lockUncancelable(self.io);
@@ -2208,7 +2209,7 @@ test "hidden canonical selection copies Unicode in FIFO order without presentati
     const context: selection.Context = .{ .rows = 4, .columns = 20, .history_count = 0, .history_row_base = 0, .history_offset = 0, .alternate = false };
     try std.testing.expectError(error.NoSelection, owner.copySelection(std.testing.allocator, 128));
     try std.testing.expectError(error.CopyLimit, owner.copySelection(std.testing.allocator, 0));
-    try std.testing.expectError(error.CopyLimit, owner.copySelection(std.testing.allocator, input_byte_limit + 1));
+    try std.testing.expectError(error.CopyLimit, owner.copySelection(std.testing.allocator, selection.copy_limit + 1));
     try owner.submit(.{ .select = .{ .serial = 1, .kind = .word, .context = context, .point = .{ .row = 0, .col = 7 } } });
     var first: Copy = .{ .allocator = std.testing.allocator, .max_bytes = 128 };
     try owner.state().admit(.{ .copy = &first });
@@ -2234,6 +2235,41 @@ test "hidden canonical selection copies Unicode in FIFO order without presentati
     try std.testing.expectError(error.SelectionContextChanged, owner.copySelection(std.testing.allocator, 128));
     try std.testing.expect(!owner.state().new_frame.load(.acquire));
     try std.testing.expect(owner.snapshot().failure == null);
+}
+
+test "large retained selection copies independently of the bounded input queue" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const columns = 512;
+    const lines = 2200;
+    const expected = columns * lines;
+    const owner = try Terminal.create(a, threaded.io(), std.testing.environ, .{
+        .shell = "/bin/sh",
+        .command = "stty -echo; head -c 1126400 /dev/zero | tr '\\000' x; printf '\\033]0;READY\\007'; sleep 30",
+        .rows = 4,
+        .columns = columns,
+        .history_rows = 2304,
+    }, testPresentation(), null, false);
+    defer owner.destroy();
+    try waitTitle(owner, "READY");
+    const live: selection.Context = .{ .rows = 4, .columns = columns, .history_count = lines - 4, .history_row_base = 0, .history_offset = 0, .alternate = false };
+    var oldest = live;
+    oldest.history_offset = live.history_count;
+    try owner.submit(.{ .select = .{ .serial = 1, .kind = .start, .context = oldest, .point = .{ .row = 0, .col = 0 } } });
+    try owner.submit(.{ .select = .{ .serial = 2, .kind = .extend, .context = live, .point = .{ .row = lines - 1, .col = columns - 1 } } });
+    try std.testing.expectError(error.TextLimit, owner.copySelectionAt(std.testing.failing_allocator, input_byte_limit, 2));
+    const bytes = try owner.copySelectionAt(a, selection.copy_limit, 2);
+    defer a.free(bytes);
+    try std.testing.expectEqual(expected, bytes.len);
+    for (bytes) |byte| try std.testing.expectEqual(@as(u8, 'x'), byte);
+    try std.testing.expectError(error.OutOfMemory, owner.copySelectionAt(std.testing.failing_allocator, expected, 2));
+    try std.testing.expectError(error.StaleSelection, owner.copySelectionAt(a, expected, 1));
+    const repeated = try owner.copySelectionAt(a, expected, 2);
+    defer a.free(repeated);
+    try std.testing.expectEqualSlices(u8, bytes, repeated);
+    try std.testing.expect(owner.snapshot().failure == null);
+    try std.testing.expect(!owner.state().new_frame.load(.acquire));
 }
 
 test "selection paint travels with its immutable lease and a stalled transfer cannot pace canonical progress" {

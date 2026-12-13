@@ -3,6 +3,9 @@ const vt_selection = @import("howl_vt").selection;
 const vt = @import("howl_vt").Terminal;
 const limits = @import("howl_vt_output_limits");
 
+/// User-selected UTF-8 extraction and publication cap, independent of input.
+pub const copy_limit: usize = 64 * 1024 * 1024;
+
 /// Copied geometry/retention facts naming one canonical text domain.
 pub const Context = struct {
     rows: u16,

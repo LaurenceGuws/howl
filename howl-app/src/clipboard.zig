@@ -12,8 +12,6 @@ const desktop = @import("desktop.zig");
 
 /// The existing worker admits at most one bounded standalone paste.
 pub const paste_limit = @import("pty_vt.zig").input_event_limit;
-/// Outgoing terminal selection retains the copy bound.
-pub const copy_limit = 1024 * 1024;
 const writers = 4;
 /// Maximum clipboard descriptors in the existing reactor.
 pub const interest_count = 1 + writers;
@@ -159,7 +157,7 @@ fn Selection(comptime primary: bool) type {
             if (comptime primary) {
                 if (bytes.len == 0) return error.EmptyPrimarySelection;
             }
-            if (bytes.len > copy_limit) return error.CopyLimit;
+            if (bytes.len > @import("selection.zig").copy_limit) return error.CopyLimit;
             try validate(bytes);
             try self.owner.publish(trigger orelse return error.NoClipboardTrigger, &.{bytes}, &representations);
         }

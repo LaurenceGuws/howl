@@ -803,8 +803,11 @@ pub const App = struct {
             error.InvalidClipboardText => self.setNotice("Paste requires valid UTF-8 text without NUL bytes"),
             error.InvalidDrop => self.setNotice("Drop requires valid nonempty text or local file URLs"),
             error.StaleDrag, error.StaleDrop => self.setNotice("Drop is no longer available"),
-            error.ReadLimit, error.ReadBudget, error.InputQueueFull => self.setNotice("Clipboard transfer is busy"),
-            error.TextLimit => self.setNotice("Paste exceeds the field capacity"),
+            error.ReadLimit, error.ReadBudget, error.InputQueueFull, error.InputBackpressured, error.SourceBudget, error.SourceLimit => self.setNotice("Clipboard transfer is busy"),
+            error.CopyLimit => self.setNotice("Selection exceeds copy capacity"),
+            error.NoSelection => self.setNotice("No text selected"),
+            error.StaleSelection, error.SelectionContextChanged, error.SelectionEvicted => self.setNotice("Selection is no longer available"),
+            error.TextLimit => self.setNotice("Clipboard text exceeds capacity"),
             error.InvalidText => self.setNotice("Paste is not valid for this field"),
             else => self.report(failure),
         }
@@ -836,9 +839,10 @@ pub const App = struct {
             },
             .paste_clipboard => self.beginClipboardPaste(),
             .copy_selection => {
-                const bytes = try (try self.pane().requireOwner()).copySelection(allocator, selection_clipboard.copy_limit);
+                const owner = self.pane().requireOwner() catch |failure| return self.reportClipboardTransfer(failure);
+                const bytes = owner.copySelection(allocator, @import("selection.zig").copy_limit) catch |failure| return self.reportClipboardTransfer(failure);
                 defer allocator.free(bytes);
-                try self.copyClipboard(bytes);
+                self.copyClipboard(bytes) catch |failure| self.reportClipboardTransfer(failure);
             },
             .toggle_find => try fields.toggleFind(self),
             else => return error.ActionUnavailable,
@@ -972,14 +976,14 @@ pub const App = struct {
         if (!self.focused or self.overlay() or clipboard_ui.prompt(self) != null or self.pane() != p) return;
         const trigger = self.clipboard_trigger orelse return error.NoClipboardTrigger;
         const owner = try p.requireOwner();
-        const bytes = owner.copySelectionAt(allocator, selection_clipboard.copy_limit, p.selection_serial) catch |failure| switch (failure) {
+        const bytes = owner.copySelectionAt(allocator, @import("selection.zig").copy_limit, p.selection_serial) catch |failure| switch (failure) {
             error.NoSelection => return,
-            else => return failure,
+            else => return self.reportClipboardTransfer(failure),
         };
         defer allocator.free(bytes);
         if (bytes.len == 0) return;
         self.clipboardSuperseded(.primary);
-        try primary.publish(trigger, bytes);
+        primary.publish(trigger, bytes) catch |failure| self.reportClipboardTransfer(failure);
     }
 
     // A mode-5522 paste sends metadata only. The provider is never opened
@@ -2803,7 +2807,11 @@ test "clipboard transfer refusals use the bounded window notice" {
         .{ error.InvalidDrop, "Drop requires valid nonempty text or local file URLs" },
         .{ error.StaleDrop, "Drop is no longer available" },
         .{ error.InputQueueFull, "Clipboard transfer is busy" },
-        .{ error.TextLimit, "Paste exceeds the field capacity" },
+        .{ error.SourceBudget, "Clipboard transfer is busy" },
+        .{ error.CopyLimit, "Selection exceeds copy capacity" },
+        .{ error.NoSelection, "No text selected" },
+        .{ error.SelectionEvicted, "Selection is no longer available" },
+        .{ error.TextLimit, "Clipboard text exceeds capacity" },
         .{ error.InvalidText, "Paste is not valid for this field" },
     };
     app.now = 17 * ms;

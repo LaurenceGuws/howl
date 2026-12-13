@@ -467,7 +467,12 @@ releases its own slot. A timed-out reader can still drain bytes already in its p
 Howl skips synchronous warnings for these outcomes so a full stderr cannot hold up
 other transfers when a reader goes away.
 
-Local text copy still caps each offer at 1 MiB. Focused period-only
+Local terminal selection copy admits up to 64 MiB of UTF-8 on either
+selection, independently of the 1 MiB queued-input budget and 65524-byte
+standalone paste limit. Canonical extraction counts first and allocates
+exactly the selected bytes, then Wattle captures one immutable source.
+Expected extraction and source-budget refusals use the bounded notice.
+Focused period-only
 queries copy MIME names from the requested selection without fetching
 payloads. Oversized inventories return EBUSY without granting authority.
 A focused terminal can request up to 256 distinct formats from either
