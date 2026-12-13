@@ -12852,6 +12852,18 @@ specifications:
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty write abort reply pressure and allocation failure preserve ordered recovery
         relation: protocol-family
+      - file: howl-vt/src/terminal.zig
+        test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker never restarts an approved write after blocked allocation refusal
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker reset cannot reopen a write start behind reply pressure
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker preserves a single provider outcome across focus expiry and retirement orders
+        relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
@@ -13131,6 +13143,12 @@ specifications:
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty write abort reply pressure and allocation failure preserve ordered recovery
         relation: protocol-family
+      - file: howl-vt/src/terminal.zig
+        test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker never restarts an approved write after blocked allocation refusal
+        relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
         relation: protocol-family
@@ -13236,6 +13254,12 @@ specifications:
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty write aborts incomplete groups alias conflicts and cancelled or overflowed packets
+        relation: protocol-family
+      - file: howl-vt/src/terminal.zig
+        test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker preserves a single provider outcome across focus expiry and retirement orders
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
@@ -13517,6 +13541,15 @@ specifications:
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty write abort reply pressure and allocation failure preserve ordered recovery
+        relation: protocol-family
+      - file: howl-vt/src/terminal.zig
+        test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker never restarts an approved write after blocked allocation refusal
+        relation: protocol-family
+      - file: howl-app/src/clipboard_broker.zig
+        test: clipboard broker preserves a single provider outcome across focus expiry and retirement orders
         relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: clipboard broker moves one complete offer and retries acknowledgement without replaying publication
@@ -42914,6 +42947,9 @@ reconciliation:
     - file: howl-vt/src/clipboard.zig
       test: Kitty primary continuations reject duplicate and invalid locations
       relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
+      relation: protocol-family
     verified_subset: Caller-selected primary/clipboard start, forward aliases share exact bytes, split binary Base64, exact
       final acceptance and DONE retry, malformed/incomplete/alias/cancellation/overflow abort, stale suppression, actual64MiB
       direct owner acceptance and plus-one rejection,256-name capacity, allocation and reply-pressure error recovery, reset
@@ -42925,6 +42961,10 @@ reconciliation:
       against the start. Duplicate, conflicting and empty locations fail, as does in-packet data after padding.
       Native owner service retains a failed second data packet before the final packet, blocks resize,
       and resumes with exact zero-byte progress. Both staged bytes move once before the routed DONE.
+      A maximum primary route exercises every failure before and after the move and DONE after transfer.
+      One byte short of admission, failed growth at exact fit, retry, RIS and direct reset preserve
+      the required queue contents, successor and immutable alias identity. A separate ReleaseSafe
+      sweep covered every primary id length for this packet shape.
     boundary: Synthetic decoded owner proof, current move before provider outcome under kitty-clipboard-host-write-broker;
       actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. C ABI
       delegates to the same owner. The direct capacity tests cover decoded ownership. Private end-to-end 64 MiB
@@ -42953,7 +42993,9 @@ reconciliation:
       background requests, unavailable selections and an occupied slot. Stored and app-supplied passwords grant no authority.
       Allow 30 seconds for the prompt and another 30 seconds after approval. Losing focus before provider
       admission revokes pending work. Worker services exact VT head,
-      cancels staging or retains routed error under pressure, moves data without copying into prepared broker slot. Main-side
+      cancels staging or retains routed error under pressure, moves data without copying into prepared broker slot.
+      A failed writer allocation fixes EIO before reply admission. Reset revokes any unconsumed write start
+      selected by the broker and retains its first refusal or EPERM until the exact head can retire. Main-side
       takePublication transfers ownership once and is provider admission boundary; recordOutcome fixes result once, retry
       only serializes status. Revocation before take frees staging/prepared data; after provider admission cannot undo/falsify
       effect. Worker observes reset epoch and retires old result; retireOwner after stop preserves in-flight slot until
@@ -43007,17 +43049,34 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: primary write and alias publication cannot borrow ordinary consent
       relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard broker never restarts an approved write after blocked allocation refusal
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard broker reset cannot reopen a write start behind reply pressure
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: clipboard broker preserves a single provider outcome across focus expiry and retirement orders
+      relation: protocol-family
     verified_subset: Single-use prepared ownership move before DONE; synthetic binary/alias identity; exact recorded outcome
       with full reply queue and retry; focus, missing primary manager, background and busy refusals; stale consent, denial, prompt and prepared
       expiry; reset service and retired provider result; selected consequence drain preserves OSC52 and idle waiting; malformed
       replacement retires grant. Primary write, alias, outcome and approval tickets reject ordinary substitution.
+      Owner and route allocation failures retain EIO through reply allocation failure, saturation and reset.
+      Pending, approved and denied starts cannot prompt again after reset. All 24 orders of focus loss,
+      expiry, completion and one of supersession, reset or owner retirement preserve a single DONE or EIO
+      outcome or suppress delivery to a retired owner. A separate 4096-case threaded synthetic provider
+      run covered completion against blocked admission, reset and retirement.
     boundary: Selected synthetic broker and real worker/main scheduling under kitty-clipboard-selected-host-lifecycle; native
       local provider under kitty-clipboard-native-local-submission. Shared slot limits staging, not total provider-owned
       clipboard bytes. Complete cross-thread stress remains open. Reusable write permission is intentionally excluded;
       caller-side C transaction helpers are assessed separately.
       Inventory and approved payload reads have separate assessments.
-    not_full_because: The synthetic broker tests cover selected event orders. Concurrent focus loss,
-      expiry, owner retirement and provider completion under reply pressure lack complete schedule coverage.
+    not_full_because: Ordered post-admission checks and sampled threaded races do not exhaust pre-admission
+      contention across multiple panes, concurrent selection changes or all provider failure schedules.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

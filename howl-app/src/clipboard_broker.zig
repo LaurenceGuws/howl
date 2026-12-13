@@ -235,7 +235,8 @@ const Phase = union(enum) {
     prepared: struct { end: u64, data: Terminal.KittyWriteData },
     publishing: u64,
     outcome: struct { end: u64, status: Terminal.KittyWriteStatus },
-    revoked: bool, // true if VT has admitted a writer
+    rejected: Terminal.KittyWriteFailure, // start still at the head
+    revoked, // VT has admitted a writer
     inventory_pending,
     inventory_fetching: bool, // true if revoked during provider call
     inventory_ready: InventoryResult,
@@ -348,16 +349,16 @@ pub const Broker = struct {
     fn revoke(slot: *Slot) void {
         eraseSnapshot(slot);
         switch (slot.phase) {
-            .pending, .approved => slot.phase = if (slot.read_count != 0) .read_denied else .{ .revoked = false },
+            .pending, .approved => slot.phase = if (slot.read_count != 0) .read_denied else .{ .rejected = .EPERM },
             .read_authorized, .receiving, .read_ready => slot.phase = .read_denied,
-            .staging => slot.phase = .{ .revoked = true },
+            .staging => slot.phase = .revoked,
             .prepared => |*prepared| {
                 prepared.data.deinit();
-                slot.phase = .{ .revoked = true };
+                slot.phase = .revoked;
             },
             // Provider admission is the irreversible boundary. A later
             // focus change cannot pretend an already published offer failed.
-            .publishing, .outcome, .revoked => {},
+            .publishing, .outcome, .rejected, .revoked => {},
             .inventory_pending, .inventory_ready => slot.phase = .read_denied,
             .inventory_fetching => slot.phase.inventory_fetching = true,
             .read_denied => {},
@@ -720,22 +721,19 @@ pub const Broker = struct {
         if (self.slot) |*slot| {
             if (slot.ticket.owner == owner and !slot.retired) {
                 if (slot.ticket.epoch != epoch) {
-                    const reading = slot.read_count != 0 or switch (slot.phase) {
-                        .inventory_pending, .inventory_fetching, .inventory_ready, .read_denied => true,
-                        else => false,
-                    };
-                    // RIS retains unstarted raw consequences. Do not turn
-                    // the old read request into a fresh permission
-                    // just because its raw FIFO head survived the reset.
-                    if (reading) {
-                        // Permission ends even when the denial itself must wait.
-                        revoke(slot);
-                        if (terminal.consequenceHead()) |head| {
-                            if (head.id() == slot.ticket.start) {
+                    // RIS retains unstarted heads. Revoke permission and
+                    // finish the original refusal even if admission blocks
+                    // again. Never prompt twice for this same occurrence.
+                    if (terminal.consequenceHead()) |head| {
+                        if (head.id() == slot.ticket.start) {
+                            revoke(slot);
+                            if (slot.phase == .rejected) {
+                                try terminal.rejectKittyClipboardWrite(head.id(), slot.phase.rejected);
+                            } else {
                                 try terminal.replyKittyClipboardRead(head.id(), .denied);
-                                self.retire(slot);
-                                return .progressed;
                             }
+                            self.retire(slot);
+                            return .progressed;
                         }
                     }
                     self.retire(slot);
@@ -748,13 +746,14 @@ pub const Broker = struct {
         if (self.slot) |*slot| {
             if (slot.ticket.owner == owner and !slot.retired) {
                 switch (slot.phase) {
-                    .revoked => |started| {
-                        if (started) {
-                            const aborted = try terminal.abortKittyClipboardWrite(.EPERM);
-                            std.debug.assert(aborted);
-                        } else {
-                            try terminal.rejectKittyClipboardWrite(slot.ticket.start, .EPERM);
-                        }
+                    .revoked => {
+                        const aborted = try terminal.abortKittyClipboardWrite(.EPERM);
+                        std.debug.assert(aborted);
+                        self.clear();
+                        return .progressed;
+                    },
+                    .rejected => |failure| {
+                        try terminal.rejectKittyClipboardWrite(slot.ticket.start, failure);
                         self.clear();
                         return .progressed;
                     },
@@ -762,6 +761,8 @@ pub const Broker = struct {
                     .approved => {
                         terminal.beginKittyClipboardWrite(slot.ticket.start, slot.ticket.location) catch |failure| switch (failure) {
                             error.OutOfMemory => {
+                                // A blocked EIO must never retry the approved allocation.
+                                slot.phase = .{ .rejected = .EIO };
                                 try terminal.rejectKittyClipboardWrite(slot.ticket.start, .EIO);
                                 self.clear();
                                 return .progressed;
@@ -986,6 +987,83 @@ test "clipboard broker moves one complete offer and retries acknowledgement with
     try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, 4));
 }
 
+test "clipboard broker never restarts an approved write after blocked allocation refusal" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const Block = enum { allocation, full, full_reset };
+    for (0..2) |offset| for (std.enums.values(Block)) |block| {
+        const full = block != .allocation;
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
+        try feed(&terminal, start_packet ++ data_packet ++ end_packet ++ start_packet);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 0));
+        const ticket = broker.prompt(0).?.ticket;
+        try std.testing.expect(broker.decide(ticket, .once, 0));
+        if (full) while (terminal.replyBytes().len < 65536) {
+            try std.testing.expect(!(try terminal.feed("\x1b[5n")).titleChanged());
+        };
+        // Fail either the owner or its route. The refusal itself also blocks.
+        failing.fail_index = failing.alloc_index + offset;
+        failing.resize_fail_index = failing.resize_index;
+        const blocked = if (full) error.ReplyLimit else error.OutOfMemory;
+        try std.testing.expectError(blocked, broker.service(&terminal, 1));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(ticket.start, terminal.consequenceHead().?.id());
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (full) {
+            if (block == .full_reset) terminal.hardReset();
+            try std.testing.expectError(error.ReplyLimit, broker.service(&terminal, 2));
+            try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        }
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EIO:id=route\x1b\\", terminal.replyBytes());
+        for (0..2) |_| {
+            try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, 3));
+            try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
+        }
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 4));
+        try std.testing.expect(broker.prompt(4).?.ticket.start != ticket.start);
+        try std.testing.expect(!broker.decide(ticket, .once, 4));
+    };
+}
+
+test "clipboard broker reset cannot reopen a write start behind reply pressure" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    for ([_]?Decision{ null, .once, .deny }) |decision| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
+        try feed(&terminal, start_packet ++ start_packet);
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 0));
+        const ticket = broker.prompt(0).?.ticket;
+        if (decision) |value| try std.testing.expect(broker.decide(ticket, value, 0));
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        if (decision == .deny) try std.testing.expectError(error.OutOfMemory, broker.service(&terminal, 1));
+        terminal.hardReset();
+        try std.testing.expectError(error.OutOfMemory, broker.service(&terminal, 2));
+        try std.testing.expect(broker.prompt(2) == null);
+        try std.testing.expectEqual(ticket.start, terminal.consequenceHead().?.id());
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EPERM:id=route\x1b\\", terminal.replyBytes());
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 4));
+        const next = broker.prompt(4).?.ticket;
+        try std.testing.expect(next.start != ticket.start and next.epoch != ticket.epoch);
+        try std.testing.expect(!broker.decide(ticket, .once, 4));
+    }
+}
+
 test "clipboard broker denies background and unsupported primary writes and never reuses revoked consent" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -1061,6 +1139,79 @@ test "clipboard broker expires pending and prepared writes before provider admis
     try std.testing.expect(broker.deadline() == null);
     try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardWrite(terminal.consequenceHead().?.id()));
     try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
+}
+
+test "clipboard broker preserves a single provider outcome across focus expiry and retirement orders" {
+    const Event = enum { focus_loss, expiry, completion, retire };
+    const Finish = enum { retry, reset, stop };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    for ([_]Terminal.KittyWriteStatus{ .DONE, .EIO }) |status| for ([_]Finish{ .retry, .reset, .stop }) |finish| for (0..24) |order| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        const ticket = try prepare(&broker, &terminal, 1);
+        var offer = broker.takePublication(ticket, 2).?;
+        defer offer.data.deinit();
+        const original = offer.data.view().get("text/plain").?.ptr;
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        var now: u64 = 2;
+        var retired = false;
+        var completed = false;
+        // Select one of 4, then 3, then 2 remaining events in each order.
+        var pending = [_]Event{ .focus_loss, .expiry, .completion, .retire };
+        var code = order;
+        for (0..pending.len) |i| {
+            const count = pending.len - i;
+            const index = code % count;
+            code /= count;
+            const event = pending[index];
+            pending[index] = pending[count - 1];
+            switch (event) {
+                .focus_loss => broker.setFocus(null, now),
+                .expiry => now = 1 + deadline_ns,
+                .completion => {
+                    try std.testing.expect(broker.recordOutcome(offer.completion, status));
+                    try std.testing.expect(!broker.recordOutcome(offer.completion, .EINVAL));
+                    completed = true;
+                },
+                .retire => switch (finish) {
+                    .retry => try std.testing.expect(broker.supersede(.clipboard)),
+                    .reset => {
+                        terminal.hardReset();
+                        retired = true;
+                    },
+                    .stop => {
+                        broker.retireOwner(ticket.owner);
+                        retired = true;
+                    },
+                },
+            }
+            try std.testing.expect(broker.takePublication(ticket, now) == null);
+            if (!retired) {
+                if (completed) {
+                    try std.testing.expectError(error.OutOfMemory, broker.service(&terminal, now));
+                } else try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, now));
+            } else if (finish == .reset) try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, now));
+            try std.testing.expectEqual(retired and completed, broker.slot == null);
+            try std.testing.expectEqualStrings("", terminal.replyBytes());
+            try std.testing.expectEqual(offer.completion.end, terminal.consequenceHead().?.id());
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (!retired) {
+            try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, now));
+            const expected = if (status == .DONE) "\x1b]5522;type=write:status=DONE:id=route\x1b\\" else "\x1b]5522;type=write:status=EIO:id=route\x1b\\";
+            try std.testing.expectEqualStrings(expected, terminal.replyBytes());
+            try std.testing.expect(terminal.consequenceHead() == null);
+        }
+        try std.testing.expect(broker.slot == null);
+        try std.testing.expectEqual(original, offer.data.view().get("text/html").?.ptr);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, offer.data.view().get("text/html").?);
+    };
 }
 
 test "clipboard broker reset and retired provider outcomes cannot authorize a successor" {

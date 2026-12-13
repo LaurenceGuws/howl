@@ -10615,6 +10615,91 @@ test "terminal retains every bounded bell and remains reusable" {
     try std.testing.expectEqual(@as(u21, 'y'), vt.semanticView(0).cellAt(0, 1));
 }
 
+test "Kitty write outcomes preserve alias ownership and final head through pressure and reset" {
+    const start = "type=write:loc=primary:id=";
+    const route: [8192 - start.len]u8 = @splat('R');
+    const end = "type=wdata:loc=primary";
+    const next = "type=write:id=next";
+    const packets = "\x1b]5522;" ++ start ++ route ++ "\x07" ++
+        "\x1b]5522;type=walias:mime=YQ==;Yg==\x07" ++
+        "\x1b]5522;type=wdata:mime=YQ==;AA==\x07" ++
+        "\x1b]5522;type=wdata:mime=YQ==;Af8=\x07" ++
+        "\x1b]5522;" ++ end ++ "\x07\x1b]5522;" ++ next ++ "\x07";
+    const padding: [replies.max_bytes]u8 = @splat('p');
+    const Action = enum { retry, ris, reset };
+    for (std.enums.values(Terminal.KittyWriteStatus)) |status| for ([_]bool{ false, true }) |transfer| for ([_]Action{ .retry, .ris, .reset }) |action| {
+        if (!transfer and status == .DONE) continue;
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 2, 8);
+        defer terminal.deinit();
+        try std.testing.expect((try terminal.feed(packets)).stateChanged());
+        try terminal.beginKittyClipboardWrite(1, .primary);
+        for (2..5) |id| try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(id));
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.ready, try terminal.stageKittyClipboardWrite(5));
+        try std.testing.expectError(error.InvalidClipboardResponse, terminal.acknowledgeKittyClipboardWrite(5, .DONE));
+        const original = (try terminal.inspectKittyClipboardWriteData(5)).get("a").?.ptr;
+        var moved = if (transfer) try terminal.takeKittyClipboardWrite(5) else null;
+        defer if (moved) |*data| data.deinit();
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "\x1b]5522;type=write:status={s}:id={s}\x1b\\", .{ @tagName(status), &route });
+        defer std.testing.allocator.free(expected);
+        const prefix = padding[0 .. replies.max_bytes - expected.len + 1];
+        try terminal.reply_buffer.append(prefix);
+        try terminal.reply_buffer.bytes_storage.shrinkToLen(failing.allocator());
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        for ([_]Terminal.KittyReadReplyError{ error.ReplyLimit, error.OutOfMemory }) |failure| {
+            const before = terminal.semanticSequence();
+            const content = terminal.contentSequence();
+            const retained = if (failure == error.ReplyLimit) prefix else prefix[1..];
+            try std.testing.expectError(error.StaleClipboardRequest, terminal.acknowledgeKittyClipboardWrite(6, status));
+            try std.testing.expectError(error.ReplyRequired, terminal.consumeConsequence(5));
+            try std.testing.expectError(error.InvalidClipboardResponse, terminal.declineKittyClipboard(5));
+            try std.testing.expectError(failure, terminal.acknowledgeKittyClipboardWrite(5, status));
+            try std.testing.expectEqual(failure == error.OutOfMemory, failing.has_induced_failure);
+            try std.testing.expectEqual(before, terminal.semanticSequence());
+            try std.testing.expectEqual(content, terminal.contentSequence());
+            try std.testing.expectEqualStrings(retained, terminal.replyBytes());
+            try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+            try std.testing.expectEqualStrings(end, terminal.consequenceHead().?.clipboard.payload);
+            if (transfer) {
+                try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardWrite(5));
+                try std.testing.expectError(error.InvalidClipboardResponse, terminal.inspectKittyClipboardWriteData(5));
+            } else try std.testing.expectError(error.InvalidClipboardResponse, terminal.acknowledgeKittyClipboardWrite(5, .DONE));
+            const view = if (moved) |*data| data.view() else try terminal.inspectKittyClipboardWriteData(5);
+            try std.testing.expectEqual(original, view.get("a").?.ptr);
+            try std.testing.expectEqual(original, view.get("b").?.ptr);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 1, 255 }, view.get("b").?);
+            if (action == .ris or (action == .reset and failure == error.OutOfMemory)) {
+                if (action == .ris) {
+                    try std.testing.expect((try terminal.feed("\x1bc")).stateChanged());
+                } else terminal.hardReset();
+                try std.testing.expectError(error.InvalidClipboardResponse, terminal.acknowledgeKittyClipboardWrite(5, status));
+                try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardWrite(5));
+                try std.testing.expectEqual(Terminal.KittyWriteProgress.ignored, try terminal.stageKittyClipboardWrite(5));
+                try std.testing.expectEqualStrings(retained, terminal.replyBytes());
+                break;
+            }
+            if (failure == error.ReplyLimit) try terminal.consumeReplyBytes(1);
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (action == .retry) {
+            try terminal.acknowledgeKittyClipboardWrite(5, status);
+            try std.testing.expectEqual(replies.max_bytes, terminal.replyBytes().len);
+            try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes()[0 .. prefix.len - 1]);
+            try std.testing.expectEqualStrings(expected, terminal.replyBytes()[prefix.len - 1 ..]);
+        }
+        try std.testing.expectError(error.StaleClipboardRequest, terminal.acknowledgeKittyClipboardWrite(5, status));
+        try std.testing.expectEqual(@as(u16, 1), terminal.consequenceCount());
+        try std.testing.expectEqualStrings(next, terminal.consequenceHead().?.clipboard.payload);
+        try terminal.beginKittyClipboardWrite(6, .clipboard);
+        if (moved) |*data| {
+            try std.testing.expectEqual(original, data.view().get("b").?.ptr);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 1, 255 }, data.view().get("a").?);
+        }
+    };
+}
+
 test "Kitty incremental read preserves every MIME cursor across reply pressure allocation failure and reset" {
     const a = std.testing.allocator;
     const start = "type=read:loc=primary:id=";
