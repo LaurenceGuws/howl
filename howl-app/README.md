@@ -439,7 +439,10 @@ selection/focus and local destination identity; new edits or input-owner
 retirement cancel a pending paste. Field copy/cut/paste shares checked
 editor policy; terminal paste uses canonical VT framing. Non-text,
 malformed UTF-8, embedded NUL and excess bytes refuse without partial
-delivery. The Kitty clipboard broker owns consent requests. Wattle arms a successfully submitted
+delivery. Expected failures during an admitted ordinary paste (selection
+replacement, timeout, payload or MIME inventory limits and invalid text)
+use a bounded visible notice without synchronous stderr output. The Kitty
+clipboard broker owns consent requests. Wattle arms a successfully submitted
 prompt after its frame callback and earlier input drain. A matching
 fresh press/release authorizes only that broker ticket; publication uses
 the release's exact one-use selection authority, retired on newer input,

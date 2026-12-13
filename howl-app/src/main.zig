@@ -1038,7 +1038,16 @@ pub const App = struct {
                 if (!channel.readingDrop()) {
                     const destination = self.clipboardDestination();
                     const completed = channel.readTurn(destination, self.now) catch |failure| blk: {
-                        self.report(failure);
+                        // A provider can end a paste while stderr is full.
+                        // Keep expected refusals on the window's notice path.
+                        switch (failure) {
+                            error.ClipboardSuperseded => self.setNotice("Paste cancelled because the selection changed"),
+                            error.Timeout => self.setNotice("Paste timed out"),
+                            error.LimitExceeded => self.setNotice("Text is too large to paste"),
+                            error.MimeLimit => self.setNotice("Clipboard offers too many or oversized formats"),
+                            error.InvalidClipboardText => self.setNotice("Paste requires valid UTF-8 text without NUL bytes"),
+                            else => self.report(failure),
+                        }
                         break :blk null;
                     };
                     if (completed) |value| {
