@@ -43612,7 +43612,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Focused Wattle host reading an approved list from one clipboard or primary offer
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:replyKittyClipboardPayload
     - howl-vt/src/terminal.zig:takeKittyClipboardStream
@@ -43751,12 +43751,27 @@ reconciliation:
       Child exit while admission was blocked and simultaneous selection replacement freed authority for a
       successor tab to read the new offer. Both exited PID anchors were reaped on pane destruction without
       disturbing the successor. All twelve final cases passed; neither provider was asked to replay a fetch.
-    boundary: Private KWin and synthetic payloads. No persistent grant or external delivery acknowledgement.
-      The shared capacity counts mapped payload bytes, not other app or provider memory.
-    not_full_because: Qualify actual atomic payload reply allocation failure at the selected host with a named timed approval,
-      including recovery versus selected-offer revocation before commitment. Verify exact batch charge and absence of
-      reusable authority until successful admission. The existing maximum-route detached and deterministic pressure
-      tests remain authoritative for their separate boundaries. Paste gestures are assessed separately.
+      The remaining atomic allocation boundary is qualified in a disposable archived-source compute build with
+      the pinned Wattle provider unchanged. Independent Wayland sources deliver 8193 and 17 binary bytes in two
+      ordered MIME pipes. Real timed pointer consent and the same named request are used on both selections.
+      A real FailingAllocator admits the opening frame internally with 128 bytes of capacity but fails the first
+      DATA reservation, forcing canonical atomic rollback. Each failed attempt preserves the original prefix,
+      head and semantic/content revisions. Ten faulted live requests exercise initial recovery, reuse across
+      opposite replacement, reuse revoked by selected replacement, initial selected revocation and actual
+      30-second expiry on each selection. All 625 actual allocation failures retain exactly 65536 mapped bytes
+      for the complete 8210-byte batch, without a reusable grant. Recovery commits the exact original four DATA
+      packets and DONE before the later DSR; four timed commitments preserve the original origin and deadline.
+      All six revoked or expired reads emit only EPERM before DSR and retire the charge. Identical successor
+      requests require fresh consent; four once approvals recover the new bytes and two expiry successors are
+      denied without fetching. All fourteen complete batches account for exactly 28 provider callbacks, no
+      unintended refetch, and the original 46-descriptor/pipe baseline. All charges retire to zero. No production
+      change. The prior deterministic capacity and detached-stream proofs remain independent admission boundaries.
+    boundary: FULL applies to the selected focused Wattle payload read policy and its canonical VT/PTY composition
+      on the admitted host, including exact read permissions, bounded provider and batch ownership, atomic or
+      detached reply commitment, timed grant lifetime and revocation, and ordered worker retirement. The shared
+      capacity counts mapped payload bytes, not other application or provider memory. Private KWin and synthetic
+      payloads qualify the live paths; no persistent grant, external delivery acknowledgement, unselected backend
+      or paste-event credential policy is claimed.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
