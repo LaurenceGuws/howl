@@ -14089,3 +14089,129 @@ test "Kitty atomic inventory rolls back at each frame admission failure" {
         }
     }
 }
+
+test "Kitty continuation allocation failures discard staging and retain the first routed error" {
+    const a = std.testing.allocator;
+    const data_a = "\x1b]5522;type=wdata:mime=YQ==;AAH/\x07";
+    const alias_a = "\x1b]5522;type=walias:mime=YQ==;YiBj\x07";
+    const full_entries = "\x1b]5522;type=walias:mime=YQ==;YiBjIGQgZSBmIGcgaA==\x07";
+    const end = "\x1b]5522;type=wdata\x07";
+    const successor = "\x1b]5522;type=write:id=fresh\x07";
+    const denied = "\x1b]5522;type=write:status=EIO:id=ab+\x1b\\";
+    const padding: [replies.max_bytes]u8 = @splat('p');
+    const prefix = padding[0 .. replies.max_bytes - denied.len + 1];
+    // Deny remap as well as allocation so every growth site has an
+    // observable, countable allocation fallback. Prior packets are real
+    // staged data, not fabricated writer state.
+    const cases = [_]struct { prior: []const u8, packet: []const u8, allocations: usize }{
+        .{ .prior = "", .packet = data_a, .allocations = 3 },
+        .{ .prior = "", .packet = alias_a, .allocations = 4 },
+        .{ .prior = full_entries ++ data_a, .packet = "\x1b]5522;type=walias:mime=aQ==;aiBr\x07", .allocations = 4 },
+        .{ .prior = data_a, .packet = data_a, .allocations = 1 },
+        .{ .prior = alias_a ++ data_a, .packet = "\x1b]5522;type=wdata:mime=ZA==;AAH/\x07", .allocations = 2 },
+    };
+    for (std.enums.values(Terminal.KittyLocation)) |location| for (cases) |case| for (0..case.allocations + 1) |offset| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        const start = if (location == .primary) "\x1b]5522;type=write:loc=primary:id=a/b+\x07" else "\x1b]5522;type=write:id=a/b+\x07";
+        try std.testing.expect((try terminal.feed(start)).stateChanged());
+        try terminal.beginKittyClipboardWrite(terminal.consequenceHead().?.id(), location);
+        if (case.prior.len != 0) {
+            try std.testing.expect((try terminal.feed(case.prior)).stateChanged());
+            while (terminal.consequenceHead()) |head|
+                try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(head.id()));
+        }
+        try std.testing.expect((try terminal.feed(case.packet)).stateChanged());
+        try std.testing.expect((try terminal.feed(end ++ successor)).stateChanged());
+        const head = terminal.consequenceHead().?.id();
+        const raw = try a.dupe(u8, terminal.consequenceHead().?.clipboard.payload);
+        defer a.free(raw);
+        try terminal.reply_buffer.append(prefix);
+        try terminal.reply_buffer.bytes_storage.shrinkToLen(failing.allocator());
+        const before = terminal.semanticSequence();
+        const content = terminal.contentSequence();
+        const alloc_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        failing.fail_index = alloc_index + offset;
+        if (offset == case.allocations) {
+            // The positive control pins the complete set of allocation sites.
+            try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(head));
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(alloc_index + case.allocations, failing.alloc_index);
+            try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+            try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+            continue;
+        }
+        try std.testing.expectError(error.ReplyLimit, terminal.stageKittyClipboardWrite(head));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(alloc_index + offset, failing.alloc_index);
+        const writer = terminal.kitty_write.?;
+        try std.testing.expectEqual(Terminal.KittyWriteStatus.EIO, writer.failure.?);
+        try std.testing.expectEqualStrings("a/b+", writer.route);
+        try std.testing.expectEqual(location, writer.contents.location);
+        try std.testing.expectEqual(@as(usize, 0), writer.contents.entries.capacity);
+        try std.testing.expectEqual(@as(usize, 0), writer.contents.bytes.capacity);
+        try std.testing.expect(writer.current == null and writer.tail_len == 0 and !writer.ready and !writer.transferred);
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqual(content, terminal.contentSequence());
+        try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+        try std.testing.expectEqual(head, terminal.consequenceHead().?.id());
+        try std.testing.expectEqualStrings(raw, terminal.consequenceHead().?.clipboard.payload);
+        try std.testing.expectEqual(@as(u16, 3), terminal.consequenceCount());
+        try std.testing.expectError(error.ReplyRequired, terminal.consumeConsequence(head));
+        try std.testing.expectError(error.InvalidClipboardResponse, terminal.takeKittyClipboardWrite(head));
+
+        try terminal.consumeReplyBytes(1);
+        const drained = terminal.semanticSequence();
+        const drained_content = terminal.contentSequence();
+        try std.testing.expectError(error.OutOfMemory, terminal.stageKittyClipboardWrite(head));
+        try std.testing.expectError(error.OutOfMemory, terminal.abortKittyClipboardWrite(.EPERM));
+        try std.testing.expectEqual(Terminal.KittyWriteStatus.EIO, writer.failure.?);
+        try std.testing.expectEqual(drained, terminal.semanticSequence());
+        try std.testing.expectEqual(drained_content, terminal.contentSequence());
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes());
+        try std.testing.expectEqual(head, terminal.consequenceHead().?.id());
+        try std.testing.expectEqualStrings(raw, terminal.consequenceHead().?.clipboard.payload);
+        try std.testing.expectEqual(alloc_index + offset, failing.alloc_index);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.aborted, try terminal.stageKittyClipboardWrite(head));
+        try std.testing.expect(terminal.kitty_write == null);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes()[0 .. prefix.len - 1]);
+        try std.testing.expectEqualStrings(denied, terminal.replyBytes()[prefix.len - 1 ..]);
+        try std.testing.expectError(error.StaleClipboardRequest, terminal.stageKittyClipboardWrite(head));
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.ignored, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+        try std.testing.expectEqualStrings("type=write:id=fresh", terminal.consequenceHead().?.clipboard.payload);
+        try terminal.beginKittyClipboardWrite(terminal.consequenceHead().?.id(), .clipboard);
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        try std.testing.expect((try terminal.feed(data_a ++ end)).stateChanged());
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+        const final = terminal.consequenceHead().?.id();
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.ready, try terminal.stageKittyClipboardWrite(final));
+        var moved = try terminal.takeKittyClipboardWrite(final);
+        defer moved.deinit();
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 255 }, moved.view().get("a").?);
+        try std.testing.expectEqual(@as(usize, 1), moved.view().count());
+        try terminal.acknowledgeKittyClipboardWrite(final, .DONE);
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=fresh\x1b\\", terminal.replyBytes());
+        try std.testing.expect(terminal.consequenceHead() == null);
+    };
+}
+
+test "Kitty continuation routing cannot substitute the sanitized start id" {
+    for (std.enums.values(Terminal.KittyLocation)) |location| {
+        var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+        defer terminal.deinit();
+        const start = if (location == .primary) "\x1b]5522;type=write:loc=primary:id=a/b+\x07" else "\x1b]5522;type=write:id=a/b+\x07";
+        try std.testing.expect((try terminal.feed(start)).stateChanged());
+        try terminal.beginKittyClipboardWrite(terminal.consequenceHead().?.id(), location);
+        try std.testing.expect((try terminal.feed("\x1b]5522;type=walias:mime=YQ==:id=a/b+;Yg==\x07\x1b]5522;type=wdata:id=ab+:mime=YQ==;QQ==\x07\x1b]5522;type=wdata\x07")).stateChanged());
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.staged, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.aborted, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EINVAL:id=ab+\x1b\\", terminal.replyBytes());
+        try std.testing.expect(terminal.kitty_write == null);
+        try std.testing.expectEqual(Terminal.KittyWriteProgress.ignored, try terminal.stageKittyClipboardWrite(terminal.consequenceHead().?.id()));
+        try std.testing.expect(terminal.consequenceHead() == null);
+    }
+}

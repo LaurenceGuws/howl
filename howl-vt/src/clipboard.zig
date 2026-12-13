@@ -1051,6 +1051,148 @@ test "Kitty primary continuations reject duplicate and invalid locations" {
     try std.testing.expect(!writer.ready and writer.contents.entries.items.len == 0);
 }
 
+test "Kitty continuation grammar binds every ordered field subset to its original raw route and selection" {
+    const Variant = enum { exact, empty_id, filtered_id, wrong_id, empty_loc, wrong_loc, empty_mime, invalid_mime, duplicate, unknown, missing_equals, bad_type };
+    var combinations: usize = 1;
+    for (1..5) |count| {
+        combinations *= 4;
+        for (0..combinations) |word| {
+            var remaining = word;
+            var order: [4]u2 = undefined;
+            var seen: u8 = 0;
+            for (order[0..count]) |*field| {
+                field.* = @intCast(remaining % 4);
+                remaining /= 4;
+                seen |= @as(u8, 1) << field.*;
+            }
+            if (@popCount(seen) != count) continue;
+            for (std.enums.values(KittyLocation)) |location| for ([_][]const u8{ "", "a/b+" }) |route| for ([_]bool{ false, true }) |alias| for (std.enums.values(Variant)) |variant| {
+                if ((variant == .empty_id or variant == .filtered_id or variant == .wrong_id) and seen & 4 == 0) continue;
+                if ((variant == .empty_loc or variant == .wrong_loc) and seen & 8 == 0) continue;
+                if ((variant == .empty_mime or variant == .invalid_mime) and seen & 2 == 0) continue;
+                if (variant == .bad_type and seen & 1 == 0) continue;
+                const continuation_id = switch (variant) {
+                    .empty_id => "",
+                    .filtered_id => if (route.len == 0) "" else "ab+",
+                    .wrong_id => "other",
+                    else => route,
+                };
+                const values = [_][]const u8{
+                    if (variant == .bad_type) "read" else if (alias) "walias" else "wdata",
+                    if (variant == .empty_mime) "" else if (variant == .invalid_mime) "/w==" else "YQ==",
+                    continuation_id,
+                    if (variant == .empty_loc) "" else if (variant == .wrong_loc) "clipboard" else "primary",
+                };
+                const keys = [_][]const u8{ "type", "mime", "id", "loc" };
+                for ([_][]const u8{ "", ";", ";Yg==" }) |payload| {
+                    var raw: [256]u8 = undefined;
+                    var output = std.Io.Writer.fixed(&raw);
+                    for (order[0..count], 0..) |field, i| {
+                        if (i != 0) try output.writeByte(':');
+                        try output.print("{s}={s}", .{ keys[field], values[field] });
+                    }
+                    switch (variant) {
+                        .duplicate => try output.print(":{s}={s}", .{ keys[order[count - 1]], values[order[count - 1]] }),
+                        .unknown => try output.writeAll(":unknown=x"),
+                        .missing_equals => try output.writeAll(":id"),
+                        else => {},
+                    }
+                    try output.writeAll(payload);
+                    var scratch: KittyReadScratch = undefined;
+                    const parsed = parseWritePacket(output.buffered(), route, location, &scratch);
+                    const data = if (payload.len == 0) "" else payload[1..];
+                    const mime_present = seen & 2 != 0;
+                    const invalid = seen & 1 == 0 or variant == .bad_type or variant == .duplicate or variant == .unknown or variant == .missing_equals or
+                        (seen & 4 != 0 and !std.mem.eql(u8, continuation_id, route)) or
+                        (seen & 8 != 0 and (location != .primary or variant == .empty_loc or variant == .wrong_loc)) or
+                        (mime_present and (variant == .empty_mime or variant == .invalid_mime)) or
+                        (!mime_present and (alias or data.len != 0));
+                    if (invalid) {
+                        try std.testing.expect(parsed == null);
+                    } else {
+                        const packet = parsed.?;
+                        const kind: WritePacketKind = if (!mime_present) .end else if (alias) .alias else .data;
+                        try std.testing.expectEqual(kind, packet.kind);
+                        try std.testing.expectEqualStrings(if (mime_present) "a" else "", packet.mime);
+                        try std.testing.expectEqualStrings(data, packet.data);
+                    }
+                }
+            };
+        }
+    }
+}
+
+test "Kitty continuation name and decoded packet limits preserve direct and alias ownership" {
+    const a = std.testing.allocator;
+    const encoder = std.base64.standard.Encoder;
+    const name: [max_mime_name_bytes + 1]u8 = @splat('x');
+    const payload: [max_read_chunk + 1]u8 = @splat(0xa5);
+    const Field = enum { direct, target, alias };
+    for (std.enums.values(KittyLocation)) |location| {
+        const start = if (location == .primary) "type=write:loc=primary:id=a/b+" else "type=write:id=a/b+";
+        for (std.enums.values(Field)) |field| for ([_]bool{ false, true }) |excess| {
+            const n = name[0 .. max_mime_name_bytes + @as(usize, @intFromBool(excess))];
+            var encoded: [encoder.calcSize(name.len)]u8 = undefined;
+            const token = encoder.encode(&encoded, n);
+            var raw: [consequences.retained_packet_bytes_max]u8 = undefined;
+            const packet = switch (field) {
+                .direct => try std.fmt.bufPrint(&raw, "type=wdata:mime={s};QQ==", .{token}),
+                .target => try std.fmt.bufPrint(&raw, "type=walias:mime={s};Yg==", .{token}),
+                .alias => try std.fmt.bufPrint(&raw, "type=walias:mime=YQ==;{s}", .{token}),
+            };
+            const writer = try KittyWrite.init(a, start, location);
+            defer writer.deinit();
+            if (excess) {
+                try std.testing.expectError(error.InvalidClipboardResponse, writer.stage(packet));
+                writer.fail(.EINVAL);
+                try std.testing.expectEqual(@as(usize, 0), writer.contents.entries.capacity);
+                continue;
+            }
+            try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(packet));
+            if (field != .direct) {
+                // Repeat exactly the alias declaration before and after its
+                // direct target is supplied. Neither repetition owns more bytes.
+                try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(packet));
+                var data: [consequences.retained_packet_bytes_max]u8 = undefined;
+                const direct = try std.fmt.bufPrint(&data, "type=wdata:mime={s};QQ==", .{if (field == .target) token else "YQ=="});
+                try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(direct));
+                try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(packet));
+            }
+            try std.testing.expectEqual(KittyWriteProgress.ready, try writer.stage("type=wdata:id=a/b+"));
+            var moved = writer.take();
+            defer moved.deinit();
+            const view = moved.view();
+            try std.testing.expectEqual(location, view.location);
+            try std.testing.expectEqual(@as(usize, if (field == .direct) 1 else 2), view.count());
+            try std.testing.expectEqualStrings("A", view.bytes);
+            const direct = view.get(n).?;
+            try std.testing.expectEqualStrings("A", direct);
+            if (field != .direct) try std.testing.expectEqual(direct.ptr, view.get(if (field == .target) "b" else "a").?.ptr);
+        };
+        for ([_]bool{ false, true }) |carry| {
+            const writer = try KittyWrite.init(a, start, location);
+            defer writer.deinit();
+            const prefix = "type=wdata:mime=YQ==;";
+            var raw: [prefix.len + encoder.calcSize(payload.len)]u8 = undefined;
+            @memcpy(raw[0..prefix.len], prefix);
+            const full = encoder.encode(raw[prefix.len..], payload[0..max_read_chunk]);
+            try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(raw[0 .. prefix.len + full.len]));
+            try std.testing.expectEqual(max_read_chunk, writer.contents.bytes.items.len);
+            if (carry) try std.testing.expectEqual(KittyWriteProgress.staged, try writer.stage(prefix ++ "p"));
+            const extra = encoder.encode(raw[prefix.len..], &payload);
+            // A retained initial Base64 character contributes to the next
+            // complete group. The decoded limit is still enforced at admission.
+            if (carry) {
+                std.mem.copyForwards(u8, raw[prefix.len..][0 .. extra.len - 1], extra[1..]);
+            }
+            try std.testing.expectError(error.InvalidClipboardResponse, writer.stage(raw[0 .. prefix.len + extra.len - @intFromBool(carry)]));
+            writer.fail(.EINVAL);
+            try std.testing.expectEqual(@as(usize, 0), writer.contents.bytes.capacity);
+            try std.testing.expectEqual(@as(usize, 0), writer.contents.entries.capacity);
+        }
+    }
+}
+
 test "Kitty decoded write accepts the full 64 MiB byte budget without alias duplication" {
     const allocator = std.testing.allocator;
     const writer = try KittyWrite.init(allocator, "type=write:id=large", .clipboard);

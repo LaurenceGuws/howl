@@ -42941,7 +42941,7 @@ reconciliation:
     as_of: '2026-12-13'
     scope: Selected caller-authorized transactional MIME write and bounded decoded ownership
     intent: target
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/clipboard.zig:KittyWrite
     - howl-vt/src/clipboard.zig:KittyWriteData
@@ -42994,6 +42994,18 @@ reconciliation:
     - file: howl-vt/src/terminal.zig
       test: Kitty write outcomes preserve alias ownership and final head through pressure and reset
       relation: protocol-family
+    - file: howl-vt/src/clipboard.zig
+      test: Kitty continuation grammar binds every ordered field subset to its original raw route and selection
+      relation: protocol-family
+    - file: howl-vt/src/clipboard.zig
+      test: Kitty continuation name and decoded packet limits preserve direct and alias ownership
+      relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: Kitty continuation allocation failures discard staging and retain the first routed error
+      relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: Kitty continuation routing cannot substitute the sanitized start id
+      relation: protocol-family
     verified_subset: Caller-selected primary/clipboard start, forward aliases share exact bytes, split binary Base64, exact
       final acceptance and DONE retry, malformed/incomplete/alias/cancellation/overflow abort, stale suppression, actual64MiB
       direct owner acceptance and plus-one rejection,256-name capacity, allocation and reply-pressure error recovery, reset
@@ -43009,14 +43021,24 @@ reconciliation:
       One byte short of admission, failed growth at exact fit, retry, RIS and direct reset preserve
       the required queue contents, successor and immutable alias identity. A separate ReleaseSafe
       sweep covered every primary id length for this packet shape.
-    boundary: Synthetic decoded owner proof, current move before provider outcome under kitty-clipboard-host-write-broker;
-      actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. C ABI
-      delegates to the same owner. The direct capacity tests cover decoded ownership. Private end-to-end 64 MiB
-      exchanges are assessed under kitty-clipboard-native-local-submission.
-    not_full_because: Qualify each continuation allocation site when reserving a forward alias target, adding alias/direct
-      names, growing entry storage and growing decoded bytes. Each failure must discard staging and retain the first EIO
-      through reply pressure. Also close the continuation field-order/default and raw-id mismatch classes across both
-      destinations. Desktop provider permission and paste gestures are separate obligations.
+      A finite continuation grammar matrix checks all 64 ordered nonempty subsets of the four known keys, both
+      locations, absent and slash-containing start routes, data/alias type, empty or absent payload and malformed field
+      classes (15552 classifications). Actual terminal transactions reject substituting a sanitized continuation id
+      for the original raw route on both selections, then ignore the stale final packet. Direct names, forward targets
+      and alias names accept exactly 4096 bytes and reject 4097; identical alias repetition before and after supplying
+      its target preserves one payload and shared addresses. Both selections admit 4096 decoded bytes in one packet
+      and reject 4097, including a carried partial quartet. Five actual staging shapes cover initial direct allocation,
+      initial forward aliases, entry growth, decoded-byte growth and new direct names after aliases. Ten positive
+      controls pin their allocation counts; 28 induced failures deny remap and fail each allocation in turn. Staging
+      bytes and entries retire immediately; only original route, location and first EIO remain. One-byte ReplyLimit,
+      then reply allocation failure at exact fit and a competing EPERM abort preserve the retained head, prefix,
+      revisions and first failure. Recovery emits EIO once; stale final continuation cannot commit and a new write
+      moves exact bytes and receives DONE. No production changes.
+    boundary: FULL applies only to the selected caller-authorized transactional MIME write and bounded decoded owner,
+      including its typed C adapter. Both accepted Base64 packet encodings, grammar/defaults, exact raw route and
+      sanitized replies, group/alias ordering, decoded limits, failure cleanup, pressure retry, reset and once-only
+      ownership move are mechanically qualified through their shared owners. VT grants no desktop permission or
+      provider access. Host write policy, local submission, payload reads and paste events remain separate assessments.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
