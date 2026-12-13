@@ -43,9 +43,10 @@ pub const TerminalColors = struct {
     background: []const u8 = "",
     cursor: []const u8 = "",
     cursor_text: []const u8 = "",
+    url_color: []const u8 = "",
     ansi: [16][]const u8 = @splat(""),
 
-    /// Reads terminal defaults, sixteen ANSI roles, or the block-cursor text color.
+    /// Reads terminal defaults, ANSI roles, cursor text or indexed URL color.
     pub fn get(self: TerminalColors, index: usize) error{InvalidColorRole}![]const u8 {
         return switch (index) {
             0 => self.foreground,
@@ -53,6 +54,7 @@ pub const TerminalColors = struct {
             2 => self.cursor,
             3...18 => self.ansi[index - 3],
             19 => self.cursor_text,
+            20 => self.url_color,
             else => error.InvalidColorRole,
         };
     }
@@ -64,6 +66,7 @@ pub const TerminalColors = struct {
             2 => self.cursor = value,
             3...18 => self.ansi[index - 3] = value,
             19 => self.cursor_text = value,
+            20 => self.url_color = value,
             else => return error.InvalidColorRole,
         }
     }
@@ -86,6 +89,7 @@ pub const TerminalColors = struct {
         if (self.background.len != 0) result.background = try parse(self.background);
         if (self.cursor.len != 0) result.cursor = try parse(self.cursor);
         if (self.cursor_text.len != 0) result.cursor_text = try parse(self.cursor_text);
+        if (self.url_color.len != 0) result.url_color = try parse(self.url_color);
         for (self.ansi, 0..) |value, index| if (value.len != 0) {
             result.palette[index] = try parse(value);
         };
@@ -97,7 +101,7 @@ comptime {
 }
 
 /// Terminal role labels include the complete normal/bright ANSI set in numeric order.
-pub const terminal_labels = [_][]const u8{ "Foreground", "Background", "Cursor", "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White", "Bright black", "Bright red", "Bright green", "Bright yellow", "Bright blue", "Bright magenta", "Bright cyan", "Bright white", "Cursor text" };
+pub const terminal_labels = [_][]const u8{ "Foreground", "Background", "Cursor", "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White", "Bright black", "Bright red", "Bright green", "Bright yellow", "Bright blue", "Bright magenta", "Bright cyan", "Bright white", "Cursor text", "Indexed URL color" };
 
 /// Accepts exactly #RRGGBB, with no alpha, whitespace, shell syntax or partial parse.
 pub fn parse(text: []const u8) error{InvalidColor}!Terminal.Rgb {
@@ -130,7 +134,7 @@ test "palette overrides are strict RGB and leave unrelated colors and app roles 
     try app.set(8, "#fedcba");
     try app.validate();
     try std.testing.expectEqual(try parse("#123456"), (try term.resolve("howl_dark")).palette[1]);
-    try std.testing.expectError(error.InvalidColorRole, term.get(20));
+    try std.testing.expectError(error.InvalidColorRole, term.get(21));
     try std.testing.expectError(error.InvalidColorRole, app.set(9, "#000000"));
     try std.testing.expectError(error.InvalidTheme, term.resolve("unknown"));
 }

@@ -42395,6 +42395,9 @@ reconciliation:
     - howl-vt/src/graphics.zig:transmit
     - howl-vt/src/graphics.zig:parseWireInteger
     - howl-vt/src/graphics.zig:formatFeatureQuery
+    - howl-vt/src/properties.zig:ColorState
+    - howl-vt/src/terminal.zig:setColorDefaults
+    - howl-app/src/colors.zig:resolve
     - howl-vt/src/png.zig:decode
     - howl-vt/src/terminal.zig
     tests:
@@ -42434,6 +42437,24 @@ reconciliation:
     - file: howl-vt/src/graphics.zig
       test: "Kitty compressed PNG replacement allocation sweep retains old pixels frame and other bank"
       relation: protocol-family
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: Kitty indexed image special palette slots are live with foreground and background fallbacks"
+      relation: protocol-family
+    - file: howl-vt/src/terminal.zig
+      test: "configured indexed URL color owns slot 254 independently across banks and program color restores"
+      relation: protocol-family
+    - file: howl-app/src/settings.zig
+      test: "indexed URL color is an independent persisted terminal role"
+      relation: protocol-family
+    - file: howl-app/src/terminal.zig
+      test: "direct worker recovers on a clean alternate screen with primary image retained"
+      relation: protocol-family
+    - file: howl-app/src/canvas.zig
+      test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
+      relation: protocol-family
+    - file: howl-app/src/canvas.zig
+      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+      relation: protocol-family
     verified_subset: >-
       Preserve the prior wave01-15 per-clause evidence. Additional bounded
       qualification uses pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184
@@ -42466,25 +42487,55 @@ reconciliation:
       addressed non-retaining probe. Compressed PNG final-admission allocation
       sweep preserves old pixels, frame, placement, storage and opposite-bank
       load on failure and recovers via fresh complete transfer.
-      All maintained VT, ReleaseSafe/native/foreign and full CPU/Vulkan
-      regression gates pass, including the existing 394 RTX3060 pane
-      comparisons. No new physical colour/pane oracle in this tranche.
+      Tranche one passed all maintained VT, ReleaseSafe/native/foreign
+      and full CPU/Vulkan regression gates with 394 RTX3060 comparisons.
+      Tranche two supersedes the earlier slot254 foreground-fallback
+      residual. Pinned Kitty a79f376 colors.c 908-936 and options/definition.py
+      909 onward establish independent host-configured URL colour
+      #0087bd. The existing ColorState and host defaults/settings owner
+      now supply slot254 without borrowing foreground or ANSI palette[254].
+      The setting is configured-only; program colour snapshots and unused
+      bounded slots preserve the current host value through restore, and
+      RIS retains the configured baseline. Both banks retain image
+      identity, placement, source alpha, and storage; only images using
+      the changed colour advance resource generation. Allocation/remap
+      denied during recolour. Actual app worker changes the configured
+      colour while an old immutable output cut stays pinned, then
+      publishes a recoloured resource and preserves it through alternate
+      screen transitions. Settings persist the independent URL role
+      with existing strict RGB and preset-inheritance policy.
+      A second red case showed raw S advertising incomplete pixels.
+      Static f16/f24/f32 now require respectively 2/3/4-byte size
+      granularity within existing ceilings; all 26 size fixtures prove
+      exact and one-byte-short scratch admission. Existing explicit
+      default-value echo and unrelated feature meanings stay unchanged.
+      Three additional pane cuts independently check f8 special slots,
+      f16 zero/half/full alpha, foreground/background recolour and
+      unrelated palette[254] mutation. Retained CPU and full repaint
+      match the independent pixel oracle; actual RTX3060 Vulkan capture
+      matches CPU over four clipping geometries and three cursor
+      presentations per cut. All 430 pane comparisons pass, including
+      36 added here. No new pointer-hover text engine or public C ABI.
     boundary: >-
       Bounded direct VT data/reply profile, with prior selected transfer
-      ownership and recovery policies retained. This tranche qualifies
-      specific numeric/query/size feature and small-vector transfer cases;
-      it does not establish whole-profile conformance. Source prose versus
-      explicit-default implementation divergence remains recorded.
+      ownership and recovery policies retained. Two tranches qualify
+      specific numeric/query/size feature and small-vector transfer cases,
+      dedicated indexed URL colour ownership and finite actual pane
+      colour/alpha controls, not whole-profile conformance. Source prose
+      versus explicit-default implementation divergence remains recorded.
       No host-media permission, change to indexed animation, Wattle pin,
-      public ABI or installed build.
+      public C ABI or installed build. URL colour is not a claim of
+      pointer-hover text decoration or physical desktop acceptance.
     not_full_because: >-
-      Dedicated indexed hover-URL slot 254 still lacks its own colour
-      authority; source-complete grammar and the complete action/key/value
-      feature matrix (including default interpretation and conditional
+      Source-complete grammar and the complete action/key/value feature
+      matrix (including default interpretation and conditional
       capabilities) remain open. Full format/limit/malformed-compression
-      combinations and physical indexed-colour composition are not
-      exhausted. Existing explicit local frame continuation compatibility,
-      non-direct media and host lifetime remain separate decisions.
+      combinations and indexed colour/alpha/composition combinations
+      beyond the qualified pane witnesses are not exhausted. Dedicated
+      slot254 authority is now implemented and qualified within the
+      configured-colour and bounded output scope. Existing local frame
+      continuation compatibility, non-direct media and host lifetime
+      remain separate decisions.
   applies_to:
     clauses:
     - kitty_graphics.envelope

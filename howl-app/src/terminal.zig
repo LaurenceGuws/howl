@@ -762,6 +762,19 @@ const State = struct {
     // An unaffected selected row survives ordinary output and history scrolls.
     fn reconcileSelection(self: *State, observation: *const vt.Terminal.Observation, live: vt.Terminal.SemanticView) void {
         const range = self.selected orelse return;
+        // Domain invalidation must precede row damage: rowsModifiedSince
+        // deliberately treats a changed or evicted domain as modified.
+        // Copy must observe the same refusal before and after reconciliation.
+        const validity = range.validity(selection.Context.fromView(live));
+        switch (validity) {
+            .valid => {},
+            .context_changed, .evicted => {
+                self.selected = null;
+                self.selection_failure = if (validity == .context_changed) error.SelectionContextChanged else error.SelectionEvicted;
+                self.output_gate.pending = true;
+                return;
+            },
+        }
         const row_floor = observation.rowMutationFloor();
         if (observation.structuralEditGeneration() != self.selection_structural_edit_generation or
             (row_floor != self.selection_last_checked_row_generation and
@@ -774,17 +787,6 @@ const State = struct {
             return;
         }
         self.selection_last_checked_row_generation = row_floor;
-        switch (range.validity(selection.Context.fromView(live))) {
-            .valid => {},
-            .context_changed => {
-                self.selected = null;
-                self.selection_failure = error.SelectionContextChanged;
-            },
-            .evicted => {
-                self.selected = null;
-                self.selection_failure = error.SelectionEvicted;
-            },
-        }
     }
     fn applyFind(self: *State, request: find.Request) void {
         self.selection_serial = request.serial;
@@ -1592,6 +1594,55 @@ test "selected terminal text invalidates only when selected rows are rewritten" 
     try std.testing.expect(state.selected == null);
     try std.testing.expect(state.selection_failure == null);
     try std.testing.expect(state.output_gate.pending);
+}
+
+test "selection domain refusal is stable before and after row reconciliation" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    for ([_]enum { resize, bank, eviction }{ .resize, .bank, .eviction }) |change| {
+        var core: pty_vt.Core = .{
+            .allocator = std.testing.allocator,
+            .transport = undefined,
+            .terminal = undefined,
+        };
+        try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 2, 8, 1);
+        defer core.terminal.deinit();
+        var state: State = .{
+            .allocator = std.testing.allocator,
+            .program_status_index = host_status.Index.init(std.testing.allocator),
+            .io = threaded.io(),
+            .core = &core,
+            .projection = undefined,
+            .history_capacity = 1,
+            .wake_fd = -1,
+            .notification = null,
+        };
+        defer state.program_status_index.deinit();
+        try std.testing.expect((try core.terminal.feed("alpha")).stateChanged());
+        try state.applySelection(.{
+            .serial = 1,
+            .kind = .word,
+            .context = selection.Context.fromView(core.terminal.semanticView(0)),
+            .point = .{ .row = 0, .col = 2 },
+        });
+        const selected = state.selected.?;
+        switch (change) {
+            .resize => try core.terminal.resize(2, 7),
+            .bank => try std.testing.expect((try core.terminal.feed("\x1b[?1049h")).stateChanged()),
+            .eviction => try std.testing.expect((try core.terminal.feed("\r\nb\r\nc\r\nd")).stateChanged()),
+        }
+        const expected: SelectionError = if (change == .eviction) error.SelectionEvicted else error.SelectionContextChanged;
+        try std.testing.expectError(expected, selected.copy(core.terminal.observation(), std.testing.allocator, 128));
+        state.output_gate.pending = false;
+        state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+        try std.testing.expect(state.selected == null);
+        try std.testing.expectEqual(@as(?SelectionError, expected), state.selection_failure);
+        try std.testing.expect(state.output_gate.pending);
+        var request: Copy = .{ .allocator = std.testing.allocator, .max_bytes = 128 };
+        state.applyCopy(&request);
+        try std.testing.expect(request.complete and request.result == null);
+        try std.testing.expectEqual(@as(?CopyError, expected), request.failure);
+    }
 }
 
 test "oversized paste fails at admission and leaves the terminal worker alive" {
@@ -2797,7 +2848,7 @@ test "direct worker recovers on a clean alternate screen with primary image reta
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
         .shell = "/bin/sh",
-        .command = "stty -echo; printf 'READY\\033]0;READY\\007'; read line; printf '\\033_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\\033\\\\\\033]0;IMAGE\\007'; read line; printf '\\033[?1049hALT\\033]0;ALT\\007'; read line; printf '\\033[?1049l\\033]0;PRIMARY\\007'; read line; printf '\\033_Ga=d,d=A,q=2\\033\\\\\\033]0;CLEARED\\007'; sleep 30",
+        .command = "stty -echo; printf 'READY\\033]0;READY\\007'; read line; printf '\\033_Ga=T,f=16,s=1,v=1,i=56,C=1,q=2;/oA=\\033\\\\\\033]0;IMAGE\\007'; read line; printf '\\033[?1049hALT\\033]0;ALT\\007'; read line; printf '\\033[?1049l\\033]0;PRIMARY\\007'; read line; printf '\\033_Ga=d,d=A,q=2\\033\\\\\\033]0;CLEARED\\007'; sleep 30",
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
@@ -2831,6 +2882,22 @@ test "direct worker recovers on a clean alternate screen with primary image reta
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.images.len);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.positive.len);
     try std.testing.expectEqual(@as(?PresentationFailure, null), owner.snapshot().presentation_failure);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 135, 189, 128 }, held.snapshot.graphics.images[0].pixels);
+    const old_resource = held.snapshot.graphics.images[0].resource;
+    const old_revision = held.snapshot.terminal_revision;
+    var defaults: vt.Terminal.ColorDefaults = .{};
+    defaults.url_color = .{ .r = 17, .g = 29, .b = 41 };
+    owner.setColorDefaults(defaults);
+    var attempts: usize = 0;
+    while (owner.snapshot().revision <= old_revision and attempts < 5000) : (attempts += 1)
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    try std.testing.expect(attempts < 5000);
+    owner.requestFrame();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 135, 189, 128 }, held.snapshot.graphics.images[0].pixels);
+    held = try waitFrame(owner, &held, null);
+    try std.testing.expectEqualSlices(u8, &.{ 17, 29, 41, 128 }, held.snapshot.graphics.images[0].pixels);
+    try std.testing.expectEqual(old_resource.resource, held.snapshot.graphics.images[0].resource.resource);
+    try std.testing.expect(@backingInt(held.snapshot.graphics.images[0].resource.generation) > @backingInt(old_resource.generation));
 
     try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
     try waitTitle(owner, "ALT");
@@ -2846,6 +2913,7 @@ test "direct worker recovers on a clean alternate screen with primary image reta
     held = try waitFrame(owner, &held, null);
     try std.testing.expect(!held.snapshot.alternate);
     try std.testing.expectEqual(@as(usize, 1), held.snapshot.graphics.images.len);
+    try std.testing.expectEqualSlices(u8, &.{ 17, 29, 41, 128 }, held.snapshot.graphics.images[0].pixels);
 
     try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
     try waitTitle(owner, "CLEARED");

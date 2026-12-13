@@ -7669,6 +7669,10 @@ pub const Terminal = struct {
         const previous_colors = self.properties.colors;
         self.properties.color_defaults = defaults;
         self.properties.colors = defaults;
+        // URL highlight is configured-only. Program color snapshots must
+        // never restore an obsolete host preference, even from an unused slot.
+        const stack = &self.properties.color_stack;
+        for (stack.stack[0..stack.slot_count]) |*saved| saved.url_color = defaults.url_color;
         // zig-audit: acknowledge discard
         // reason: The host defaults API already advances terminal identity; the indexed image owner advances its own generation if the projected RGBA bytes change.
         _ = self.graphics.refreshIndexedColors(&previous_colors, &self.properties.colors);
@@ -15648,4 +15652,82 @@ test "Kitty viewport right edge is not an interior horizontal margin" {
         try std.testing.expectEqual(remap, failing.resize_index);
         try std.testing.expect(!failing.has_induced_failure);
     };
+}
+
+test "configured indexed URL color owns slot 254 independently across banks and program color restores" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var terminal = try Terminal.initWithHistory(failing.allocator(), 3, 8, 4);
+    defer terminal.deinit();
+    var defaults: Terminal.ColorDefaults = .{};
+    defaults.foreground = .{ .r = 1, .g = 2, .b = 3 };
+    defaults.url_color = .{ .r = 11, .g = 22, .b = 33 };
+    terminal.setColorDefaults(defaults);
+    const bank_images = "\x1b_Ga=T,i=7,C=1,q=2,f=16,s=3,v=1;/gD+gP7/\x1b\\" ++
+        "\x1b[2;1H\x1b_Ga=T,i=8,C=1,q=2,f=8,s=1,v=1;/w==\x1b\\";
+    try std.testing.expect((try terminal.feed(bank_images ++ "\x1b[?47h" ++ bank_images ++ "\x1b[?47l")).stateChanged());
+    const plane = terminal.graphics;
+    try std.testing.expectEqual(@as(u16, 4), plane.image_count);
+    try std.testing.expectEqual(@as(u16, 4), plane.placement_count);
+    var ids: [4]u32 = undefined;
+    var generations: [4]u64 = undefined;
+    var placements: [4]@TypeOf(plane.placement(0).?) = undefined;
+    for (0..4) |i| {
+        const image = plane.image(i).?;
+        ids[i] = image.id;
+        generations[i] = image.generation;
+        placements[i] = plane.placement(i).?;
+        try std.testing.expectEqualSlices(u8, if (i % 2 == 0) &.{ 11, 22, 33, 0, 11, 22, 33, 128, 11, 22, 33, 255 } else &.{ 1, 2, 3, 255 }, image.pixels);
+    }
+    // A sparse numbered stack and sequential push both predate the host edit.
+    try std.testing.expect((try terminal.feed("\x1b[3#P\x1b]30001\x1b\\")).stateChanged());
+    const storage = plane.storage_bytes;
+    const allocation = failing.alloc_index;
+    const remap = failing.resize_index;
+    failing.fail_index = allocation;
+    failing.resize_fail_index = remap;
+    defaults.url_color = .{ .r = 44, .g = 55, .b = 66 };
+    terminal.setColorDefaults(defaults);
+    const revision = terminal.semanticSequence();
+    terminal.setColorDefaults(defaults);
+    try std.testing.expectEqual(revision, terminal.semanticSequence());
+    for (0..4) |i| {
+        const image = plane.image(i).?;
+        try std.testing.expectEqual(ids[i], image.id);
+        try std.testing.expectEqualDeep(placements[i], plane.placement(i).?);
+        try std.testing.expectEqual(i % 2 == 0, image.generation > generations[i]);
+        try std.testing.expectEqualSlices(u8, if (i % 2 == 0) &.{ 44, 55, 66, 0, 44, 55, 66, 128, 44, 55, 66, 255 } else &.{ 1, 2, 3, 255 }, image.pixels);
+        generations[i] = image.generation;
+    }
+    // Palette[254] is still a normal SGR palette entry. OSC 10 changes
+    // foreground images only; neither operation owns the URL role.
+    try std.testing.expect((try terminal.feed("\x1b]4;254;#abcdef\x07\x1b]10;#778899\x07")).stateChanged());
+    for (0..4) |i| {
+        const image = plane.image(i).?;
+        try std.testing.expectEqual(i % 2 != 0, image.generation > generations[i]);
+        try std.testing.expectEqualSlices(u8, if (i % 2 == 0) &.{ 44, 55, 66, 0, 44, 55, 66, 128, 44, 55, 66, 255 } else &.{ 119, 136, 153, 255 }, image.pixels);
+    }
+    try std.testing.expect((try terminal.feed("\x1b]30101\x1b\\")).stateChanged());
+    try std.testing.expectEqual(defaults.url_color, terminal.properties.colors.url_color);
+    // Restore the old numbered slot and an initialized but never saved hole.
+    const pop = try terminal.feed("\x1b[3#Q\x1b[2#Q");
+    try std.testing.expect(!pop.historyLost());
+    try std.testing.expectEqual(defaults.url_color, terminal.properties.colors.url_color);
+    try std.testing.expect((try terminal.feed("\x1b[10#P\x1b[9#Q")).stateChanged());
+    try std.testing.expectEqual(defaults.url_color, terminal.properties.colors.url_color);
+    for ([_]usize{ 0, 2 }) |i| {
+        try std.testing.expectEqualSlices(u8, &.{ 44, 55, 66, 0, 44, 55, 66, 128, 44, 55, 66, 255 }, plane.image(i).?.pixels);
+        try std.testing.expectEqual(ids[i], plane.image(i).?.id);
+        try std.testing.expectEqualDeep(placements[i], plane.placement(i).?);
+    }
+    try std.testing.expectEqual(storage, plane.storage_bytes);
+    try std.testing.expectEqual(allocation, failing.alloc_index);
+    try std.testing.expectEqual(remap, failing.resize_index);
+    try std.testing.expect(!failing.has_induced_failure);
+    terminal.hardReset();
+    try std.testing.expectEqual(defaults.url_color, terminal.properties.colors.url_color);
+    try std.testing.expectEqual(@as(u16, 0), plane.image_count);
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try std.testing.expect((try terminal.feed("\x1b_Ga=T,i=7,C=1,q=2,f=8,s=1,v=1;/g==\x1b\\")).stateChanged());
+    try std.testing.expectEqualSlices(u8, &.{ 44, 55, 66, 255 }, plane.image(0).?.pixels);
 }

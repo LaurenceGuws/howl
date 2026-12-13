@@ -279,8 +279,11 @@ overrides in app_colors. The terminal has independent howl_dark/howl_light
 presets. Both selectors also offer Catppuccin (four flavours), Dracula, Nord,
 Gruvbox Dark/Light, Solarized Dark/Light and Tokyo Night (Night, Storm, Moon and Day);
 [THEMES.md](THEMES.md) lists exact ids, source pins and adaptation scope.
-The terminal_colors overrides cover foreground, background, cursor, cursor text and a
-16-entry ansi array. Every override is exactly #RRGGBB; blank inherits the preset.
+The terminal_colors overrides cover foreground, background, cursor, cursor text,
+url_color and a 16-entry ansi array. The indexed URL color defaults to #0087bd
+and supplies Kitty indexed-image slot 254 independently of foreground and ANSI
+colors. Program color stacks do not restore obsolete URL color preferences;
+this role does not introduce pointer-hover text rendering. Every override is exactly #RRGGBB; blank inherits the preset.
 Settings shows resolved swatches and a terminal sample. Editing a role provides
 RGB sliders, a live swatch, constrained hex input and Preset inheritance; the
 candidate stays local until Save. Each group has its own

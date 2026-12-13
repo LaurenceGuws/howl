@@ -4632,7 +4632,7 @@ test "terminal: Kitty indexed image special palette slots are live with foregrou
     terminal.setColorDefaults(defaults);
     try feed(&terminal, "\x1b_Ga=T,f=8,s=8,v=1,i=96,C=1,q=2;+Pn6+/z9/v8=\x1b\\");
     const image = terminal.images(0).image(0) orelse return error.ImageMissing;
-    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 255, 1, 2, 3, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255, 1, 2, 3, 255, 1, 2, 3, 255 }, image.pixels);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 255, 1, 2, 3, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255, 0, 135, 189, 255, 1, 2, 3, 255 }, image.pixels);
     // Without optional selected/cursor color choices, documented fallbacks
     // are the canonical terminal fg/bg, not palette[250..253] or black.
     defaults.selection_background = null;

@@ -135,7 +135,7 @@ pub const ColorForm = struct {
     /// Ordered card sections shared by hit testing and painting.
     pub const sections = [_]Section{
         .{ .title = "Application", .hint = "Window chrome, tabs, and controls.", .first = 0, .count = app_count },
-        .{ .title = "Terminal", .hint = "Text, cursor, and the ANSI palette.", .first = app_count, .count = 1 + color_config.terminal_labels.len + 2 },
+        .{ .title = "Terminal", .hint = "Text, cursor, ANSI palette and indexed URL color.", .first = app_count, .count = 1 + color_config.terminal_labels.len + 2 },
     };
     /// Total indexed field rows on this Settings page.
     pub const count = sections[sections.len - 1].first + sections[sections.len - 1].count;

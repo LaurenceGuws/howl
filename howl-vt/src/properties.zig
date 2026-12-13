@@ -11,6 +11,8 @@ pub const Rgb = cell_values.Rgb;
 pub const default_foreground = Rgb{ .r = 220, .g = 220, .b = 220 };
 /// Default terminal background color.
 pub const default_background = Rgb{ .r = 24, .g = 25, .b = 33 };
+/// Configured URL-highlight color, independently used by Kitty indexed slot 254.
+pub const default_url_color = Rgb{ .r = 0, .g = 135, .b = 189 };
 
 /// A Kitty OSC 21 background-color match, with an optional explicit opacity.
 /// Null opacity means use the host's configured background opacity; VT does
@@ -24,6 +26,8 @@ pub const TransparentBackgroundColor = struct {
 pub const ColorState = struct {
     foreground: Rgb = default_foreground,
     background: Rgb = default_background,
+    /// Host configuration, not a program-overridable palette or dynamic OSC slot.
+    url_color: Rgb = default_url_color,
     bold: ?Rgb = null,
     cursor: ?Rgb = null,
     pointer_foreground: ?Rgb = null,
@@ -288,7 +292,7 @@ pub const State = struct {
         if (index != 0) {
             const required: u8 = @intCast(index);
             const expanded = required > stack.slot_count;
-            while (stack.slot_count < required) : (stack.slot_count += 1) stack.stack[stack.slot_count] = .{};
+            while (stack.slot_count < required) : (stack.slot_count += 1) stack.stack[stack.slot_count] = .{ .url_color = colors.url_color };
             if (!expanded and std.meta.eql(stack.stack[required - 1], colors.*)) return false;
             stack.stack[required - 1] = colors.*;
             return true;
@@ -318,7 +322,7 @@ pub const State = struct {
         if (stack.len == 0) return false;
         stack.len -= 1;
         colors.* = stack.stack[stack.len];
-        stack.stack[stack.len] = .{};
+        stack.stack[stack.len] = .{ .url_color = colors.url_color };
         return true;
     }
 };

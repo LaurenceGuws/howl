@@ -82,6 +82,7 @@ pub fn resolvedColor(current: *const config.Config, target: Target) !?vt.Termina
                 2 => resolved.cursor orelse resolved.foreground,
                 3...18 => resolved.palette[index - 3],
                 19 => resolved.cursor_text orelse resolved.background,
+                20 => resolved.url_color,
                 else => error.InvalidColorRole,
             };
         },
@@ -101,7 +102,7 @@ test "Settings editor and preview resolve the same colors and reject invalid rol
     try std.testing.expectEqual(terminal.foreground, (try resolvedColor(&current, .{ .terminal_color = 0 })).?);
     try std.testing.expectEqual(@as(?vt.Terminal.Rgb, null), try resolvedColor(&current, .font_family));
     try std.testing.expectError(error.InvalidColorRole, resolvedColor(&current, .{ .app_color = 255 }));
-    try std.testing.expectError(error.InvalidColorRole, resolvedColor(&current, .{ .terminal_color = 20 }));
+    try std.testing.expectError(error.InvalidColorRole, resolvedColor(&current, .{ .terminal_color = 21 }));
 }
 
 /// Finite settings expose exact persisted values and separate human-facing labels.
@@ -1122,6 +1123,29 @@ test "blink policy stages finite choices and cursor text color roundtrips indepe
     try std.testing.expectEqualStrings("#abcdef", reopened.value.terminal_colors.cursor_text);
     try std.testing.expectEqual(.application, reopened.value.cursor_blink);
     try std.testing.expectError(error.InvalidColor, change(&current, std.testing.io, .{ .terminal_color = 19 }, "#gg0011"));
+}
+
+test "indexed URL color is an independent persisted terminal role" {
+    var current = config.Config.defaults(std.testing.allocator);
+    defer current.deinit();
+    const role: Target = .{ .terminal_color = 20 };
+    try std.testing.expectEqual(try colors.parse("#0087bd"), (try resolvedColor(&current, role)).?);
+    var edited = try change(&current, std.testing.io, role, "#123456");
+    defer edited.deinit();
+    try std.testing.expectEqualStrings("#123456", try edited.value.terminal_colors.get(20));
+    try std.testing.expectEqual(try colors.parse("#123456"), (try resolvedColor(&edited, role)).?);
+    const old = try current.value.terminal_colors.resolve(current.value.terminal_theme);
+    var next = try edited.value.terminal_colors.resolve(edited.value.terminal_theme);
+    try std.testing.expectEqual(try colors.parse("#123456"), next.url_color);
+    next.url_color = old.url_color;
+    try std.testing.expectEqualDeep(old, next);
+    var reopened = try config.Config.fromValue(std.testing.allocator, std.testing.io, edited.value);
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings("#123456", reopened.value.terminal_colors.url_color);
+    try std.testing.expectError(error.InvalidColor, change(&current, std.testing.io, role, "#invalid"));
+    var cleared = try change(&edited, std.testing.io, role, "");
+    defer cleared.deinit();
+    try std.testing.expectEqual(try colors.parse("#0087bd"), (try resolvedColor(&cleared, role)).?);
 }
 
 test "cursor shape choice stages and wraps without accepting text" {

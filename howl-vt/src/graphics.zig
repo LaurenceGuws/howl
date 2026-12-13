@@ -140,8 +140,6 @@ const Image = struct {
 
 // The first 248 Kitty indexed colors share the canonical SGR palette. The
 // remaining slots name terminal-wide presentation values, not palette[248..].
-// Howl does not currently expose a dedicated hovered-URL color (254), so it
-// uses its normal foreground until the host adds that independent policy.
 fn indexedColor(colors: *const properties.ColorState, index: u8) properties.Rgb {
     return switch (index) {
         0...247 => colors.palette[index],
@@ -151,7 +149,7 @@ fn indexedColor(colors: *const properties.ColorState, index: u8) properties.Rgb 
         251 => colors.selection_foreground orelse colors.background,
         252 => colors.cursor orelse colors.foreground,
         253 => colors.cursor_text orelse colors.background,
-        254 => colors.foreground,
+        254 => colors.url_color,
     };
 }
 
@@ -3123,8 +3121,15 @@ pub fn formatFeatureQuery(packet: []const u8, scratch: []u8) error{ReplyLimit}![
             100 => if (command_value.compression == 'z') max_compressed_bytes else 0,
             else => 0,
         };
+        const size_quantum: usize = switch (command_value.format) {
+            16 => 2,
+            24 => 3,
+            32 => 4,
+            else => 1,
+        };
         if (present & (1 << 24) != 0 and command_value.uncompressed_bytes != 0 and
-            command_value.uncompressed_bytes <= size_limit)
+            command_value.uncompressed_bytes <= size_limit and
+            command_value.uncompressed_bytes % size_quantum == 0)
             try out.number('S', @intCast(command_value.uncompressed_bytes));
         // N=1 is a permitted advisory no-op; other N bits are not claimed.
         if (present & (1 << 21) != 0 and command_value.usage_hints == 1) try out.number('N', 1);
@@ -6889,6 +6894,12 @@ test "Kitty feature size reports supported direct values without fabricating unr
         .{ .packet = "a=q,i=31,e=T,f=32,S=16777216", .expected = ",e=T,f=32,S=16777216" },
         .{ .packet = "a=q,i=31,e=T,f=32,S=16777217", .expected = ",e=T,f=32" },
         .{ .packet = "a=q,i=31,e=T,f=32,S=0", .expected = ",e=T,f=32" },
+        .{ .packet = "a=q,i=31,e=T,f=32,S=3", .expected = ",e=T,f=32" },
+        .{ .packet = "a=q,i=31,e=t,f=24,S=4", .expected = ",e=t,f=24" },
+        .{ .packet = "a=q,i=31,e=q,f=16,S=3", .expected = ",e=q,f=16" },
+        .{ .packet = "a=q,i=31,e=T,f=32,S=16777215", .expected = ",e=T,f=32" },
+        .{ .packet = "a=q,i=31,e=t,f=24,S=12582911", .expected = ",e=t,f=24" },
+        .{ .packet = "a=q,i=31,e=q,f=16,S=8388607", .expected = ",e=q,f=16" },
         .{ .packet = "a=q,i=31,e=T,f=7,S=4", .expected = ",e=T" },
         .{ .packet = "a=q,i=31,e=p,S=4", .expected = ",e=p" },
         .{ .packet = "a=q,i=31,e=f,S=4", .expected = ",e=f" },
