@@ -4515,6 +4515,122 @@ test "Kitty clipboard transport never normalizes malformed request bytes into va
     try std.testing.expectEqualStrings("type=write", terminal.consequenceHead().?.clipboard.payload);
 }
 
+test "Kitty fallback refuses only unambiguous starts at every wire split" {
+    var terminal = try Terminal.init(std.testing.allocator, 3, 8);
+    defer terminal.deinit();
+    // C1 output preference must never change Kitty response framing.
+    try feed(&terminal, "\x1b G");
+    const read = "\x1b]5522;type=read:status=EPERM\x1b\\";
+    const write = "\x1b]5522;type=write:status=EPERM\x1b\\";
+    const invalid = "\x1b]5522;type=write:status=EINVAL:id=x\x1b\\";
+    const cases = [_]struct { packet: []const u8, reply: []const u8 = "" }{
+        .{ .packet = "type=read;Lg==", .reply = read },
+        .{ .packet = "loc=primary:pw=QQ==:type=read:name=w6k=:id=/!;YQ==", .reply = read },
+        .{ .packet = "type=read:id=A9-_+./!z;YQpi", .reply = "\x1b]5522;type=read:status=EPERM:id=A9-_+.z\x1b\\" },
+        .{ .packet = "type=write", .reply = write },
+        .{ .packet = "pw=QQ==:name=w6k=:loc=primary:type=write:id=", .reply = write },
+        .{ .packet = "type=write:id=x;QQ==", .reply = invalid },
+        .{ .packet = "type=write:id=x:pw=QR==", .reply = invalid },
+        .{ .packet = "type=write:id=x:name=/w==", .reply = invalid },
+        .{ .packet = "type=write:id=x:loc=other", .reply = invalid },
+        .{ .packet = "type=write:id=x:pw=QQ", .reply = invalid },
+        .{ .packet = "type=write:id=x:name=Q\x00Q==", .reply = invalid },
+        .{ .packet = "type=write:id=x:name=QQ==\x1b", .reply = invalid },
+        .{ .packet = "type=read;Q\x1bXQ==" },
+        .{ .packet = "type=read;Q\x01Q==" },
+        .{ .packet = "type=read;QQ==AAAA" },
+        .{ .packet = "type=read;QR==" },
+        .{ .packet = "type=read;/w==" },
+        .{ .packet = "type=read;IAkK" },
+        .{ .packet = "type=read;YQBi" },
+        .{ .packet = "type=read" },
+        .{ .packet = "type=read:name=/w==;Lg==" },
+        .{ .packet = "type=read:pw=QQ;Lg==" },
+        .{ .packet = "type=read:loc=other;Lg==" },
+        .{ .packet = "type=write:type=read;Lg==" },
+        .{ .packet = "type=write:id=x:id=x" },
+        .{ .packet = "type=write:loc=primary:loc=primary" },
+        .{ .packet = "type=read:name=QQ==:name=Qg==;Lg==" },
+        .{ .packet = "type=write:pw=!!!!:pw=QQ==" },
+        .{ .packet = "type=write:unknown=x" },
+        .{ .packet = "type=write:id" },
+        .{ .packet = "type=wdata:mime=YQ==;QQ==" },
+        .{ .packet = "type=walias:mime=YQ==;Yg==" },
+        .{ .packet = "type=wdata" },
+    };
+    for (cases) |case| for ([_][]const u8{ "\x1b]", "\x9d" }) |osc| for ([_][]const u8{ "\x07", "\x1b\\", "\x9c" }) |end| {
+        var buf: [128]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&buf, "{s}5522;{s}{s}", .{ osc, case.packet, end });
+        for (0..wire.len) |split| {
+            try feed(&terminal, wire[0..split]);
+            try std.testing.expect(terminal.consequenceHead() == null and terminal.replyBytes().len == 0);
+            try feed(&terminal, wire[split..]);
+            const head = terminal.consequenceHead().?.clipboard;
+            try std.testing.expectEqualStrings(case.packet, head.payload);
+            try terminal.declineKittyClipboard(head.generation);
+            try std.testing.expect(terminal.consequenceHead() == null);
+            try std.testing.expectEqualStrings(case.reply, terminal.replyBytes());
+            if (case.reply.len != 0) try consumeReplies(&terminal);
+        }
+    };
+}
+
+test "Kitty maximum routed refusals preserve exact FIFO state on allocation and reply pressure" {
+    const a = std.testing.allocator;
+    for ([_]struct { prefix: []const u8, suffix: []const u8, status: []const u8 }{
+        .{ .prefix = "type=read:id=", .suffix = ";Lg==", .status = "type=read:status=EPERM" },
+        .{ .prefix = "type=write:id=", .suffix = "", .status = "type=write:status=EPERM" },
+        .{ .prefix = "type=write:id=", .suffix = ";x", .status = "type=write:status=EINVAL" },
+    }) |case| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        const route: [expected_clipboard_packet_bytes]u8 = @splat('Z');
+        const id = route[0 .. route.len - case.prefix.len - case.suffix.len];
+        const packet = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ case.prefix, id, case.suffix });
+        defer a.free(packet);
+        const reply = try std.fmt.allocPrint(a, "\x1b]5522;{s}:id={s}\x1b\\", .{ case.status, id });
+        defer a.free(reply);
+        try feed(&terminal, "\x1b[5n\x1b]5522;");
+        try feed(&terminal, packet);
+        try feed(&terminal, "\x1b\\\x1b]5522;type=write:id=next\x07");
+        const generation = terminal.consequenceHead().?.id();
+        const before = terminal.semanticSequence();
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        try std.testing.expectError(error.OutOfMemory, terminal.declineKittyClipboard(generation));
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+        try std.testing.expectEqualStrings(packet, terminal.consequenceHead().?.clipboard.payload);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try consumeReplies(&terminal);
+
+        const prefix = try reply_fill.fill(&terminal, a, expected_reply_bytes - reply.len + 1, true);
+        defer a.free(prefix);
+        const blocked = terminal.semanticSequence();
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        try std.testing.expectError(error.ReplyLimit, terminal.declineKittyClipboard(generation));
+        try std.testing.expectEqual(blocked, terminal.semanticSequence());
+        try std.testing.expectEqualStrings(prefix, terminal.replyBytes());
+        try std.testing.expectEqualStrings(packet, terminal.consequenceHead().?.clipboard.payload);
+        try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try terminal.consumeReplyBytes(1);
+        try terminal.declineKittyClipboard(generation);
+        try std.testing.expectEqual(expected_reply_bytes, terminal.replyBytes().len);
+        try std.testing.expectEqualStrings(prefix[1..], terminal.replyBytes()[0 .. prefix.len - 1]);
+        try std.testing.expectEqualStrings(reply, terminal.replyBytes()[prefix.len - 1 ..]);
+        try std.testing.expectError(error.StaleClipboardRequest, terminal.declineKittyClipboard(generation));
+        try consumeReplies(&terminal);
+        try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EPERM:id=next\x1b\\", terminal.replyBytes());
+        try std.testing.expect(terminal.consequenceHead() == null);
+    }
+}
+
 test "Kitty clipboard refusal preserves exact FIFO head and replies under pressure" {
     var terminal = try Terminal.init(std.testing.allocator, 3, 8);
     defer terminal.deinit();

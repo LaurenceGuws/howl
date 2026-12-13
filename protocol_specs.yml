@@ -12490,6 +12490,15 @@ specifications:
       rule: Transports clipboard requests and replies with MIME-aware metadata and standard base64 data.
       test_locations:
       - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty fallback refuses only unambiguous starts at every wire split
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty maximum routed refusals preserve exact FIFO state on allocation and reply pressure
+        relation: protocol-family
+      - file: howl-app/src/consequences.zig
+        test: fallback MIME refusal retries without losing or replaying earlier host effects
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty OSC 5522 shares ordered clipboard admission without caller policy
         relation: protocol-family
         legacy_records:
@@ -13050,6 +13059,9 @@ specifications:
       wire: id=...
       rule: Response metadata preserves the sanitized request id so a multiplexer can route responses.
       test_locations:
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty maximum routed refusals preserve exact FIFO state on allocation and reply pressure
+        relation: protocol-family
       - file: howl-app/src/consequences.zig
         test: unsupported MIME clipboard policy returns routed errors without granting host access
         relation: protocol-family
@@ -13230,6 +13242,9 @@ specifications:
       rule: Standard padded Base64; no silent discard invalid characters. Invalid write EINVAL abort, invalid read ignored.
         wdata padding applies to concatenation for one MIME.
       test_locations:
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty fallback refuses only unambiguous starts at every wire split
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty clipboard transport never normalizes malformed request bytes into valid data
         relation: protocol-family
@@ -42552,6 +42567,15 @@ reconciliation:
     - howl-app/src/pty_vt.zig:Core
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty fallback refuses only unambiguous starts at every wire split
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty maximum routed refusals preserve exact FIFO state on allocation and reply pressure
+      relation: protocol-family
+    - file: howl-app/src/consequences.zig
+      test: fallback MIME refusal retries without losing or replaying earlier host effects
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty clipboard transport never normalizes malformed request bytes into valid data
       relation: protocol-family
     - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -42573,10 +42597,18 @@ reconciliation:
       with safe routing id, no host clipboard result, FIFO identity and allocation/reply failure recovery, 7-bit status
       framing, ordered host boundary, unsupported DECRPM and ordinary DEC2004 fallback. The standalone C peer
       verifies default unsupported mode and exact typed refusal through the canonical owner.
+      Across 33 payloads, both OSC introducers and BEL, ESC backslash or C1 ST, all 5907 split cases
+      preserved raw bytes and produced the exact refusal or silence. Includes duplicate type, id, loc,
+      name and pw, invalid UTF-8 and padding, embedded controls, stray ESC and stripped routing characters.
+      Maximum 8192-byte read and write packets preserve a prior reply and successor across failed growth
+      and one byte too little reply room. Consuming one byte admits the exact reply once. The fallback
+      worker preserves earlier OSC 52 and bell effects on refusal allocation failure, schedules its existing
+      retry timer and emits one EINVAL after recovery. Full queues wait for write progress instead.
     boundary: Covers fallback refusal and detection. The selected host handles writes to both selections, focused inventory
       and approved payload requests under separate decisions.
-    not_full_because: The fallback tests sample malformed fields and framing. They do not exhaust duplicate
-      metadata, control-byte splits and maximum routed refusal under combined allocation and reply pressure.
+    not_full_because: Capture allocation failure and cancellation during partially received starts
+      with older queued requests are not fully qualified together. The split corpus samples metadata
+      values and orderings. No claim about clipboard access follows from the fallback.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

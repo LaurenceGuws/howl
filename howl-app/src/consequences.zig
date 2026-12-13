@@ -29,8 +29,19 @@ pub const Applied = struct {
     status_blocked: bool = false,
     clipboard: ?ClipboardSet = null,
     primary: ?ClipboardSet = null,
-    /// A selected clipboard exchange waits for the host or reply capacity.
+    /// A clipboard exchange waits for the host, reply capacity or allocation retry.
     clipboard_waiting: bool = false,
+
+    // Preserve effects already drained this turn. Reply pressure waits for
+    // PTY progress, while allocation failure needs the worker retry timer.
+    fn waitForClipboard(self: *Applied, failure: vt.Terminal.KittyReadReplyError) Error!void {
+        switch (failure) {
+            error.ReplyLimit => {},
+            error.OutOfMemory => self.status_blocked = true,
+            else => return failure,
+        }
+        self.clipboard_waiting = true;
+    }
 
     /// Releases the latest accepted clipboard payload.
     pub fn deinit(self: *Applied, allocator: std.mem.Allocator) void {
@@ -69,17 +80,9 @@ pub fn drainSelected(
     const current_reset = terminal.resetSequence();
     while (true) {
         if (broker) |selected| {
-            const service = selected.serviceInto(terminal, now, destination) catch |failure| switch (failure) {
-                error.ReplyLimit => {
-                    result.clipboard_waiting = true;
-                    return result;
-                },
-                error.OutOfMemory => {
-                    result.clipboard_waiting = true;
-                    result.status_blocked = true;
-                    return result;
-                },
-                else => return failure,
+            const service = selected.serviceInto(terminal, now, destination) catch |failure| {
+                try result.waitForClipboard(failure);
+                return result;
             };
             switch (service) {
                 .progressed => {
@@ -139,12 +142,10 @@ pub fn drainSelected(
                 .packet => {
                     // The host has not granted MIME clipboard access.
                     // Refusal is a protocol effect, not an OS clipboard call.
-                    terminal.declineKittyClipboard(id) catch |failure| switch (failure) {
-                        error.ReplyLimit => {
-                            result.worked = previously_worked;
-                            return result;
-                        },
-                        else => return failure,
+                    terminal.declineKittyClipboard(id) catch |failure| {
+                        result.worked = previously_worked;
+                        try result.waitForClipboard(failure);
+                        return result;
                     };
                     continue;
                 },
@@ -776,6 +777,47 @@ test "color preference host query retains exact identity under reply saturation"
     try std.testing.expect(recovered.worked);
     try std.testing.expect(terminal.consequenceHead() == null);
     try std.testing.expectEqualStrings("\x1b[?997;2n", terminal.replyBytes());
+}
+
+test "fallback MIME refusal retries without losing or replaying earlier host effects" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |full| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var terminal = try vt.Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        var statuses = host_status.Index.init(a);
+        defer statuses.deinit();
+        if (full) for (0..16384) |_| {
+            try std.testing.expect((try terminal.feed("\x1b[5n")).stateChanged());
+        };
+        try std.testing.expect((try terminal.feed("\x1b]52;c;T25l\x07\x07\x1b]5522;type=write:id=x:name=!!!!\x07\x1b]5522;type=wdata\x07")).stateChanged());
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        var blocked = try drain(&terminal, a, .dark, &statuses);
+        defer blocked.deinit(a);
+        try std.testing.expect(blocked.worked and blocked.attention and blocked.clipboard_waiting);
+        try std.testing.expectEqual(!full, blocked.status_blocked);
+        try std.testing.expectEqualStrings("One", blocked.clipboard.?.bytes);
+        try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+        const head = terminal.consequenceHead().?.id();
+        const revision = terminal.semanticSequence();
+        var idle = try drain(&terminal, a, .dark, &statuses);
+        defer idle.deinit(a);
+        try std.testing.expect(!idle.worked and !idle.attention and idle.clipboard == null and idle.clipboard_waiting);
+        try std.testing.expectEqual(!full, idle.status_blocked);
+        try std.testing.expectEqual(head, terminal.consequenceHead().?.id());
+        try std.testing.expectEqual(revision, terminal.semanticSequence());
+        try std.testing.expectEqual(@as(usize, if (full) 65536 else 0), terminal.replyBytes().len);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (full) try terminal.consumeReplyBytes(65536);
+        var done = try drain(&terminal, a, .dark, &statuses);
+        defer done.deinit(a);
+        try std.testing.expect(done.worked and !done.status_blocked and !done.clipboard_waiting);
+        try std.testing.expect(!done.attention and done.clipboard == null and done.primary == null);
+        try std.testing.expect(terminal.consequenceHead() == null);
+        try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EINVAL:id=x\x1b\\", terminal.replyBytes());
+    }
 }
 
 test "unsupported MIME clipboard policy returns routed errors without granting host access" {
