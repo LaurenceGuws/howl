@@ -15329,3 +15329,167 @@ test "SGR21 savepoints bank switches history and resets preserve exact retained 
     try std.testing.expectEqual(@as(u32, 0), primary.historyCount());
     try std.testing.expect(!primary.current_attrs.underline and !alternate.current_attrs.underline);
 }
+
+test "DECCARA omission and explicit reset preserve exact bank cluster and retained history ownership" {
+    const cases = [_]struct {
+        body: []const u8,
+        reset: enum { none, all, wide_lead, scaled_lead, continuation } = .none,
+    }{
+        .{ .body = "", .reset = .all },
+        .{ .body = "0" },
+        .{ .body = "1" },
+        .{ .body = "1;1" },
+        .{ .body = "1;1;4" },
+        .{ .body = "1;1;4;8" },
+        .{ .body = ";;;;" },
+        .{ .body = "1;1;4;8;" },
+        .{ .body = "1;1;1;1;0", .reset = .wide_lead },
+        .{ .body = "1;1;1;1;;", .reset = .wide_lead },
+        .{ .body = "1;1;1;1;0;", .reset = .wide_lead },
+        .{ .body = ";;;;;", .reset = .all },
+        .{ .body = ";;;;0", .reset = .all },
+        .{ .body = "2;3;2;3;0", .reset = .scaled_lead },
+        .{ .body = "3;4;3;4;0", .reset = .continuation },
+        .{ .body = "1;1;1;1;999" },
+        .{ .body = "1;1;1;1;38:2:1:2" },
+        .{ .body = "1;1;1;1;48;2;1;2" },
+        .{ .body = "1:1;1;1;1;0" },
+        .{ .body = "1;1;1;1:0" },
+        .{ .body = "1;1;1;1:" },
+        .{ .body = "99;1;100;8;0" },
+        .{ .body = "4;1;1;8;0" },
+        .{ .body = "1;8;1;1;0" },
+        .{ .body = "?1;1;4;8;0" },
+        .{ .body = ">1;1;4;8;0" },
+        .{ .body = "=1;1;4;8;0" },
+        .{ .body = "<1;1;4;8;0" },
+    };
+    const seed =
+        "\x1b[2*x\x1b[1;2;3;21;5;7;9;31;44;58;2;70;80;90m\x1b[1\"q\x1b]8;;https://example.invalid\x07" ++
+        "\x1b[1;1H中\xcc\x81\xcc\xa7\xcc\x88\xcc\x84" ++
+        "\x1b[2;3H\x1b]66;s=2;X\xcc\x81\xcc\xa7\xcc\x88\xcc\x84\x07" ++
+        "\x1b[4;8HZ\x1b7";
+    for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |csi| for (cases) |case| {
+        var raw: [128]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&raw, "{s}{s}$r", .{ csi, case.body });
+        for (0..wire.len + 1) |split| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var terminal = try Terminal.initWithHistory(failing.allocator(), 4, 8, 4);
+            defer terminal.deinit();
+            try terminal.setCellPixelSize(1, 1);
+            try std.testing.expect((try terminal.feed("OLD\x1b[S" ++ seed ++ "\x1b[?47h" ++ seed)).stateChanged());
+            if (!alternate) {
+                try std.testing.expect((try terminal.feed("\x1b[?47l")).stateChanged());
+                // Bank switching preserves each pen. Re-establish the
+                // primary pending-wrap witness without altering the cluster.
+                try std.testing.expect((try terminal.feed("\x1b[4;8HZ")).stateChanged());
+            }
+            try std.testing.expect((try terminal.feed("\x1b[5n")).stateChanged());
+            const active = terminal.screen_state.activeConst();
+            const hidden = if (alternate) &terminal.screen_state.primary else &terminal.screen_state.alternate;
+            const primary = &terminal.screen_state.primary;
+            try std.testing.expect(active.wrap_pending);
+            try std.testing.expectEqual(@as(u32, 1), primary.historyCount());
+            const history = primary.historyCellAt(0, 0);
+            const base = primary.historyRowBase();
+            const observation = MutationObservation.capture(&terminal);
+            const logical = terminal.logicalOutputRange();
+            const modes = terminal.interactionState();
+            const active_pen = active.current_attrs;
+            const hidden_pen = hidden.current_attrs;
+            const saved_primary = terminal.primary_savepoint;
+            const saved_alternate = terminal.alternate_savepoint;
+            const before = terminal.semanticSequence();
+            const content = terminal.contentSequence();
+            var expected: [4][8]Screen.Cell = undefined;
+            var hidden_cells: [4][8]Screen.Cell = undefined;
+            var active_generations: [4]?u64 = undefined;
+            var hidden_generations: [4]?u64 = undefined;
+            var active_background: [4]?u64 = undefined;
+            var hidden_background: [4]?u64 = undefined;
+            var affected: [4]bool = @splat(false);
+            var dependent: [4]bool = @splat(false);
+            for (0..4) |r| {
+                active_generations[r] = active.rowGeneration(@intCast(r));
+                hidden_generations[r] = hidden.rowGeneration(@intCast(r));
+                active_background[r] = active.rowBackgroundGeneration(@intCast(r));
+                hidden_background[r] = hidden.rowBackgroundGeneration(@intCast(r));
+                hidden_cells[r] = hidden.visibleRowCells(@intCast(r))[0..8].*;
+                for (0..8) |c| {
+                    const old = active.cellInfoAt(@intCast(r), @intCast(c));
+                    expected[r][c] = old;
+                    const selected = switch (case.reset) {
+                        .none => false,
+                        .all => true,
+                        .wide_lead => r == 0 and c == 0,
+                        .scaled_lead => r == 1 and c == 2,
+                        .continuation => r == 2 and c == 3,
+                    };
+                    if (!selected) continue;
+                    var reset = Screen.default_cell_attrs;
+                    reset.protected = old.attrs.protected;
+                    reset.link_id = old.attrs.link_id;
+                    if (!std.meta.eql(reset, old.attrs)) {
+                        affected[r] = true;
+                        if (old.x == 0 and old.y == 0 and old.height > 1) {
+                            for (r + 1..@min(4, r + old.height)) |lower| dependent[lower] = true;
+                        }
+                    }
+                    expected[r][c].attrs = reset;
+                }
+            }
+            try std.testing.expectEqual(@as(u8, 2), expected[0][0].width);
+            try std.testing.expectEqual(@as(u8, 2), expected[1][2].height);
+            try std.testing.expect(expected[0][0].attrs.link_id != 0 and expected[0][0].attrs.protected == .dec);
+            var scalars: [24]u32 = undefined;
+            try std.testing.expectEqualSlices(u32, &.{ 0x4e2d, 0x301, 0x327, 0x308, 0x304 }, active.cellScalarsAt(0, 1, &scalars));
+            try std.testing.expectEqualSlices(u32, &.{ 'X', 0x301, 0x327, 0x308, 0x304 }, active.cellScalarsAt(2, 3, &scalars));
+            const allocation = failing.alloc_index;
+            const remap = failing.resize_index;
+            failing.fail_index = allocation;
+            failing.resize_fail_index = remap;
+            const changed = case.reset != .none;
+            const first = try terminal.feed(wire[0..split]);
+            try std.testing.expectEqual(changed and split == wire.len, first.stateChanged());
+            if (split != wire.len) {
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+            }
+            const last = try terminal.feed(wire[split..]);
+            if (last.stateChanged() != (changed and split != wire.len)) {
+                std.debug.print("DECCARA unexpected mutation wire={any} split={d} alternate={any}\n", .{ wire, split, alternate });
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(before + @as(u64, @intFromBool(changed)), terminal.semanticSequence());
+            for (0..4) |r| {
+                try std.testing.expectEqualDeep(expected[r], active.visibleRowCells(@intCast(r))[0..8].*);
+                try std.testing.expectEqualDeep(hidden_cells[r], hidden.visibleRowCells(@intCast(r))[0..8].*);
+                try std.testing.expectEqual(affected[r] or dependent[r], active_generations[r] != active.rowGeneration(@intCast(r)));
+                try std.testing.expectEqual(affected[r], active_background[r] != active.rowBackgroundGeneration(@intCast(r)));
+                try std.testing.expectEqual(hidden_generations[r], hidden.rowGeneration(@intCast(r)));
+                try std.testing.expectEqual(hidden_background[r], hidden.rowBackgroundGeneration(@intCast(r)));
+            }
+            try std.testing.expectEqualSlices(u32, &.{ 0x4e2d, 0x301, 0x327, 0x308, 0x304 }, active.cellScalarsAt(0, 1, &scalars));
+            try std.testing.expectEqualSlices(u32, &.{ 'X', 0x301, 0x327, 0x308, 0x304 }, active.cellScalarsAt(2, 3, &scalars));
+            try std.testing.expectEqualDeep(observation, MutationObservation.capture(&terminal));
+            try std.testing.expectEqualDeep(logical, terminal.logicalOutputRange());
+            try std.testing.expectEqualDeep(modes, terminal.interactionState());
+            try std.testing.expectEqualDeep(active_pen, active.current_attrs);
+            try std.testing.expectEqualDeep(hidden_pen, hidden.current_attrs);
+            try std.testing.expectEqualDeep(saved_primary, terminal.primary_savepoint);
+            try std.testing.expectEqualDeep(saved_alternate, terminal.alternate_savepoint);
+            try std.testing.expectEqual(@as(u32, 1), primary.historyCount());
+            try std.testing.expectEqual(base, primary.historyRowBase());
+            try std.testing.expectEqualDeep(history, primary.historyCellAt(0, 0));
+            try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+            const committed = terminal.semanticSequence();
+            const committed_content = terminal.contentSequence();
+            try std.testing.expect(!(try terminal.feed(wire)).stateChanged());
+            try std.testing.expectEqual(committed, terminal.semanticSequence());
+            try std.testing.expectEqual(committed_content, terminal.contentSequence());
+            try std.testing.expectEqual(allocation, failing.alloc_index);
+            try std.testing.expectEqual(remap, failing.resize_index);
+            try std.testing.expect(!failing.has_induced_failure);
+        }
+    };
+}

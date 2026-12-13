@@ -3155,3 +3155,76 @@ test "SGR21 space-only blink publishes immutable double-underline decoration pha
     try std.testing.expectEqualDeep(resource, next.snapshot.resource);
     try std.testing.expectEqualSlices(output.commands.Command, saved, next.snapshot.decorations[0]);
 }
+
+test "DECCARA coordinate omission preserves immutable scaled output and explicit reset repairs dependent ink" {
+    const f = try font(20);
+    defer f.deinit();
+    const owner = try output.Terminal.init(a, f);
+    defer destroy(owner);
+    try owner.resize(4, 8);
+    try owner.feed("\x1b[?25l\x1b[2*x\x1b[31;44;21m\x1b]66;s=2;X\x07");
+    try owner.flush();
+    var held: ?output.Lease = try checkedHold(owner);
+    defer if (held) |lease| release(owner, lease);
+    const before = held.?.snapshot;
+    const lower = owner.observation().semanticView(0).cellInfoAt(1, 0);
+    const semantic = owner.observation().semanticSequence();
+    const revision = before.content_revision;
+    const resource = before.resource;
+    const generations = before.row_generations;
+    var saved: [2][3][]output.commands.Command = undefined;
+    var count: usize = 0;
+    defer {
+        for (0..count) |i| a.free(saved[i / 3][i % 3]);
+    }
+    for (0..2) |row| {
+        for ([_][]const output.commands.Command{ before.backgrounds[row], before.decorations[row], before.glyphs[row] }, 0..) |commands, phase| {
+            saved[row][phase] = try a.dupe(output.commands.Command, commands);
+            count += 1;
+        }
+        try std.testing.expect(before.glyphs[row].len != 0);
+    }
+    try std.testing.expect(before.decorations[0].len + before.decorations[1].len == 2);
+    for ([_][]const u8{
+        "\x1b[1$r",    "\x9b1;1$r",      "\x1b[1;1;2$r",       "\x9b1;1;2;2$r",
+        "\x1b[;;;;$r", "\x9b1;1;2;2;$r", "\x1b[1;1;2;2;999$r",
+    }) |wire| {
+        try owner.feed(wire);
+        try owner.flush();
+        try std.testing.expectEqual(semantic, owner.observation().semanticSequence());
+        try std.testing.expectEqual(revision, before.content_revision);
+        try std.testing.expectEqualDeep(generations, before.row_generations);
+    }
+    release(owner, held.?);
+    held = null;
+    held = try checkedHold(owner);
+    const same = held.?.snapshot;
+    try std.testing.expectEqual(revision, same.content_revision);
+    try std.testing.expectEqualDeep(resource, same.resource);
+    try std.testing.expectEqualDeep(generations, same.row_generations);
+    for (0..2) |row| {
+        try std.testing.expectEqualSlices(output.commands.Command, saved[row][0], same.backgrounds[row]);
+        try std.testing.expectEqualSlices(output.commands.Command, saved[row][1], same.decorations[row]);
+        try std.testing.expectEqualSlices(output.commands.Command, saved[row][2], same.glyphs[row]);
+    }
+    try owner.feed("\x1b[1;1;1;1;0$r");
+    try owner.flush();
+    // The old immutable cut remains readable even after the reset.
+    try std.testing.expectEqual(revision, same.content_revision);
+    for (0..2) |row| {
+        try std.testing.expectEqualSlices(output.commands.Command, saved[row][1], same.decorations[row]);
+        try std.testing.expectEqualSlices(output.commands.Command, saved[row][2], same.glyphs[row]);
+    }
+    release(owner, held.?);
+    held = null;
+    const next = try checkedHold(owner);
+    defer release(owner, next);
+    try std.testing.expect(next.snapshot.content_revision > revision);
+    try std.testing.expectEqualDeep(lower, owner.observation().semanticView(0).cellInfoAt(1, 0));
+    for (0..2) |row| {
+        try std.testing.expect(next.snapshot.row_generations[row] != generations[row]);
+        try std.testing.expectEqual(@as(usize, 0), next.snapshot.decorations[row].len);
+        try std.testing.expect(next.snapshot.glyphs[row].len != 0);
+    }
+    try std.testing.expectEqual(generations[2], next.snapshot.row_generations[2]);
+}

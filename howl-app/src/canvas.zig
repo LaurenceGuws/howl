@@ -646,6 +646,10 @@ const proof_cuts = [_][]const u8{
     sgr21_pixels,
     "",
     "",
+    "\x1b[0m\x1b[2J\x1b[H\x1b[2*x\x1b[48;2;17;29;41m    \r\n    \r\n    \x1b[0m",
+    "\x1b[1;2;2;3;$r",
+    "\x1b[1;2;2;3;0$r",
+    "\x1b[$r",
 };
 
 test "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays" {
@@ -675,7 +679,7 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
             try owner.flush();
         }
         try owner.feed(bytes);
-        if (index >= 16) {
+        if (index >= 16 and index < 19) {
             const phase = owner.serviceAnimations(@as(u64, @intCast(index - 16)) * 500 * std.time.ns_per_ms);
             try std.testing.expectEqual(@as(?u32, 500), phase.next_ms);
             try std.testing.expectEqual(index != 16, phase.changed);
@@ -690,14 +694,16 @@ test "Wattle retained content repairs match full repaint for actual VT cuts and 
         if (index == 14) try std.testing.expectEqual(@as(usize, 1), snap.graphics.images.len);
         if (index == 15) try std.testing.expectEqual(@as(usize, 0), snap.graphics.images.len);
         if (index == 3) retained.clearResources();
+        if (index == 20) try std.testing.expectEqual(retained.damage.content_revision.?, snap.content_revision);
         try retained.prepareCut(1, snap);
         reference.invalidateContent();
         try reference.prepareCut(1, snap);
         try std.testing.expectEqualSlices(u8, reference.pixels, retained.pixels);
-        if (index >= 16) {
+        if (index >= 16 and index < 19) {
             try std.testing.expectEqual(index != 17, snap.text_blink_visible);
             try expectSgr21Pixels(retained.pixels, snap, font.metrics());
         }
+        if (index >= 19) try expectDeccaraPixels(retained.pixels, snap, index);
         const pixels = try a.alloc(u8, retained.pixels.len);
         defer a.free(pixels);
         const other = try a.alloc(u8, retained.pixels.len);
@@ -785,6 +791,21 @@ fn expectSgr21Pixels(pixels: []const u8, snap: *const Snapshot, metrics: @import
             try std.testing.expectEqualDeep(expected, actual);
         };
     }
+}
+
+// Three rows of four spaces have a known background independent of font
+// rasterization. Omission changes no pixel; explicit zero resets only the
+// selected rectangle, and bare DECCARA resets the entire rendition.
+fn expectDeccaraPixels(pixels: []const u8, snap: *const Snapshot, stage: usize) !void {
+    const w: usize = snap.cell_width;
+    const h: usize = snap.cell_height;
+    for (0..snap.surface.height) |y| for (0..snap.surface.width) |x| {
+        const row = y / h;
+        const col = x / w;
+        const painted = row < 3 and col < 4 and stage != 22 and
+            !(stage == 21 and row < 2 and col >= 1 and col <= 2);
+        try std.testing.expectEqualDeep(if (painted) [4]u8{ 17, 29, 41, 255 } else [4]u8{ 0, 0, 0, 255 }, sampleInk(pixels, snap.surface, x, y));
+    };
 }
 
 test "Wattle independent pixels prove depth order selection ink cursor and clipped pane" {
@@ -1147,7 +1168,7 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
             try owner.flush();
         }
         try owner.feed(bytes);
-        if (index >= 16) {
+        if (index >= 16 and index < 19) {
             const phase = owner.serviceAnimations(@as(u64, @intCast(index - 16)) * 500 * std.time.ns_per_ms);
             try std.testing.expectEqual(@as(?u32, 500), phase.next_ms);
             try std.testing.expectEqual(index != 16, phase.changed);
@@ -1159,13 +1180,15 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
         defer owner.release(cut) catch unreachable;
         const snap = &cut.snapshot;
         const generation: u64 = if (index < 6) 1 else 2;
+        if (index == 20) try std.testing.expectEqual(cpu.damage.content_revision.?, snap.content_revision);
         try cpu.prepareCut(generation, snap);
         try direct.prepareCut(generation, snap);
         try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
-        if (index >= 16) {
+        if (index >= 16 and index < 19) {
             try std.testing.expectEqual(index != 17, snap.text_blink_visible);
             try expectSgr21Pixels(cpu.pixels, snap, font.metrics());
         }
+        if (index >= 19) try expectDeccaraPixels(cpu.pixels, snap, index);
         cpu.selection_paint = .{ .rows = snap.rows };
         cpu.selection_paint.add(0, 0, 1);
         direct.selection_paint = cpu.selection_paint;

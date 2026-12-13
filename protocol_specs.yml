@@ -38760,25 +38760,85 @@ reconciliation:
   implementation_policy: Known coordinate-only defect repaired; retain PARTIAL and original red evidence. Other implementation
     frozen pending originating-source census.
   implementation_assessment:
-    as_of: '2026-11-24'
+    as_of: '2026-12-13'
     scope: Coordinate-only extended DECCARA omission
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:rectAttrsChange
     - howl-vt/src/screen.zig:changeRectAttrs
     tests:
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: 'terminal: rectangle attribute defaults distinguish change from reverse'
-    verified_subset: 'Corrected regression now passes all 1129 VT Debug tests: supplied 1..4 coordinate operands without SGR
-      leave rendition and tested row/semantic identities unchanged; bare request and explicit zero reset shared SGR. Exact
-      split input coverage and both CSI representations. Earlier shared-SGR color/style/reset proofs remain.'
-    not_full_because: Only the coordinate-only defect and the narrow bare/explicit-zero distinction are repaired and proved
-      here; complete originating grammar (including trailing omissions), bounds, extent/geometry and renderer qualification
-      remain open.
-    boundary: Implementation exception authorized by Captain solely for this defect and dogfood promotion. Broader source
-      census and protocol implementation remain suspended.
+    - file: howl-vt/src/terminal.zig
+      test: "DECCARA omission and explicit reset preserve exact bank cluster and retained history ownership"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "Kitty DECCARA distinguishes trailing separators from admitted empty reset selectors"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "Kitty DECCARA clips page rows and admits ordered stream endpoints without clamping offscreen starts"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "Kitty DECCARA origin adds vertical offset while regional extent uses the physical page"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "DECCARA uses addressable character columns on DEC double width and height rows"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "shared SGR and DECCARA consume complete colon groups without leaking selectors"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: extended DECCARA reset preserves protection links and cluster scalars"
+    - file: howl-vt/test/unit/terminal_end_to_end_test.zig
+      test: "terminal: extended DECCARA restyles pending wrap without allocation or cursor movement"
+    - file: howl-vt/test/output_owner.zig
+      test: "DECCARA coordinate omission preserves immutable scaled output and explicit reset repairs dependent ink"
+    - file: howl-vt/test/output_owner.zig
+      test: "DECCARA lead-only rendition repairs every scaled ink strip without mutating continuations"
+    - file: howl-vt/test/output_owner.zig
+      test: "DECCARA continuation background remains independent across history lead eviction"
+    - file: howl-app/src/canvas.zig
+      test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
+    - file: howl-app/src/canvas.zig
+      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+    verified_subset: >-
+      The original coordinate-only defect remains repaired; historical red evidence
+      and Captain's accepted decision are retained below. Pinned Kitty
+      a79f376b85fd95e3dfd0589877123996bacd4184 docs/deccara.rst,
+      vt-parser.c parse_region and _parse_sgr (1022-1136), dispatch (1430-1444),
+      screen.c select_graphic_rendition (1897-1950), and kitty_tests/parser.py
+      1198-1241 distinguish bare default reset, nonempty SGR suffix admission,
+      stream/rectangle extent, clipping, and absence of coordinate-only SGR work.
+      Twenty-eight maintained wire forms, both active banks and both CSI framings,
+      at every split give 368 reset and 1040 nonmutation schedules. Bare and
+      admitted explicit/empty-zero selectors reset exact selected SGR fields;
+      one to four coordinates, trailing coordinate semicolon, unsupported selector,
+      incomplete color, colon in coordinates, inverted/off-page region and
+      unsupported leader controls preserve state. Reset wide leads, scaled leads
+      and individual continuations without changing protection, hyperlink,
+      scalar/cluster geometry, cursor/pending wrap, current and hidden pens,
+      savepoints, retained history or earlier replies. Verify exact row and
+      background generations, including dependent scaled ink invalidation,
+      repeat idempotence and no allocator or remap attempt during command.
+      Existing maintained geometry/grammar controls cover stream and rectangle
+      extents, physical page clipping, vertical DECOM offset, DEC double-width
+      and double-height addressable columns, trailing omissions, shared SGR
+      colon groups and independent continuation backgrounds. No additional
+      production implementation was necessary.
+      A held immutable scaled output cut remains unchanged through seven omitted
+      or unsupported requests and explicit reset. Omission preserves command,
+      resource, row and content identities after reacquisition; resetting the
+      lead repairs both ink strips and removes underline without rewriting its
+      continuation. Actual CPU and Vulkan pane proofs use four new background-only
+      cuts with independent pixel expectations for seeded rendition, coordinate
+      omission, selected rectangle reset, and bare reset. Retained CPU matches
+      full repaint and actual RTX 3060 compute readback; 48 added comparisons
+      bring the complete pane proof to 298. Both CPU and Vulkan root gates pass.
+    boundary: >-
+      FULL applies only to the selected bare, coordinate-only and explicit-zero
+      DECCARA admission distinction, including bounded regional reset ownership
+      and the qualified CPU/Vulkan pane paths. The earlier implementation hold
+      and partial status remain historical context. Current evidence does not
+      claim byte-for-byte Kitty parser equivalence, all SGR selectors or numeric
+      domains, complete original DEC behavior, DECRARA expansion, universal
+      renderer coverage or physical desktop acceptance. No accepted contract,
+      runtime implementation, public ABI or Wattle dependency changed.
     historical_defect:
       baseline: e8ef7182387a6e1a8e8aa356f62709506c313e09
       observation: 'KNOWN DEFECT: coordinate-only request supplies empty SGR operand slice and resets existing attributes.
