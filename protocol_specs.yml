@@ -12490,6 +12490,24 @@ specifications:
       rule: Transports clipboard requests and replies with MIME-aware metadata and standard base64 data.
       test_locations:
       - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty service retains an unallocated clipboard packet behind older requests before the unread suffix
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty clipboard capture retries exactly one byte across growth and stray escapes
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
+        test: Kitty cancelled starts preserve older requests and abort only in FIFO order
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_test.zig
+        test: Kitty clipboard capture recovery yields on FIFO replacement before a later device reply
+        relation: protocol-family
+      - file: howl-app/src/pty_vt.zig
+        test: MIME packet allocation backoff resumes before later PTY input even at the read boundary
+        relation: protocol-family
+      - file: howl-vt/test/native_owner.zig
+        test: native reset cancels blocked clipboard capture or retention and keeps older requests
+        relation: protocol-family
+      - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty fallback refuses only unambiguous starts at every wire split
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -12535,6 +12553,9 @@ specifications:
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty read inventory bounds and RIS revoke only the started transfer
+        relation: protocol-family
+      - file: howl-vt/test/native_owner.zig
+        test: native blocked Kitty continuation resumes before finalization without losing staged bytes
         relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty caller-authorized write resolves forward aliases and publishes only after explicit acceptance
@@ -42567,6 +42588,24 @@ reconciliation:
     - howl-app/src/pty_vt.zig:Core
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty service retains an unallocated clipboard packet behind older requests before the unread suffix
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty clipboard capture retries exactly one byte across growth and stray escapes
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty cancelled starts preserve older requests and abort only in FIFO order
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_test.zig
+      test: Kitty clipboard capture recovery yields on FIFO replacement before a later device reply
+      relation: protocol-family
+    - file: howl-app/src/pty_vt.zig
+      test: MIME packet allocation backoff resumes before later PTY input even at the read boundary
+      relation: protocol-family
+    - file: howl-vt/test/native_owner.zig
+      test: native reset cancels blocked clipboard capture or retention and keeps older requests
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty fallback refuses only unambiguous starts at every wire split
       relation: protocol-family
     - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -42604,11 +42643,19 @@ reconciliation:
       and one byte too little reply room. Consuming one byte admits the exact reply once. The fallback
       worker preserves earlier OSC 52 and bell effects on refusal allocation failure, schedules its existing
       retry timer and emits one EINVAL after recovery. Full queues wait for write progress instead.
+      Service-boundary input retains a failed body byte or completed packet before the unread suffix.
+      Injected capture growth failure includes stray ESC pairs and BEL or C1 ST. Queue allocation failure
+      covers both introducers, all three terminators, an 8192-byte write and a read behind OSC 52 and
+      an older write. The maximum case faults each growth in sequence. A repeated block consumes zero
+      bytes. A later mode set and query wait for recovery and still report unsupported without a consumer.
+      Reset drops only pending input in these cases. All 248 CAN and SUB cuts across two starts distinguish incomplete selectors from recognized
+      packets. A full FIFO can replace its head on recovery or cancellation without admitting a later
+      device reply first. The app backs off with and without a remaining PTY suffix.
     boundary: Covers fallback refusal and detection. The selected host handles writes to both selections, focused inventory
       and approved payload requests under separate decisions.
-    not_full_because: Capture allocation failure and cancellation during partially received starts
-      with older queued requests are not fully qualified together. The split corpus samples metadata
-      values and orderings. No claim about clipboard access follows from the fallback.
+    not_full_because: The metadata and routing corpus samples field orderings and malformed values.
+      Interleaving saved-mode restoration or consumer registration with blocked admission remains
+      unqualified. The fallback grants no clipboard access.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -42767,6 +42814,12 @@ reconciliation:
     - howl-vt/src/parser.zig:exitPhase
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
+      test: Kitty cancelled starts preserve older requests and abort only in FIFO order
+      relation: protocol-family
+    - file: howl-vt/test/native_owner.zig
+      test: native blocked Kitty continuation resumes before finalization without losing staged bytes
+      relation: protocol-family
+    - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty caller-authorized write resolves forward aliases and publishes only after explicit acceptance
       relation: protocol-family
     - file: howl-vt/test/unit/terminal_osc_test.zig
@@ -42808,6 +42861,8 @@ reconciliation:
       preserves the prepared result, head and revisions. Independent 4096-byte padded chunks reach 64 MiB.
       Mixed packet boundaries preserve binary data and alias identity. Repeated primary metadata is checked
       against the start. Duplicate, conflicting and empty locations fail, as does in-packet data after padding.
+      Native owner service retains a failed second data packet before the final packet, blocks resize,
+      and resumes with exact zero-byte progress. Both staged bytes move once before the routed DONE.
     boundary: Synthetic decoded owner proof, current move before provider outcome under kitty-clipboard-host-write-broker;
       actual selected native local submission separately assessed by kitty-clipboard-native-local-submission. C ABI
       delegates to the same owner. The direct capacity tests cover decoded ownership. Private end-to-end 64 MiB

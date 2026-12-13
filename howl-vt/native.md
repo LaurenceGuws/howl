@@ -167,10 +167,14 @@ once. A new reply, retained request, synchronized-output release or input-storag
 pressure may end the exact consumed prefix. A nonzero `input_block` means decoded
 work remains retained: a scalar, remaining REP repetitions, remaining OSC 66
 clusters, an explicit LF/NEL, or an ordinary graphic wrap awaiting history
-admission. Advance only by
-`consumed`, pause further input, and retry the unconsumed suffix after backoff;
-an empty feed retries when the blocked operation ended the input. A retry may
-consume zero bytes while still blocked. `HVT_INPUT_SCALAR_CAPACITY` and
+admission. This also covers a completed Kitty graphics APC waiting for
+reply room and an OSC 5522 body byte or completed packet waiting for memory.
+Advance only by `consumed`. Drain replies for `HVT_INPUT_REPLY_LIMIT` and
+back off on `HVT_INPUT_OUT_OF_MEMORY`. Retry the unread suffix, using an
+empty feed if the blocked operation ended the input. A retry can consume
+zero bytes while blocked or when it produces a reply or clipboard request.
+Service that output before continuing with the same suffix.
+`HVT_INPUT_SCALAR_CAPACITY` and
 `HVT_INPUT_HISTORY_CAPACITY` report bounds, not transient allocation failure.
 Resize returns `HVT_BUSY` while blocked; explicit reset discards pending input.
 The caller owns retry scheduling and backoff. Retry covers a non-joining

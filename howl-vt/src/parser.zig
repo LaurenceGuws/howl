@@ -372,6 +372,11 @@ pub const Parser = struct {
         self.osc.multipart_capture = enabled;
     }
 
+    /// A failed clipboard body append leaves this byte wholly unapplied.
+    pub fn clipboardCaptureActive(self: *const Parser) bool {
+        return self.state == .osc_string and self.osc.policy.class == .kitty_clipboard;
+    }
+
     /// Returns and clears a pending buffered string-control allocation failure.
     ///
     /// Byte-limit overflow is parser-local discard state and never escapes the
@@ -2328,6 +2333,18 @@ pub const OscControl = struct {
                 if (self.policy.class == .program_status or self.policy.class == .kitty_clipboard or self.strictImagePacket()) {
                     // A stray ESC is a malformed value byte, not an escape
                     // that quotes BEL or the next ESC in a real ST.
+                    if (self.policy.class == .kitty_clipboard and !self.overflowed) {
+                        // Reserve both bytes before committing either. A failed
+                        // append must leave the pending ESC intact for retry.
+                        const needed: usize = if (byte == 0x07 or byte == 0x9C or byte == 0x1B) 1 else 2;
+                        if (self.buffer.items.len + needed > self.policy.max_len) {
+                            self.overflowed = true;
+                            self.buffer.clearRetainingCapacity();
+                        } else self.buffer.ensureUnusedCapacity(self.allocator, needed) catch {
+                            self.alloc_failed = true;
+                            return .{ .put = byte };
+                        };
+                    }
                     self.append(0x1B);
                     if (byte == 0x07 or byte == 0x9C) {
                         self.finishBody(kind);

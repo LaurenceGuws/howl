@@ -426,12 +426,14 @@ void hvt_output_release(hvt_output **);
  * On OK, consumed is exact; continue at that offset. If input_block is nonzero,
  * decoded work is retained but not fully applied (including scalar, REP,
  * OSC 66 clusters, explicit LF/NEL, ordinary graphic-wrap history admission,
- * or a completed Kitty graphics APC awaiting reply headroom).
+ * OSC 5522 body growth or completed packet retention, or a completed Kitty
+ * graphics APC awaiting reply headroom).
  * Do not mutate geometry or replay consumed bytes. For HVT_INPUT_REPLY_LIMIT,
  * drain retained replies; otherwise release memory pressure. Call hvt_feed
  * again with the unconsumed suffix (or NULL,0 if none). A still-blocked retry
- * consumes zero bytes; a resumed reply can also end the prefix with zero
- * newly consumed bytes. Retry on progress/backoff, never busy-spin. A capacity
+ * consumes zero bytes. A resumed reply or clipboard request can also end
+ * the prefix with zero newly consumed bytes. Service that output before
+ * continuing. Retry on progress/backoff, never busy-spin. A capacity
  * block is a bound, not a transient allocation failure. Explicit hvt_reset
  * discards the pending input. Non-joining graphic/REP placement beginning at the
  * bottom margin retries its scroll, including multicell escape and presentation

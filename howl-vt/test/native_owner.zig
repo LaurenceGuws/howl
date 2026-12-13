@@ -621,6 +621,73 @@ test "native graphics manifest retains centered pixel offsets spanning multiple 
     try std.testing.expectEqual(@as(u32, 16), placements[0].pixel_height);
 }
 
+test "native blocked Kitty continuation resumes before finalization without losing staged bytes" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    const value = try create(failing.allocator());
+    defer owner.destroy(value);
+    try feedAll(value, "\x1b]5522;type=write:id=r\x07");
+    try owner.kittyWriteBegin(value, 1, .clipboard);
+    try feedAll(value, "\x1b]5522;type=wdata:mime=YQ==;QQ==\x07");
+    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, 2));
+    const chunk = "\x1b]5522;type=wdata:mime=YQ==;Qg==\x07";
+    const final = "\x1b]5522;type=wdata\x07";
+    failing.fail_index = failing.alloc_index;
+    const blocked = try owner.feed(value, chunk ++ final, 1);
+    try std.testing.expectEqual(c.HVT_INPUT_OUT_OF_MEMORY, blocked.input_block);
+    try std.testing.expectEqual(chunk.len, blocked.consumed);
+    try std.testing.expectEqual(0, blocked.mutations);
+    try std.testing.expectError(error.InputPending, owner.resize(value, 3, 8, 8, 16));
+    const stalled = try owner.feed(value, final, 2);
+    try std.testing.expectEqual(c.HVT_INPUT_OUT_OF_MEMORY, stalled.input_block);
+    try std.testing.expectEqual(0, stalled.consumed);
+    try std.testing.expectEqual(blocked.terminal_revision, stalled.terminal_revision);
+    failing.fail_index = std.math.maxInt(usize);
+    const resumed = try owner.feed(value, final, 3);
+    try std.testing.expectEqual(c.HVT_INPUT_READY, resumed.input_block);
+    try std.testing.expectEqual(0, resumed.consumed);
+    try std.testing.expect(resumed.mutations != 0 and resumed.terminal_revision > blocked.terminal_revision);
+    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, 3));
+    try feedAll(value, final);
+    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.ready, try owner.kittyWriteStage(value, 4));
+    const moved = try owner.kittyWriteTake(value, 4, a);
+    defer {
+        moved.deinit();
+        a.destroy(moved);
+    }
+    try std.testing.expectEqualStrings("AB", moved.view().get("a").?);
+    try owner.kittyWriteAck(value, 4, .DONE);
+    var reply: [128]u8 = undefined;
+    var count: usize = 0;
+    try owner.copyReplies(value, &reply, &count);
+    try std.testing.expectEqualStrings("\x1b]5522;type=write:status=DONE:id=r\x1b\\", reply[0..count]);
+}
+
+test "native reset cancels blocked clipboard capture or retention and keeps older requests" {
+    const large = "\x1b]5522;type=write:id=" ++ @as([300]u8, @splat('Z')) ++ "\x07";
+    for ([_][]const u8{ large, "\x1b]5522;type=read;Lg==\x07" }) |packet| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const value = try create(failing.allocator());
+        defer owner.destroy(value);
+        try feedAll(value, "\x1b]5522;type=write:id=old\x07");
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        const blocked = try owner.feed(value, packet, 1);
+        try std.testing.expectEqual(c.HVT_INPUT_OUT_OF_MEMORY, blocked.input_block);
+        try std.testing.expectEqual(@min(packet.len, "\x1b]5522;".len + 257), blocked.consumed);
+        owner.reset(value);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try feedAll(value, "X\x1b]5522;type=write:id=next\x07");
+        try std.testing.expectEqual(@as(u21, 'X'), owner.observation(value).semanticView(0).cellAt(0, 0));
+        try std.testing.expectEqualStrings("type=write:id=old", owner.observation(value).consequenceHead().?.clipboard.payload);
+        try owner.kittyDecline(value, 1);
+        try std.testing.expectEqualStrings("type=write:id=next", owner.observation(value).consequenceHead().?.clipboard.payload);
+        try owner.kittyDecline(value, 2);
+        try std.testing.expect(owner.observation(value).consequenceHead() == null);
+    }
+}
+
 test "native Kitty clipboard reply allocation failure preserves exact head and reset retires active read" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const value = try create(failing.allocator());

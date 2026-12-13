@@ -4515,6 +4515,150 @@ test "Kitty clipboard transport never normalizes malformed request bytes into va
     try std.testing.expectEqualStrings("type=write", terminal.consequenceHead().?.clipboard.payload);
 }
 
+test "Kitty service retains an unallocated clipboard packet behind older requests before the unread suffix" {
+    const a = std.testing.allocator;
+    const prior = "\x1b[5n\x1b]52;c;QQ==\x07\x1b]5522;type=write:id=old\x07";
+    const tail = "\x1b[?5522h\x1b[?5522$p";
+    const route: [expected_clipboard_packet_bytes - "type=write:id=".len]u8 = @splat('Z');
+    const packets = [_][]const u8{ "type=read:id=list;Lg==", "type=write:id=" ++ route };
+    for (packets) |packet| for ([_][]const u8{ "\x1b]", "\x9d" }) |osc| for ([_][]const u8{ "\x07", "\x1b\\", "\x9c" }) |end| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        try feed(&terminal, prior);
+        const before = terminal.semanticSequence();
+        const wire = try std.fmt.allocPrint(a, "{s}5522;{s}{s}{s}", .{ osc, packet, end, tail });
+        defer a.free(wire);
+        const last = wire.len - tail.len - 1;
+        // Deny each growth in turn, allowing only the retained byte to
+        // retry before the next allocation is denied.
+        var offset: usize = 0;
+        var saw_growth = false;
+        while (offset < last) {
+            failing.fail_index = failing.alloc_index;
+            failing.resize_fail_index = failing.resize_index;
+            const partial = try terminal.feedAtServiceBoundary(wire[offset..last], 1);
+            try std.testing.expect(partial.consumed != 0 and !partial.summary.stateChanged());
+            offset += partial.consumed;
+            if (partial.input_blocked) |failure| {
+                saw_growth = true;
+                try std.testing.expectEqual(error.OutOfMemory, failure);
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                const recovered = try terminal.feedAtServiceBoundary("", 1);
+                try std.testing.expect(recovered.input_blocked == null and !recovered.summary.stateChanged());
+            }
+        }
+        try std.testing.expectEqual(packet.len == expected_clipboard_packet_bytes, saw_growth);
+        failing.fail_index = failing.alloc_index;
+        const blocked = try terminal.feedAtServiceBoundary(wire[last..], 2);
+        try std.testing.expectEqual(error.OutOfMemory, blocked.input_blocked.?);
+        try std.testing.expectEqual(@as(usize, 1), blocked.consumed);
+        @memset(wire, 0); // Only the parser's bounded capture can back the retry.
+        try std.testing.expectError(error.OutOfMemory, terminal.feed(tail));
+        const stalled = try terminal.feedAtServiceBoundary(tail, 3);
+        try std.testing.expectEqual(error.OutOfMemory, stalled.input_blocked.?);
+        try std.testing.expectEqual(@as(usize, 0), stalled.consumed);
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+        try std.testing.expectEqualStrings("c;QQ==", terminal.consequenceHead().?.clipboard.payload);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        const resumed = try terminal.feedAtServiceBoundary(tail, 4);
+        try std.testing.expect(resumed.input_blocked == null and resumed.summary.stateChanged());
+        try std.testing.expectEqual(@as(usize, 0), resumed.consumed);
+        try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+        try std.testing.expectEqual(@as(u16, 3), terminal.consequenceCount());
+        try terminal.consumeConsequence(1);
+        try std.testing.expectEqualStrings("type=write:id=old", terminal.consequenceHead().?.clipboard.payload);
+        try terminal.declineKittyClipboard(2);
+        try std.testing.expectEqualStrings(packet, terminal.consequenceHead().?.clipboard.payload);
+        try terminal.consumeConsequence(3);
+        try std.testing.expect(!terminal.pasteEvents());
+        try std.testing.expectEqual(tail.len, (try terminal.feedAtServiceBoundary(tail, 5)).consumed);
+        try std.testing.expectEqualStrings("\x1b[0n\x1b]5522;type=write:status=EPERM:id=old\x1b\\\x1b[?5522;0$y", terminal.replyBytes());
+        try std.testing.expect(terminal.pasteEvents() and terminal.pasteEventGeneration() == null);
+        try std.testing.expect(terminal.consequenceHead() == null);
+    };
+}
+
+test "Kitty clipboard capture retries exactly one byte across growth and stray escapes" {
+    const prior = "\x1b]5522;type=write:id=old\x07";
+    for ([_][]const u8{ "X", "\x1bX", "\x1b\x1b", "\x1b\x07", "\x1b\x9c" }) |crossing| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 3, 8);
+        defer terminal.deinit();
+        try feed(&terminal, prior ++ "\x1b]5522;");
+        const prefix: [256]u8 = @splat('A');
+        const count = if (std.mem.eql(u8, crossing, "\x1bX")) prefix.len - 1 else prefix.len;
+        try feed(&terminal, prefix[0..count]);
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        const blocked = try terminal.feedAtServiceBoundary(crossing, 1);
+        try std.testing.expectEqual(error.OutOfMemory, blocked.input_blocked.?);
+        try std.testing.expectEqual(crossing.len, blocked.consumed);
+        const stalled = try terminal.feedAtServiceBoundary("", 2);
+        try std.testing.expectEqual(error.OutOfMemory, stalled.input_blocked.?);
+        try std.testing.expectEqual(@as(usize, 0), stalled.consumed);
+        try std.testing.expectEqual(@as(u16, 1), terminal.consequenceCount());
+        try std.testing.expectEqualStrings("type=write:id=old", terminal.consequenceHead().?.clipboard.payload);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        const terminated = crossing[crossing.len - 1] == 7 or crossing[crossing.len - 1] == 0x9c;
+        const resumed = try terminal.feedAtServiceBoundary("\x07", 3);
+        try std.testing.expect(resumed.input_blocked == null and resumed.summary.stateChanged());
+        try std.testing.expectEqual(@as(usize, if (terminated) 0 else 1), resumed.consumed);
+        try terminal.consumeConsequence(1);
+        const recovered = terminal.consequenceHead().?.clipboard;
+        try std.testing.expectEqualSlices(u8, prefix[0..count], recovered.payload[0..count]);
+        try std.testing.expectEqualStrings(crossing[0 .. crossing.len - @intFromBool(terminated)], recovered.payload[count..]);
+        try terminal.consumeConsequence(2);
+        try std.testing.expect(terminal.consequenceHead() == null and terminal.replyBytes().len == 0);
+    }
+}
+
+test "Kitty cancelled starts preserve older requests and abort only in FIFO order" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var terminal = try Terminal.init(failing.allocator(), 3, 8);
+    defer terminal.deinit();
+    const prior = "\x1b]52;c;QQ==\x07\x1b]5522;type=write:id=old\x07";
+    const next = "\x1b]5522;type=read:id=next;Lg==\x07";
+    const starts = [_][]const u8{ "5522;type=read:id=new;Lg==\x1b", "5522;type=write:id=new:name=QQ==\x1b" };
+    for (starts) |start| for ([_][]const u8{ "\x1b]", "\x9d" }) |osc| for ([_][]const u8{ "\x18", "\x1a" }) |cancel| {
+        for (0..start.len + 1) |cut| {
+            try feed(&terminal, prior);
+            const first = terminal.consequenceHead().?.id();
+            const recognized = cut >= "5522;".len;
+            failing.fail_index = failing.alloc_index;
+            try feed(&terminal, osc);
+            try feed(&terminal, start[0..cut]);
+            try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
+            try feed(&terminal, cancel);
+            failing.fail_index = std.math.maxInt(usize);
+            try feed(&terminal, next);
+            try std.testing.expectEqual(@as(u16, if (recognized) 4 else 3), terminal.consequenceCount());
+            try std.testing.expectEqualStrings("c;QQ==", terminal.consequenceHead().?.clipboard.payload);
+            try terminal.consumeConsequence(first);
+            try std.testing.expectEqualStrings("type=write:id=old", terminal.consequenceHead().?.clipboard.payload);
+            try terminal.beginKittyClipboardWrite(first + 1, .clipboard);
+            if (recognized) {
+                try std.testing.expectEqualStrings("", terminal.consequenceHead().?.clipboard.payload);
+                try std.testing.expectEqual(Terminal.KittyWriteProgress.aborted, try terminal.stageKittyClipboardWrite(first + 2));
+                try std.testing.expectEqualStrings("\x1b]5522;type=write:status=EINVAL:id=old\x1b\\", terminal.replyBytes());
+                try consumeReplies(&terminal);
+            } else {
+                try std.testing.expectEqualStrings("", terminal.replyBytes());
+                terminal.abandonKittyClipboardWrite();
+            }
+            try std.testing.expectEqualStrings("type=read:id=next;Lg==", terminal.consequenceHead().?.clipboard.payload);
+            try terminal.declineKittyClipboard(first + @as(u64, if (recognized) 3 else 2));
+            try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=next\x1b\\", terminal.replyBytes());
+            try consumeReplies(&terminal);
+            try std.testing.expect(terminal.consequenceHead() == null);
+        }
+    };
+}
+
 test "Kitty fallback refuses only unambiguous starts at every wire split" {
     var terminal = try Terminal.init(std.testing.allocator, 3, 8);
     defer terminal.deinit();

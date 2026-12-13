@@ -119,6 +119,13 @@ previously committed semantic state, retained reply bytes, and consequence
 order. Operations that require allocation or bounded output construct and
 validate candidates before committing observable mutation.
 
+Service-boundary feed retains a failed OSC 5522 body byte with its parser
+state or borrows a complete packet from the parser until FIFO admission.
+A retry may admit a request without consuming new bytes. The caller advances
+only by the reported prefix, services the request and then resumes the suffix.
+Explicit reset discards blocked input. Whole-slice feed still reports
+allocation failure without promising a resumable prefix.
+
 Resize and reflow either commit coherent screen state or preserve the previous
 terminal. Malformed child input is rejected or ignored according to the
 protocol; it is not an embedder failure.

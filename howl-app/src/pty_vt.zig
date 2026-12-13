@@ -351,7 +351,8 @@ pub const Core = struct {
                 self.read_start = 0;
                 self.read_end = count;
                 try self.processBuffered(timestamp_ns, &synchronized_output);
-                if (self.read_start != self.read_end or self.writePending()) break;
+                // The final byte can block even with no buffered suffix.
+                if (self.terminal.inputBlocked() or self.read_start != self.read_end or self.writePending()) break;
                 if (self.terminal.consequenceHead() != null) break;
             }
         }
@@ -1068,6 +1069,45 @@ test "color preference query yields before later canonical replies" {
     try core.processBuffered(2, &synchronized);
     try std.testing.expectEqualStrings("\x1b[?997;2n\x1b[0n", core.writes.bytes[0..core.writes.count]);
     try std.testing.expectEqual(@as(usize, 0), core.read_end);
+}
+
+test "MIME packet allocation backoff resumes before later PTY input even at the read boundary" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const query = "\x1b]5522;type=read:id=list;Lg==\x07";
+    const refusal = "\x1b]5522;type=read:status=EPERM:id=list\x1b\\";
+    for ([_][]const u8{ "", "\x1b[5n" }) |tail| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        core.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
+        try vt.Terminal.initWithHistoryInto(&core.terminal, failing.allocator(), 2, 8, 0);
+        defer core.terminal.deinit();
+        @memcpy(core.reads[0..query.len], query);
+        @memcpy(core.reads[query.len..][0..tail.len], tail);
+        core.read_end = query.len + tail.len;
+        var synced: vt.Terminal.SynchronizedOutputProgress = .{};
+        failing.fail_index = failing.alloc_index;
+        try core.processBuffered(1, &synced);
+        try std.testing.expectEqual(query.len, core.read_start);
+        try std.testing.expect(core.inputBlocked() and !core.readAdmissible() and !core.bufferedOutputRunnable());
+        try std.testing.expectEqual(1 + input_retry_ns, core.input_retry_at.?);
+        try core.processBuffered(1 + input_retry_ns, &synced);
+        try std.testing.expectEqual(query.len, core.read_start);
+        const retry = 1 + 2 * input_retry_ns;
+        try std.testing.expectEqual(retry, core.input_retry_at.?);
+        failing.fail_index = std.math.maxInt(usize);
+        try core.processBuffered(retry - 1, &synced);
+        try std.testing.expect(core.inputBlocked() and core.terminal.consequenceHead() == null);
+        try core.processBuffered(retry, &synced);
+        try std.testing.expect(!core.inputBlocked() and core.input_retry_at == null and !core.readAdmissible());
+        try std.testing.expectEqualStrings("", core.writes.pending());
+        try std.testing.expectEqualStrings("type=read:id=list;Lg==", core.terminal.consequenceHead().?.clipboard.payload);
+        try core.terminal.declineKittyClipboard(1);
+        try core.collectReplies();
+        try core.processBuffered(retry + 1, &synced);
+        try std.testing.expectEqualStrings(if (tail.len == 0) refusal else refusal ++ "\x1b[0n", core.writes.pending());
+        try std.testing.expect(core.readAdmissible() and core.terminal.consequenceHead() == null);
+    }
 }
 
 test "MIME clipboard request yields before later device status reply" {

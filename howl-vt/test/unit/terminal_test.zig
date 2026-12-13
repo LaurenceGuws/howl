@@ -1055,6 +1055,42 @@ test "service boundary relieves one retained head and retries exact semantic eve
     try std.testing.expectEqual(@as(u21, 'Y'), view.cellAt(0, 1));
 }
 
+test "Kitty clipboard capture recovery yields on FIFO replacement before a later device reply" {
+    for ([_][]const u8{ "\x1b\x07", "X\x18", "X\x1a" }) |ending| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var terminal = try Terminal.init(failing.allocator(), 2, 8);
+        defer terminal.deinit();
+        for (0..7) |_| try feed(&terminal, "\x1b]52;c;QQ==\x07");
+        try feed(&terminal, "\x1b]5522;type=write:id=old\x07\x1b]5522;type=write:id=");
+        const route: [256 - "type=write:id=".len]u8 = @splat('Z');
+        try feed(&terminal, &route);
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        const blocked = try terminal.feedAtServiceBoundary(ending, 1);
+        try std.testing.expectEqual(error.OutOfMemory, blocked.input_blocked.?);
+        try std.testing.expectEqual(@as(usize, if (ending[0] == 'X') 1 else 2), blocked.consumed);
+        try std.testing.expectEqual(@as(u64, 1), terminal.consequenceHead().?.id());
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        const tail = "\x1b[5n";
+        var suffix: [5]u8 = undefined;
+        const unread = try std.fmt.bufPrint(&suffix, "{s}{s}", .{ ending[blocked.consumed..], tail });
+        const progress = try terminal.feedAtServiceBoundaryRelievingConsequences(unread, 2, relieveOneNonReplyConsequence);
+        try std.testing.expect(progress.consequence_pressure_relieved and progress.input_blocked == null);
+        try std.testing.expectEqual(unread.len - tail.len, progress.consumed);
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+        try std.testing.expectEqual(@as(u16, 8), terminal.consequenceCount());
+        for (2..8) |id| try terminal.consumeConsequence(id);
+        try std.testing.expectEqualStrings("type=write:id=old", terminal.consequenceHead().?.clipboard.payload);
+        try terminal.consumeConsequence(8);
+        const last = terminal.consequenceHead().?.clipboard;
+        try std.testing.expectEqualStrings(if (ending[0] == 'X') "" else "type=write:id=" ++ route ++ "\x1b", last.payload);
+        try terminal.consumeConsequence(9);
+        try std.testing.expectEqual(tail.len, (try terminal.feedAtServiceBoundary(unread[progress.consumed..], 3)).consumed);
+        try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+    }
+}
+
 fn consumeOneConsequenceThenFail(machine: *Terminal) Terminal.FeedError!void {
     const head = machine.consequenceHead() orelse return error.ConsequencePressure;
     machine.consumeConsequence(head.id()) catch |failure| switch (failure) {

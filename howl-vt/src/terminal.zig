@@ -3745,12 +3745,8 @@ fn escDispatchProcess(final: u8, intermediates: []const u8) ?SemanticEvent {
 }
 
 /// Apply one parser event and report whether terminal or title state changed.
-fn applyParserEvent(
-    vt: *Terminal,
-    event: parser_mod.Event,
-    consequence_pressure_relief: ?ConsequencePressureRelief,
-    consequence_pressure_relieved: *bool,
-) TerminalFeedError!EventEffect {
+fn applyParserEvent(stream: *TerminalStream, event: parser_mod.Event) TerminalFeedError!EventEffect {
+    const vt = stream.terminal;
     switch (event) {
         .invoke_charset => |slot| {
             const changed = vt.charset.selectGl(slot);
@@ -3793,12 +3789,7 @@ fn applyParserEvent(
         vt.graphics.generation()
     else
         null;
-    const changed = try applySemanticWithPressure(
-        vt,
-        semantic,
-        consequence_pressure_relief,
-        consequence_pressure_relieved,
-    );
+    const changed = try applySemanticWithPressure(stream, semantic);
     var mutations = semanticMutationSet(
         semantic,
         changed,
@@ -3844,21 +3835,28 @@ fn cursorOrBracketOnly(event: SemanticEvent) bool {
     }
 }
 
-fn applySemanticWithPressure(
-    vt: *Terminal,
-    event: SemanticEvent,
-    consequence_pressure_relief: ?ConsequencePressureRelief,
-    consequence_pressure_relieved: *bool,
-) TerminalFeedError!bool {
+fn applySemanticWithPressure(stream: *TerminalStream, event: SemanticEvent) TerminalFeedError!bool {
+    const vt = stream.terminal;
     while (true) {
         return applySemantic(vt, event) catch |failure| switch (failure) {
+            error.OutOfMemory => {
+                // Only packet retention can fail here, before FIFO commit.
+                // Errors from a caller's relief callback still propagate.
+                if (!stream.service_boundary or event != .kitty_clipboard_packet) return failure;
+                std.debug.assert(vt.stream_state.pending_input == null);
+                vt.stream_state.pending_input = .{
+                    .work = .{ .clipboard_packet = event.kitty_clipboard_packet },
+                    .failure = error.OutOfMemory,
+                };
+                return false;
+            },
             error.ConsequencePressure => {
-                const relieve = consequence_pressure_relief orelse return failure;
+                const relieve = stream.consequence_pressure_relief orelse return failure;
                 const retained_before = vt.consequences.count();
                 try relieve(vt);
                 if (vt.consequences.count() >= retained_before)
                     return error.ConsequencePressure;
-                consequence_pressure_relieved.* = true;
+                stream.consequence_pressure_relieved = true;
                 continue;
             },
             else => return failure,
@@ -4646,7 +4644,7 @@ const TerminalStream = struct {
     terminal: *Terminal,
     consequence_pressure_relief: ?ConsequencePressureRelief = null,
     consequence_pressure_relieved: bool = false,
-    retain_kitty_reply_pressure: bool = false,
+    service_boundary: bool = false,
     // Transient feed-local facts, never retained on Terminal or per-byte results.
     synchronized_output: TerminalSynchronizedOutputProgress = .{},
     synchronized_output_held: bool = false,
@@ -4738,7 +4736,12 @@ const TerminalStream = struct {
         }
 
         const phases = state.parser.next(byte);
-        if (state.parser.takeStringControlFailed()) |err| return err;
+        if (state.parser.takeStringControlFailed()) |err| {
+            if (!self.service_boundary or !state.parser.clipboardCaptureActive()) return err;
+            std.debug.assert(state.pending_input == null);
+            state.pending_input = .{ .work = .{ .clipboard_byte = byte }, .failure = err };
+            return .{ .byte_count = 1, .mutations = .{} };
+        }
 
         for (phases) |phase| {
             if (phase) |action| {
@@ -4751,7 +4754,7 @@ const TerminalStream = struct {
         return .{ .byte_count = 1, .mutations = mutations };
     }
 
-    // Record an admitted parser action, including a resumed completed APC,
+    // Record an admitted parser action, including resumed APC and OSC packets,
     // through the same semantic and synchronized-output owner.
     fn applyRecordedAction(self: *TerminalStream, action: parser_mod.Action) TerminalFeedError!MutationSet {
         const graphics_before = self.terminal.graphics.generation();
@@ -4802,26 +4805,42 @@ const TerminalStream = struct {
         return (try self.consumeSlice(false, bytes)).summary;
     }
 
+    // Relief can remove a head and admit a new packet without changing
+    // the count. A resumed action must yield on the same facts as a new one.
+    const ServiceBoundary = struct {
+        reply_bytes: usize,
+        count: u16,
+        head_id: ?u64,
+
+        fn reached(before: ServiceBoundary, stream: *const TerminalStream, mutations: MutationSet) bool {
+            const vt = stream.terminal;
+            if (vt.reply_buffer.len() != before.reply_bytes or stream.synchronized_output.ended) return true;
+            if (!mutations.stateChanged()) return false;
+            if (vt.consequences.count() != before.count) return true;
+            if (before.count == 0) return false;
+            const head = vt.consequenceHead() orelse return true;
+            return head.id() != before.head_id;
+        }
+    };
+
     // Both feed contracts share dispatch, mutation observation and commit.
     // Only the service contract resumes retained input and yields at work
     // boundaries; compile the boundary checks out of whole-slice feeding.
     fn consumeSlice(self: *TerminalStream, comptime service: bool, bytes: []const u8) TerminalFeedError!TerminalFeedProgress {
-        self.retain_kitty_reply_pressure = service;
+        self.service_boundary = service;
         var summary: TerminalFeedSummary = .{ .mutations = .{} };
         self.synchronized_output = .{};
         self.synchronized_output_held = self.terminal.synchronizedOutput();
         const before = MutationObservation.capture(self.terminal);
         errdefer self.terminal.completeStreamMutation(&summary.mutations, self.content_mode_changed);
-        const replies_before = if (service) self.terminal.reply_buffer.len() else 0;
-        const consequences_before = if (service) self.terminal.consequences.count() else 0;
-        const consequence_head_before = if (service)
-            if (self.terminal.consequenceHead()) |head| head.id() else null
-        else
-            null;
+        const boundary: ServiceBoundary = if (service) .{
+            .reply_bytes = self.terminal.reply_buffer.len(),
+            .count = self.terminal.consequences.count(),
+            .head_id = if (self.terminal.consequenceHead()) |head| head.id() else null,
+        } else undefined;
         var consumed: usize = 0;
         var input_blocked: ?stream_state_mod.InputBlock = if (service) try self.resumeInput(&summary) else null;
-        // A resumed packet can emit a reply without consuming new bytes.
-        if (input_blocked == null and (!service or self.terminal.reply_buffer.len() == replies_before)) {
+        if (input_blocked == null and (!service or !boundary.reached(self, summary.mutations))) {
             while (consumed < bytes.len) {
                 const byte = bytes[consumed];
                 if (self.terminal.stream_state.parser.groundPrintableAscii(byte)) {
@@ -4853,15 +4872,7 @@ const TerminalStream = struct {
                     input_blocked = pending.failure;
                     break;
                 }
-                if (service) {
-                    if (self.terminal.reply_buffer.len() != replies_before or self.synchronized_output.ended) break;
-                    // Only a semantic mutation can retain a consequence.
-                    if (!action.mutations.stateChanged()) continue;
-                    if (self.terminal.consequences.count() != consequences_before) break;
-                    if (consequences_before == 0) continue;
-                    const head = self.terminal.consequenceHead();
-                    if ((if (head) |value| value.id() else null) != consequence_head_before) break;
-                }
+                if (service and boundary.reached(self, action.mutations)) break;
             }
         }
         before.mergeInto(MutationObservation.capture(self.terminal), &summary.mutations);
@@ -4880,12 +4891,21 @@ const TerminalStream = struct {
         var input_blocked: ?stream_state_mod.InputBlock = null;
         if (self.terminal.stream_state.pending_input) |pending| {
             const changed = switch (pending.work) {
-                .kitty_packet => resumed: {
+                .clipboard_byte => |byte| {
                     self.terminal.stream_state.pending_input = null;
-                    summary.mutations.merge(try self.applyRecordedAction(.apc_end));
-                    if (self.terminal.stream_state.pending_input) |blocked|
-                        input_blocked = blocked.failure;
-                    break :resumed false;
+                    const action = try self.nextSummary(&.{byte});
+                    std.debug.assert(action.byte_count == 1);
+                    summary.mutations.merge(action.mutations);
+                    return self.terminal.inputBlockReason();
+                },
+                .kitty_packet, .clipboard_packet => {
+                    const action: parser_mod.Action = if (pending.work == .kitty_packet)
+                        .apc_end
+                    else
+                        .{ .osc_dispatch = .{ .kitty_clipboard = .{ .payload = pending.work.clipboard_packet, .term = .st } } };
+                    self.terminal.stream_state.pending_input = null;
+                    summary.mutations.merge(try self.applyRecordedAction(action));
+                    return self.terminal.inputBlockReason();
                 },
                 .codepoint => |value| self.terminal.screen_state.active().writeCodepointGrowing(value) catch |failure| blocked: {
                     self.terminal.stream_state.pending_input.?.failure = failure;
@@ -5190,12 +5210,7 @@ const TerminalStream = struct {
                 }
             }
         }
-        return try applyParserEvent(
-            self.terminal,
-            event,
-            self.consequence_pressure_relief,
-            &self.consequence_pressure_relieved,
-        );
+        return try applyParserEvent(self, event);
     }
 
     fn startDcs(self: *TerminalStream, hook: parser_mod.DcsHook) TerminalFeedError!EventEffect {
@@ -5225,12 +5240,7 @@ const TerminalStream = struct {
         }
         const event = state.dcs.event();
         defer state.dcs.reset();
-        return try applyParserEvent(
-            self.terminal,
-            event,
-            self.consequence_pressure_relief,
-            &self.consequence_pressure_relieved,
-        );
+        return try applyParserEvent(self, event);
     }
 
     fn applySixel(self: *TerminalStream, payload: []const u8, params: []const i32) TerminalFeedError!EventEffect {
@@ -5317,7 +5327,7 @@ const TerminalStream = struct {
             defer if (self.terminal.stream_state.pending_input == null) capture.reset();
             const changed = applyKittyGraphicsPacket(self.terminal, capture.payload()[1..]) catch |failure| switch (failure) {
                 error.ReplyPressure => {
-                    if (!self.retain_kitty_reply_pressure) return error.ReplyLimit;
+                    if (!self.service_boundary) return error.ReplyLimit;
                     std.debug.assert(self.terminal.stream_state.pending_input == null);
                     self.terminal.stream_state.pending_input = .{ .work = .kitty_packet, .failure = error.ReplyLimit };
                     return discardedStringControl();
@@ -5332,12 +5342,7 @@ const TerminalStream = struct {
         };
         defer capture.reset();
         return .{
-            .changed = try applySemanticWithPressure(
-                self.terminal,
-                .{ .string_payload = payload },
-                self.consequence_pressure_relief,
-                &self.consequence_pressure_relieved,
-            ),
+            .changed = try applySemanticWithPressure(self, .{ .string_payload = payload }),
         };
     }
 
@@ -7426,8 +7431,8 @@ pub const Terminal = struct {
     /// or retained input pressure. Continue at the reported `consumed` offset.
     /// Drain replies for ReplyLimit, or release input-storage pressure, then
     /// retry with the unread suffix (empty if the operation ended the read).
-    /// A blocked retry consumes zero bytes; a resumed reply may also end a
-    /// prefix before consuming any suffix. Defer geometry changes until recovery.
+    /// A blocked retry consumes zero bytes. A resumed reply or clipboard
+    /// request can also yield before any suffix. Defer geometry changes until recovery.
     pub fn feedAtServiceBoundary(
         self: *Terminal,
         bytes: []const u8,
@@ -7774,6 +7779,7 @@ pub const Terminal = struct {
         self.stream_state.parser.resetTextEncoding();
         if (self.stream_state.pending_input) |pending| {
             if (pending.work == .kitty_packet) self.stream_state.string.reset();
+            if (pending.work == .clipboard_byte) self.stream_state.parser.reset();
         }
         self.stream_state.pending_input = null;
         self.reply_buffer.resetFraming();

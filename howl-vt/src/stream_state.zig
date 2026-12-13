@@ -264,9 +264,19 @@ pub const LineFeed = enum { index, next_line, next_line_tab };
 
 /// Owns decoded work until it can continue without replaying bytes.
 pub const PendingInput = struct {
-    // Sized text borrows the OSC parser buffer; kitty_packet uses the
+    // Sized text and clipboard packets borrow the OSC buffer. kitty_packet uses the
     // completed StringCapture. Neither capture may be reused before recovery.
-    work: union(enum) { codepoint: u21, repeat: u16, scroll_up: u16, archive_display: u16, sized_text: struct { payload: []const u8, offset: usize }, line_feed: LineFeed, kitty_packet },
+    work: union(enum) {
+        codepoint: u21,
+        repeat: u16,
+        scroll_up: u16,
+        archive_display: u16,
+        sized_text: struct { payload: []const u8, offset: usize },
+        line_feed: LineFeed,
+        kitty_packet,
+        clipboard_byte: u8,
+        clipboard_packet: []const u8,
+    },
     failure: InputBlock,
 };
 
