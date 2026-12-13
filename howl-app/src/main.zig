@@ -438,8 +438,8 @@ pub const App = struct {
             },
         };
         return switch (ticket.location) {
-            .clipboard => if (self.clipboard) |*channel| channel.beginKitty(ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
-            .primary => if (self.primary) |*channel| channel.beginKitty(ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
+            .clipboard => if (self.clipboard) |*channel| channel.beginKitty(&self.broker.?.read_budget, ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
+            .primary => if (self.primary) |*channel| channel.beginKitty(&self.broker.?.read_budget, ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
         };
     }
 

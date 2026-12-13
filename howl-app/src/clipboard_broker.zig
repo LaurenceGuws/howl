@@ -53,32 +53,91 @@ pub const Prompt = struct {
     named_read: bool,
 };
 
-/// One allocation after consent. The provider moves it to the broker
-/// only at complete EOF. Missing and empty types have equal end offsets.
+/// Shared read-storage capacity, including replies detached into workers.
+/// Count mapped payload capacity, not wire bytes or just the active slot.
+pub const ReadBudget = struct {
+    /// Two full-size reads may coexist; additional growth is refused.
+    pub const limit = 2 * Terminal.KittyWriteData.max_bytes;
+    held: std.atomic.Value(usize) = .init(0),
+    // Production uses the Linux page allocator. A fault witness may wrap
+    // it, but growth must never copy and free plaintext behind our back.
+    pages: std.mem.Allocator = std.heap.page_allocator,
+
+    /// Current reserved payload capacity across every live batch.
+    pub fn retained(self: *const ReadBudget) usize {
+        return self.held.load(.acquire);
+    }
+
+    fn reserve(self: *ReadBudget, bytes: usize) error{ReadBudget}!void {
+        var prior = self.held.load(.monotonic);
+        while (true) {
+            if (bytes > limit - prior) return error.ReadBudget;
+            prior = self.held.cmpxchgWeak(prior, prior + bytes, .acq_rel, .monotonic) orelse return;
+        }
+    }
+
+    fn release(self: *ReadBudget, bytes: usize) void {
+        const prior = self.held.fetchSub(bytes, .acq_rel);
+        std.debug.assert(prior >= bytes);
+    }
+};
+
+/// One batch after consent, with payload pages acquired only on progress.
+/// Retain offsets until all formats are complete, then lend stable slices
+/// to VT. The same budget lease survives broker-to-worker handoff.
 pub const Batch = struct {
-    /// Shared on-demand storage across all formats.
-    pub const limit = 1024 * 1024;
+    /// Symmetric decoded read/write capacity, across all requested formats.
+    pub const limit = Terminal.KittyWriteData.max_bytes;
     allocator: std.mem.Allocator,
+    budget: *ReadBudget,
     ticket: Ticket,
     requested: Inventory,
     deadline_ns: u64,
-    data: [limit]u8 = undefined,
+    data: []u8 = &.{},
     used: usize = 0,
+    ends: [Inventory.max_names]u32 = undefined,
     items: [Inventory.max_names]Terminal.KittyRepresentation = undefined,
     stream: Terminal.KittyReadStream = undefined,
     count: u16 = 0,
     offset: u16 = 0,
 
     /// Retain one immutable list for both the receive and reply paths.
-    pub fn create(a: std.mem.Allocator, ticket: Ticket, requested: Inventory, deadline: u64) !*Batch {
+    pub fn create(a: std.mem.Allocator, budget: *ReadBudget, ticket: Ticket, requested: Inventory, deadline: u64) !*Batch {
         const result = try a.create(Batch);
-        result.* = .{ .allocator = a, .ticket = ticket, .requested = requested, .deadline_ns = deadline };
+        result.* = .{ .allocator = a, .budget = budget, .ticket = ticket, .requested = requested, .deadline_ns = deadline };
         return result;
     }
 
-    /// Include any partially received suffix on failure or cancellation.
+    /// Grow only for received bytes. Linux page remap moves the mapping,
+    /// not a copied plaintext allocation; never fall back to realloc.
+    /// Growth failure retains the original mapping and its exact charge.
+    pub fn append(self: *Batch, bytes: []const u8) error{ ClipboardLimit, ReadBudget, OutOfMemory }!void {
+        std.debug.assert(self.count < self.requested.count);
+        if (bytes.len > limit - self.used) return error.ClipboardLimit;
+        const needed = self.used + bytes.len;
+        if (needed > self.data.len) {
+            var capacity = @max(self.data.len, 64 * 1024);
+            while (capacity < needed) capacity *= 2;
+            const extra = capacity - self.data.len;
+            try self.budget.reserve(extra);
+            errdefer self.budget.release(extra);
+            const pages = self.budget.pages;
+            self.data = if (self.data.len == 0)
+                try pages.alloc(u8, capacity)
+            else
+                pages.remap(self.data, capacity) orelse return error.OutOfMemory;
+        }
+        @memcpy(self.data[self.used..needed], bytes);
+        self.used = needed;
+    }
+
+    /// Erase the complete received prefix, including a cancelled format.
+    /// Release the charge only after freeing the backing mapping.
     pub fn destroy(self: *Batch) void {
         std.crypto.secureZero(u8, self.data[0..self.used]);
+        const capacity = self.data.len;
+        self.budget.pages.free(self.data);
+        self.budget.release(capacity);
         self.allocator.destroy(self);
     }
 
@@ -89,14 +148,25 @@ pub const Batch = struct {
     }
 
     /// Seal one complete or unavailable representation.
-    pub fn finish(self: *Batch, end: usize) void {
-        std.debug.assert(self.used <= end and end <= self.data.len);
+    pub fn finish(self: *Batch) void {
         const mime = self.current().?;
-        // The allocation stays pinned through the final PTY write turn.
-        self.items[self.count] = .{ .mime = mime, .bytes = self.data[self.used..end] };
+        self.ends[self.count] = @intCast(self.used);
         self.offset += @intCast(mime.len + 1);
-        self.used = end;
         self.count += 1;
+    }
+
+    // Only the broker calls this after complete provider handoff. No
+    // further growth is possible once the immutable borrows are exposed.
+    fn representations(self: *Batch) []const Terminal.KittyRepresentation {
+        std.debug.assert(self.count == self.requested.count);
+        var names = std.mem.tokenizeScalar(u8, self.requested.bytes[0..self.requested.len], '\n');
+        var start: usize = 0;
+        for (self.ends[0..self.count], self.items[0..self.count]) |end, *item| {
+            item.* = .{ .mime = names.next().?, .bytes = self.data[start..end] };
+            start = end;
+        }
+        std.debug.assert(start == self.used and names.next() == null);
+        return self.items[0..self.count];
     }
 };
 
@@ -223,6 +293,7 @@ pub const Broker = struct {
     paste_events: bool = false,
     pastes: std.EnumArray(Terminal.KittyLocation, ?PendingPaste) = .initFill(null),
     requested: Inventory = .{},
+    read_budget: ReadBudget = .{},
 
     /// Initialize one broker shared by the process's selected workers.
     pub fn init(io: std.Io) Broker {
@@ -257,6 +328,7 @@ pub const Broker = struct {
         self.grants = .initFill(null);
         self.pastes = .initFill(null);
         self.clear();
+        std.debug.assert(self.read_budget.retained() == 0);
     }
 
     fn clear(self: *Broker) void {
@@ -482,7 +554,7 @@ pub const Broker = struct {
             return true;
         }
         if (result) |batch| {
-            if (!std.meta.eql(batch.ticket, ticket) or batch.count != slot.read_count or
+            if (batch.budget != &self.read_budget or !std.meta.eql(batch.ticket, ticket) or batch.count != slot.read_count or
                 !std.mem.eql(u8, batch.requested.bytes[0..batch.requested.len], self.requested.bytes[0..self.requested.len]))
             {
                 batch.destroy();
@@ -710,13 +782,13 @@ pub const Broker = struct {
                             if (slot.stream_required or batch.used > Terminal.kitty_snapshot_limit) {
                                 const out = destination orelse return .waiting;
                                 if (out.* != null) return .waiting;
-                                batch.stream = try terminal.takeKittyClipboardStream(slot.ticket.start, slot.ticket.location, batch.items[0..batch.count]);
+                                batch.stream = try terminal.takeKittyClipboardStream(slot.ticket.start, slot.ticket.location, batch.representations());
                                 self.commitRead(slot);
                                 out.* = batch;
                                 self.slot = null;
                                 return .progressed;
                             }
-                            try terminal.replyKittyClipboardPayload(slot.ticket.start, slot.ticket.location, batch.items[0..batch.count]);
+                            try terminal.replyKittyClipboardPayload(slot.ticket.start, slot.ticket.location, batch.representations());
                             self.commitRead(slot);
                         } else try terminal.replyKittyClipboardRead(slot.ticket.start, .busy);
                         self.clear();
@@ -1290,13 +1362,90 @@ fn approveRead(broker: *Broker, terminal: *Terminal, now: u64) !Ticket {
     return ticket;
 }
 
-fn testBatch(ticket: Ticket, data: []const u8) !*Batch {
+fn testBatch(budget: *ReadBudget, ticket: Ticket, data: []const u8) !*Batch {
     var requested: Inventory = .{};
     try requested.append("a");
-    const batch = try Batch.create(std.testing.allocator, ticket, requested, deadline_ns);
-    @memcpy(batch.data[0..data.len], data);
-    batch.finish(data.len);
+    const batch = try Batch.create(std.testing.allocator, budget, ticket, requested, deadline_ns);
+    errdefer batch.destroy();
+    try batch.append(data);
+    batch.finish();
     return batch;
+}
+
+test "Kitty read grows only for progress and retains exact aggregate capacity until retirement" {
+    const a = std.testing.allocator;
+    var budget: ReadBudget = .{};
+    var requested: Inventory = .{};
+    try requested.append("a");
+    try requested.append("b");
+    const ticket: Ticket = .{ .owner = 1, .epoch = 2, .start = 3, .location = .clipboard };
+    const first = try Batch.create(a, &budget, ticket, requested, deadline_ns);
+    defer first.destroy();
+    const second = try Batch.create(a, &budget, ticket, requested, deadline_ns);
+    var second_live = true;
+    defer if (second_live) second.destroy();
+    const third = try Batch.create(a, &budget, ticket, requested, deadline_ns);
+    defer third.destroy();
+    try std.testing.expectEqual(0, budget.retained());
+    const quantum = 64 * 1024;
+    const block: [quantum]u8 = @splat(0x9d);
+    try first.append("abc");
+    first.finish();
+    try std.testing.expectEqual(quantum, budget.retained());
+    for (0..Batch.limit / quantum - 1) |_| try first.append(&block);
+    try first.append(block[0 .. quantum - 3]);
+    try std.testing.expectEqual(Batch.limit, first.used);
+    try std.testing.expectEqual(Batch.limit, budget.retained());
+    try std.testing.expectError(error.ClipboardLimit, first.append(&.{1}));
+    first.finish();
+    const items = first.representations();
+    try std.testing.expectEqualStrings("a", items[0].mime);
+    try std.testing.expectEqualStrings("abc", items[0].bytes);
+    try std.testing.expectEqualStrings("b", items[1].mime);
+    try std.testing.expectEqual(Batch.limit - 3, items[1].bytes.len);
+    for (0..Batch.limit / quantum - 1) |i| try std.testing.expectEqualSlices(u8, &block, items[1].bytes[i * quantum ..][0..quantum]);
+    try std.testing.expectEqualSlices(u8, block[0 .. quantum - 3], items[1].bytes[items[1].bytes.len - (quantum - 3) ..]);
+    for (0..Batch.limit / quantum) |_| try second.append(&block);
+    try std.testing.expectEqual(ReadBudget.limit, budget.retained());
+    try std.testing.expectError(error.ReadBudget, third.append("x"));
+    try std.testing.expectEqual(0, third.data.len);
+    try std.testing.expectEqual(0, third.used);
+    try std.testing.expectEqual(ReadBudget.limit, budget.retained());
+    second.destroy();
+    second_live = false;
+    try std.testing.expectEqual(Batch.limit, budget.retained());
+    try third.append("x");
+    try std.testing.expectEqual(Batch.limit + quantum, budget.retained());
+    try std.testing.expectEqualStrings("abc", items[0].bytes);
+}
+
+test "Kitty read failed mapping growth preserves bytes and releases only the failed reservation" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{});
+    var budget: ReadBudget = .{ .pages = failing.allocator() };
+    var requested: Inventory = .{};
+    try requested.append("a");
+    const ticket: Ticket = .{ .owner = 1, .epoch = 2, .start = 3, .location = .clipboard };
+    const batch = try Batch.create(a, &budget, ticket, requested, deadline_ns);
+    defer batch.destroy();
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, batch.append("first"));
+    try std.testing.expectEqual(0, budget.retained());
+    failing.fail_index = std.math.maxInt(usize);
+    try batch.append("first");
+    const before = batch.data.len;
+    const block: [64 * 1024]u8 = @splat(0x52);
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, batch.append(&block));
+    try std.testing.expectEqual(before, budget.retained());
+    try std.testing.expectEqualStrings("first", batch.data[0..batch.used]);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try batch.append(&block);
+    try std.testing.expectEqual(2 * before, budget.retained());
+    batch.finish();
+    const items = batch.representations();
+    try std.testing.expectEqualStrings("first", items[0].bytes[0..5]);
+    try std.testing.expectEqualSlices(u8, &block, items[0].bytes[5..]);
 }
 
 test "Kitty read consent is single use and revocable through final atomic admission" {
@@ -1316,7 +1465,7 @@ test "Kitty read consent is single use and revocable through final atomic admiss
         switch (reason) {
             .focus => broker.setFocus(null, 2),
             .replaced => {
-                try std.testing.expect(broker.recordRead(ticket, try testBatch(ticket, "private"), 2));
+                try std.testing.expect(broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, "private"), 2));
                 try std.testing.expect(broker.supersede(.clipboard));
             },
             .reset => terminal.hardReset(),
@@ -1327,7 +1476,7 @@ test "Kitty read consent is single use and revocable through final atomic admiss
             try std.testing.expectEqualStrings("", terminal.replyBytes());
             try terminal.declineKittyClipboard(ticket.start);
         } else try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, if (reason == .expired) 1 + deadline_ns else 2));
-        try std.testing.expect(!broker.recordRead(ticket, try testBatch(ticket, "stale"), 2));
+        try std.testing.expect(!broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, "stale"), 2));
         try std.testing.expectEqualStrings(payload_denied, terminal.replyBytes());
         try terminal.consumeReplyBytes(terminal.replyBytes().len);
         broker.setFocus(owner, 0);
@@ -1346,7 +1495,7 @@ test "Kitty approved bytes stay immutable under pressure and retries never fetch
     broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
     const ticket = try approveRead(&broker, &terminal, 1);
     var bytes = "safe".*;
-    try std.testing.expect(broker.recordRead(ticket, try testBatch(ticket, &bytes), 2));
+    try std.testing.expect(broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, &bytes), 2));
     bytes[0] = 'X';
     while (terminal.replyBytes().len < 65532) {
         const before = terminal.replyBytes().len;
@@ -1357,7 +1506,7 @@ test "Kitty approved bytes stay immutable under pressure and retries never fetch
     try std.testing.expectError(error.ReplyLimit, broker.service(&terminal, 2));
     try std.testing.expectEqual(65532, terminal.replyBytes().len);
     try std.testing.expect(broker.takeRead(ticket, 2) == null);
-    try std.testing.expect(!broker.recordRead(ticket, try testBatch(ticket, "changed"), 2));
+    try std.testing.expect(!broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, "changed"), 2));
     try terminal.consumeReplyBytes(terminal.replyBytes().len);
     try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
     try std.testing.expectEqualStrings("\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DATA:id=r:mime=YQ==;c2FmZQ==\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\", terminal.replyBytes());
@@ -1375,7 +1524,7 @@ test "Kitty read allocation failure preserves the request and revocation erases 
     defer terminal.deinit();
     broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
     const ticket = try approveRead(&broker, &terminal, 1);
-    try std.testing.expect(broker.recordRead(ticket, try testBatch(ticket, "private"), 2));
+    try std.testing.expect(broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, "private"), 2));
     const sequence = terminal.semanticSequence();
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
@@ -1478,14 +1627,14 @@ test "Kitty one consent covers exact ordered formats and discards incomplete or 
         try std.testing.expect(broker.takeRead(ticket, 1) == null);
         try std.testing.expectEqualStrings("a\nb\n", requested.bytes[0..requested.len]);
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try std.testing.expectError(error.OutOfMemory, Batch.create(failing.allocator(), ticket, requested, deadline_ns));
-        const batch = try Batch.create(a, ticket, requested, deadline_ns);
+        try std.testing.expectError(error.OutOfMemory, Batch.create(failing.allocator(), &broker.read_budget, ticket, requested, deadline_ns));
+        const batch = try Batch.create(a, &broker.read_budget, ticket, requested, deadline_ns);
         try std.testing.expectEqualStrings("a", batch.current().?);
-        batch.data[0] = 0;
-        batch.finish(1);
+        try batch.append(&.{0});
+        batch.finish();
         try std.testing.expectEqualStrings("b", batch.current().?);
-        batch.data[1] = 255;
-        if (outcome != .partial) batch.finish(2);
+        try batch.append(&.{255});
+        if (outcome != .partial) batch.finish();
         if (outcome == .wrong) batch.requested.bytes[2] = 'c';
         if (outcome == .revoked) try std.testing.expect(broker.supersede(.clipboard));
         try std.testing.expectEqual(outcome != .revoked, broker.recordRead(ticket, batch, 2));
@@ -1517,8 +1666,8 @@ test "Kitty repeated routing overhead selects the worker stream and remains revo
     const ticket = broker.prompt(1).?.ticket;
     try std.testing.expect(broker.decide(ticket, .once, 1));
     const requested = broker.takeRead(ticket, 1).?.requested;
-    const batch = try Batch.create(a, ticket, requested, deadline_ns);
-    for (0..3) |_| batch.finish(0);
+    const batch = try Batch.create(a, &broker.read_budget, ticket, requested, deadline_ns);
+    for (0..3) |_| batch.finish();
     try std.testing.expect(broker.recordRead(ticket, batch, 2));
     try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 2));
     try std.testing.expectEqualStrings("", terminal.replyBytes());
@@ -1570,8 +1719,8 @@ test "primary read permissions bind the selection through snapshot admission" {
         try std.testing.expect(broker.decide(ticket, .once, 4));
         try std.testing.expect(broker.takeRead(wrong, 4) == null);
         try std.testing.expect(broker.takeRead(ticket, 4) != null);
-        try std.testing.expect(!broker.recordRead(wrong, try testBatch(wrong, "leak"), 4));
-        try std.testing.expect(broker.recordRead(ticket, try testBatch(ticket, "x"), 4));
+        try std.testing.expect(!broker.recordRead(wrong, try testBatch(&broker.read_budget, wrong, "leak"), 4));
+        try std.testing.expect(broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, "x"), 4));
         try std.testing.expect(!broker.updateFocus(owner, .{ .clipboard = .oversized, .primary = .ready }, 5));
         try std.testing.expect(!broker.supersede(.clipboard));
         if (replace) try std.testing.expect(broker.supersede(.primary));
@@ -1645,7 +1794,7 @@ test "Kitty timed consent requires a named payload and commits only after a succ
         try std.testing.expect(broker.decide(ticket, decision, 2));
         if (decision != .deny) {
             try std.testing.expect(broker.takeRead(ticket, 2).?.authority == .gesture);
-            try std.testing.expect(broker.recordRead(ticket, if (i == 1) null else try testBatch(ticket, "x"), 3));
+            try std.testing.expect(broker.recordRead(ticket, if (i == 1) null else try testBatch(&broker.read_budget, ticket, "x"), 3));
             if (i == 2) try std.testing.expect(broker.supersede(.clipboard));
         }
         try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 3));
@@ -1672,7 +1821,7 @@ test "Kitty timed reads retain the original deadline and end on focus offer rese
         const origin = broker.prompt(1).?.ticket;
         try std.testing.expect(broker.decide(origin, .timed, 1));
         try std.testing.expect(broker.takeRead(origin, 1).?.authority == .gesture);
-        try std.testing.expect(broker.recordRead(origin, try testBatch(origin, "x"), 2));
+        try std.testing.expect(broker.recordRead(origin, try testBatch(&broker.read_budget, origin, "x"), 2));
         try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 2));
         try terminal.consumeReplyBytes(terminal.replyBytes().len);
         try std.testing.expect(!broker.supersede(.primary));
@@ -1683,7 +1832,7 @@ test "Kitty timed reads retain the original deadline and end on focus offer rese
         try std.testing.expect(repeat.start != origin.start);
         try std.testing.expectEqualDeep(origin, broker.takeRead(repeat, 10).?.authority.timed);
         try std.testing.expectEqual(1 + deadline_ns, broker.deadlineFor(owner).?);
-        try std.testing.expect(broker.recordRead(repeat, if (reason == .failure) null else try testBatch(repeat, "x"), 11));
+        try std.testing.expect(broker.recordRead(repeat, if (reason == .failure) null else try testBatch(&broker.read_budget, repeat, "x"), 11));
         try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 11));
         try terminal.consumeReplyBytes(terminal.replyBytes().len);
         switch (reason) {
@@ -1717,7 +1866,7 @@ test "Kitty timed read cannot become reusable behind a full VT reply queue" {
     const ticket = broker.prompt(1).?.ticket;
     try std.testing.expect(broker.decide(ticket, .timed, 1));
     try std.testing.expect(broker.takeRead(ticket, 1) != null);
-    try std.testing.expect(broker.recordRead(ticket, try testBatch(ticket, "private"), 2));
+    try std.testing.expect(broker.recordRead(ticket, try testBatch(&broker.read_budget, ticket, "private"), 2));
     while (terminal.replyBytes().len < 65532) {
         const summary = try terminal.feed("\x1b[5n");
         try std.testing.expect(!summary.titleChanged());
@@ -1769,7 +1918,7 @@ test "Kitty paste password arms on complete delivery and is spent before a succe
         const admission = broker.takeRead(ticket, 4).?;
         try std.testing.expectEqualDeep(event.digest, admission.authority.paste);
         try std.testing.expect(broker.pastes.get(.clipboard) == null);
-        try std.testing.expect(broker.recordRead(ticket, if (success) try testBatch(ticket, "x") else null, 4));
+        try std.testing.expect(broker.recordRead(ticket, if (success) try testBatch(&broker.read_budget, ticket, "x") else null, 4));
         try std.testing.expectEqual(Service.progressed, try broker.service(&terminal, 4));
         try std.testing.expectEqualStrings(if (success) "\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DATA:id=r:mime=YQ==;eA==\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\" else "\x1b]5522;type=read:status=EBUSY:id=r\x1b\\", terminal.replyBytes());
         try std.testing.expect(broker.grants.get(.clipboard) == null);

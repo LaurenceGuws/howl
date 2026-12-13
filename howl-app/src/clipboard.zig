@@ -52,10 +52,7 @@ const Read = struct {
     fn discard(self: Read) void {
         switch (self.target) {
             .local => allocator.free(self.storage),
-            .kitty => |batch| {
-                batch.used = self.len;
-                batch.destroy();
-            },
+            .kitty => |batch| batch.destroy(),
         }
     }
 };
@@ -291,35 +288,35 @@ fn Selection(comptime primary: bool) type {
 
         /// One consent, one exact offer and one deadline across the list.
         /// Synchronous completion means no representation was available.
-        pub fn beginKitty(self: *Self, ticket: broker.Ticket, approved: ?Offer, requested: broker.Inventory, now: u64) !?*broker.Batch {
+        pub fn beginKitty(self: *Self, budget: *broker.ReadBudget, ticket: broker.Ticket, approved: ?Offer, requested: broker.Inventory, now: u64) !?*broker.Batch {
             if (ticket.location != location) return error.StaleDataTrigger;
             if (self.read != null or (!primary and try self.owner.pendingDrop() != null)) return error.ReadLimit;
             if (!std.meta.eql(try self.owner.selection(), approved)) return error.ClipboardSuperseded;
-            const batch = try broker.Batch.create(allocator, ticket, requested, now +| total_ns);
+            const batch = try broker.Batch.create(allocator, budget, ticket, requested, now +| total_ns);
             errdefer batch.destroy();
-            return self.nextKitty(batch, approved, 0, now);
+            return self.nextKitty(batch, approved, now);
         }
 
-        fn nextKitty(self: *Self, batch: *broker.Batch, offer: ?Offer, used: usize, now: u64) !?*broker.Batch {
+        fn nextKitty(self: *Self, batch: *broker.Batch, offer: ?Offer, now: u64) !?*broker.Batch {
             while (batch.current()) |mime| {
                 const selected = offer orelse {
-                    batch.finish(used);
+                    batch.finish();
                     continue;
                 };
                 // Platform checks both the original occurrence and MIME.
                 // Even a zero remaining cap must distinguish EOF from overflow.
                 const id = self.owner.receive(selected, mime, now, .{
-                    .max_bytes = batch.data.len - used,
+                    .max_bytes = broker.Batch.limit - batch.used,
                     .deadline_ns = batch.deadline_ns,
                     .idle_ns = idle_ns,
                 }) catch |failure| switch (failure) {
                     error.MimeUnavailable => {
-                        batch.finish(used);
+                        batch.finish();
                         continue;
                     },
                     else => return failure,
                 };
-                self.read = .{ .id = id, .origin = .{ .selection = selected }, .target = .{ .kitty = batch }, .storage = &batch.data, .len = used };
+                self.read = .{ .id = id, .origin = .{ .selection = selected }, .target = .{ .kitty = batch }, .storage = &.{} };
                 return null;
             }
             return batch;
@@ -368,8 +365,8 @@ fn Selection(comptime primary: bool) type {
             self.read = null;
             const batch = read.target.kitty;
             errdefer batch.destroy();
-            batch.finish(read.len);
-            return self.nextKitty(batch, read.origin.selection, read.len, now);
+            batch.finish();
+            return self.nextKitty(batch, read.origin.selection, now);
         }
 
         // On EOF the caller takes the storage before starting any next job.
@@ -392,7 +389,12 @@ fn Selection(comptime primary: bool) type {
                 }
             }
             const interest = try self.owner.interest(read.id);
-            const progress = self.owner.step(read.id, now, try ready(interest.poll), read.storage[read.len..]) catch |failure| {
+            var scratch: [platform.transfer.quantum]u8 = undefined;
+            const destination = switch (read.target) {
+                .local => read.storage[read.len..],
+                .kitty => &scratch,
+            };
+            const progress = self.owner.step(read.id, now, try ready(interest.poll), destination) catch |failure| {
                 // A failed bounded syscall retires its pipe; if admission failed
                 // before service, cancel the still-live exact read instead.
                 if (self.owner.interest(read.id)) |_| {
@@ -411,7 +413,16 @@ fn Selection(comptime primary: bool) type {
                 return failure;
             };
             switch (progress) {
-                .bytes => |count| read.len += count,
+                .bytes => |count| switch (read.target) {
+                    .local => read.len += count,
+                    .kitty => |batch| {
+                        defer std.crypto.secureZero(u8, scratch[0..count]);
+                        batch.append(scratch[0..count]) catch |failure| {
+                            try self.cancel();
+                            return failure;
+                        };
+                    },
+                },
                 .complete => return true,
                 else => {},
             }

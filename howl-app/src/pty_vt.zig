@@ -1138,11 +1138,11 @@ test "committed clipboard stream survives backpressure without interleaving or h
         try std.testing.expectEqual(broker_module.Service.waiting, try broker.service(terminal, 1));
         const ticket = broker.prompt(1).?.ticket;
         try std.testing.expect(broker.decide(ticket, .once, 2));
-        const batch = try Batch.create(a, ticket, broker.takeRead(ticket, 2).?.requested, 100);
-        @memset(batch.data[0..65536], 0xff);
-        batch.finish(65536);
-        batch.data[65536] = 0;
-        batch.finish(65537);
+        const batch = try Batch.create(a, &broker.read_budget, ticket, broker.takeRead(ticket, 2).?.requested, 100);
+        try batch.append(&(@as([65536]u8, @splat(0xff))));
+        batch.finish();
+        try batch.append(&.{0});
+        batch.finish();
         try std.testing.expect(broker.recordRead(ticket, batch, 3));
         try core.writes.append("prior");
         try std.testing.expect(core.clipboardOutbox() == null);
@@ -1151,7 +1151,9 @@ test "committed clipboard stream survives backpressure without interleaving or h
         core.writes.consume(5);
         try std.testing.expectEqual(broker_module.Service.progressed, try broker.serviceInto(terminal, 5, core.clipboardOutbox()));
         try std.testing.expect(terminal.consequenceHead() == null and broker.deadline() == null);
+        try std.testing.expectEqual(128 * 1024, broker.read_budget.retained());
         try std.testing.expect(broker.supersede(.clipboard));
+        try std.testing.expectEqual(128 * 1024, broker.read_budget.retained());
         const total = core.writes.pendingCount();
         try std.testing.expect(total > write_queue_bytes);
         const buffer = try a.alloc(u8, total);
@@ -1169,6 +1171,7 @@ test "committed clipboard stream survives backpressure without interleaving or h
             core.markWriteClosed();
             core.markWriteClosed();
             try std.testing.expect(!core.writePending() and !core.clipboardStreamActive());
+            try std.testing.expectEqual(0, broker.read_budget.retained());
             try std.testing.expectEqual(total - writer.count + 4, core.undelivered_bytes);
             try std.testing.expect(core.readAdmissible());
             core.write_closed = false;
@@ -1183,6 +1186,7 @@ test "committed clipboard stream survives backpressure without interleaving or h
             try std.testing.expect(writer.count - before <= write_bytes_per_turn);
         }
         try std.testing.expect(!core.writePending() and core.writes.stream == null);
+        try std.testing.expectEqual(0, broker.read_budget.retained());
         if (end == .closed) {
             try std.testing.expectEqual(total - writer.count + 4, core.undelivered_bytes);
         } else {

@@ -1758,3 +1758,34 @@ aggregate limits and scheduling. VT owns the terminal wire contract.
 Multiple formats already fit the exact-offer receive API, including an
 EOF probe at zero remaining bytes. Further platform work belongs in the
 independent package when a consumer demonstrates a gap.
+
+## Clipboard capacity and C ABI scope (13 December 2026)
+
+> 1 -> approved comrade the other day I felt like I got ddosed by not being able to copy a big piece of scrollback so aligned
+>
+> 2 -> I'd get the abi up to date if I'm understanding this correctly, we only have 1 consumer atm and its using the zig mod lane so abi is free to move with only tests calling it atm
+>
+> 3 -> happy
+>
+> 4 -> happy
+
+Select symmetric 64 MiB OSC 5522 read and write payload capacity. Keep
+provider EOF, consent, deadlines, exact format order and atomic admission
+unchanged. Grow read backing on received progress; charge its mapped
+capacity across both the broker and detached worker streams. The first
+implementation uses one 128 MiB process-wide read-payload capacity budget
+(two complete maximum batches), separate from VT write staging and Wattle
+publication storage. Contention refuses before OK, not with partial data.
+Ordinary scrollback copying has a separate existing 1 MiB extraction cap
+coupled to the worker input queue. Qualify a separate copy limit rather
+than enlarge the input queue or confuse copy with OSC 5522 read.
+
+Bring the C VT ABI up to date with the canonical Zig owner, without a
+second implementation or compatibility shims for obsolete internal APIs.
+Typed caller-side clipboard transaction operations and mode-consumer
+registration are now in scope for a separate coherent ABI checkpoint.
+No platform clipboard or consent ownership enters VT or its ABI. Preserve
+the existing deliberate security choices: no persisted passwords, no
+reusable write authority, exact one-use paste credentials and scoped
+short-lived read consent. Qualify source requirements individually before
+promoting assessment status. Installation remains separately admitted.

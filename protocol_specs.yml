@@ -43099,7 +43099,8 @@ reconciliation:
 - id: kitty-clipboard-focused-payload-read
   status: resolved-by-scoped-source-selection
   decision_rule: one-approved-selection-request-and-atomic-admission
-  operator_alignment: Continued OSC 5522 coverage on 2026-12-12. The request and byte limits are local implementation choices.
+  operator_alignment: Captain approved symmetric 64 MiB read and write capacity on 2026-12-13. The request and byte
+    limits and shared read capacity budget are local implementation choices; see decisionlog.md.
   accepted_interpretation:
     effect: For ordinary consent, require a fresh gesture on a displayed approval prompt for the exact ordered request. Show the
       format count and selection. Bind approval to the focused pane occurrence, reset epoch, FIFO head and
@@ -43114,8 +43115,10 @@ reconciliation:
       notices and responses. Store no passwords on disk. Accept up to 256 distinct MIME names within the same
       4096 bytes as the inventory, with one separator per name. Reject duplicates, mixed period lists, surrounding
       whitespace and the transport marker. The bare period keeps its separate metadata policy.
-      After approval, receive each offered type once in order, one pipe at a time. All formats share 1 MiB
-      of decoded data and five seconds total. Each pipe may idle for at most one second. Omit DATA for absent
+      After approval, receive each offered type once in order, one pipe at a time. All formats share 64 MiB
+      of decoded data and five seconds total. Acquire backing pages only as payload arrives; bound the process-wide
+      mapped read capacity at 128 MiB including detached worker streams until their final retirement. Capacity
+      contention or failed growth refuses before OK. Each pipe may idle for at most one second. Omit DATA for absent
       or empty formats. Temporary failure, overflow or timeout returns opening EBUSY. Denial, focus loss, expiry
       or observed replacement before admission yields EPERM. Reset revokes even while the denial is blocked.
       Validate the complete immutable batch before committing OK. Small responses enter the VT buffer together.
@@ -43154,6 +43157,8 @@ reconciliation:
     - howl-vt/src/clipboard.zig:appendSnapshot
     - howl-vt/src/clipboard.zig:fitsSnapshot
     - howl-app/src/clipboard_broker.zig:recordRead
+    - howl-app/src/clipboard_broker.zig:ReadBudget
+    - howl-app/src/clipboard_broker.zig:Batch
     - howl-app/src/clipboard_ui.zig:turn
     - howl-app/src/clipboard.zig:beginKitty
     - howl-app/src/clipboard.zig:nextKitty
@@ -43218,6 +43223,12 @@ reconciliation:
     - file: howl-app/src/clipboard_broker.zig
       test: Kitty timed read cannot become reusable behind a full VT reply queue
       relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty read grows only for progress and retains exact aggregate capacity until retirement
+      relation: protocol-family
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty read failed mapping growth preserves bytes and releases only the failed reservation
+      relation: protocol-family
     verified_subset: VT compared a detached response to stepwise framing with 8000 routing bytes, a reset
       and allocation failure armed. Worker tests exercise partial writes, blocked and closed children, reset
       under pressure, exact byte accounting and queue order. Private KWin with an independent SDL 3.4.22 Wayland
@@ -43242,8 +43253,17 @@ reconciliation:
       ext-data-control provider, 2ce6172 listed 256-byte and 4083-byte names but refused both reads before
       any provider callback. Both names now round-trip on both selections. A 4083-byte name fills a 4096-byte
       Wayland offer message including the header, string length and terminator.
+      At the approved 64 MiB bound, the private KWin peer delivered 67108864 bytes on the ordinary selection and
+      two 33554432-byte primary formats in requested order, skipping absent and empty types. Each reply contained
+      16384 exact independently padded packets, DONE and ordered DSR. Adding one byte on either selection returned
+      opening EBUSY without partial data. Replacing a provider after 16 MiB returned EPERM; replacing after committed
+      OK while the child paused preserved all original bytes. Exact descriptor counts recovered. Unit proofs cover
+      on-progress growth, two full batches sharing 128 MiB, refusal/reuse, initial and remap allocation failure,
+      and release after detached worker completion, hangup or close. The former 1 MiB measurements above are historical.
     boundary: Synthetic private Wayland selections only. No persistent grant or external delivery acknowledgement.
-    not_full_because: Reads above 1 MiB are outside this policy. Paste gestures have a separate assessment.
+      The shared capacity counts mapped payload bytes, not other app or provider memory.
+    not_full_because: Actual simultaneous detached-worker exhaustion and recovery, broader routing/allocator schedules
+      and real-client interoperability remain open. Paste gestures have a separate assessment.
   applies_to:
     clauses:
     - kitty_clipboard.envelope

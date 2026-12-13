@@ -508,9 +508,13 @@ ends reuse. Listing formats leaves permission unchanged. Every write
 needs its own fresh release. No password or grant is saved to disk.
 
 Howl reads in request order and skips missing and empty types. All
-formats share 1 MiB of opaque data and a 5 s transfer deadline.
-Each pipe also has a 1 s idle limit. Overflow or timeout returns EBUSY
-before any payload reaches the child. The provider must finish the entire
+formats share 64 MiB of opaque data and a 5 s transfer deadline. Read
+backing grows on received progress in page-sized geometric allocations.
+One 128 MiB mapped-payload capacity budget covers provider receives,
+completed snapshots and detached replies across workers until retirement.
+This is separate from VT write staging and Wattle's publication budget.
+Each pipe also has a 1 s idle limit. Capacity contention, failed growth,
+overflow or timeout returns EBUSY before any payload reaches the child. The provider must finish the entire
 request before Howl commits OK. A small reply fits in the VT queue.
 Above 12 KiB, or when repeated routing could exceed that queue, the
 worker takes the complete batch and releases the shared clipboard slot.
