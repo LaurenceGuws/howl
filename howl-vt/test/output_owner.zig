@@ -2287,6 +2287,31 @@ test "transparent colour metadata retains explicit alpha and host fallback witho
     try std.testing.expectEqualStrings("\x1b]21;transparent_background_color1=rgb:11/22/33@1.0000;transparent_background_color2=rgb:44/55/66@0.2471\x1b\\", owner.replyBytes());
 }
 
+test "mixed rows group effective backgrounds through the last column and retain trailing decoration" {
+    const f = try font(16);
+    defer f.deinit();
+    const owner = try output.Terminal.init(a, f);
+    defer destroy(owner);
+    try owner.resize(2, 8);
+    // A and reversed B have the same background. C and F break runs.
+    try owner.feed("\x1b[?25l\x1b[48;2;1;2;3mA\x1b[49;38;2;1;2;3;7mB\x1b[27mC" ++
+        "\x1b[48;2;1;2;3mD\x1b[38;2;4;5;6;7mE\x1b[27;49mF\x1b[48;2;4;5;6mG\x1b[4mH");
+    try owner.flush();
+    const held = try checkedHold(owner);
+    defer release(owner, held);
+    const s = held.snapshot;
+    const first: output.commands.Color = .{ .r = 1, .g = 2, .b = 3, .a = 255 };
+    const second: output.commands.Color = .{ .r = 4, .g = 5, .b = 6, .a = 255 };
+    try std.testing.expectEqual(@as(usize, 4), s.backgrounds[0].len);
+    for (s.backgrounds[0], [_]i32{ 0, 3, 4, 6 }, [_]u16{ 2, 1, 1, 2 }, [_]output.commands.Color{ first, first, second, second }) |cmd, x, width, color| {
+        try std.testing.expectEqual(x * s.cell_width, cmd.solid.rect.x);
+        try std.testing.expectEqual(width * s.cell_width, cmd.solid.rect.width);
+        try std.testing.expectEqual(color, cmd.solid.color);
+    }
+    try std.testing.expectEqual(@as(usize, 1), s.decorations[0].len);
+    try std.testing.expectEqual(@as(i32, 7) * s.cell_width, s.decorations[0][0].solid.rect.x);
+}
+
 test "WezTerm RGBA cell output retains independent background ink and underline alpha" {
     const f = try font(20);
     defer f.deinit();

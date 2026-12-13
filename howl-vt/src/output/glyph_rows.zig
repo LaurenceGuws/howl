@@ -55,18 +55,13 @@ pub fn Emitter(comptime instrumented: bool) type {
         fn rgba(c: VT.Rgb) frame.Color {
             return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
         }
-        // zig-audit: acknowledge anytype
-        // reason: The private caller supplies canonical VT color and presentation values only.
-        // zig-audit: acknowledge anytype
-        // reason: Presentation borrowing accepts the canonical value or its pointer without a copied palette.
-        fn resolve(c: anytype, p: anytype, foreground: bool) !frame.Color {
+        fn resolve(c: VT.Color, p: *const VT.Presentation, foreground: bool) !frame.Color {
             if (c.kind == .indexed and c.value > 255) return error.UnsupportedScene;
             return rgba(c.resolve(if (foreground) p.foreground else p.background, &p.palette));
         }
         const Colors = struct { fg: frame.Color, bg: frame.Color, underline: frame.Color };
-        // zig-audit: acknowledge anytype
-        // reason: Only canonical VT presentation values or borrowed pointers reach this private helper.
-        fn colors(cell: VT.Cell, p: anytype) !Colors {
+        // Specialize by the channels used in each phase, keeping one colour policy.
+        inline fn colors(cell: VT.Cell, p: *const VT.Presentation) !Colors {
             var fg = try resolve(cell.attrs.fg, p, true);
             // OSC P index i is the host-selected bold foreground; explicit
             // indexed/RGB foreground stays authoritative for modern TUIs.
@@ -139,10 +134,12 @@ pub fn Emitter(comptime instrumented: bool) type {
             return true;
         }
         fn validate(cell: VT.Cell) !void {
-            if (cell.height == 0 or cell.y >= cell.height) return error.UnsupportedScene;
+            // Unsigned offsets also reject empty dimensions. Only multi-row
+            // cells need a divisibility check.
+            if (cell.y >= cell.height or cell.x >= cell.width) return error.UnsupportedScene;
             if (cell.semantic_width) {
-                if (cell.height != 1 or cell.width != 2 or cell.x > 1) return error.UnsupportedScene;
-            } else if (cell.width == 0 or cell.x >= cell.width or cell.width % cell.height != 0) return error.UnsupportedScene;
+                if (cell.height != 1 or cell.width != 2) return error.UnsupportedScene;
+            } else if (cell.height > 1 and cell.width % cell.height != 0) return error.UnsupportedScene;
         }
         fn needsScale(cell: VT.Cell) bool {
             return cell.height > 1 or cell.subscale_n != 0 or cell.subscale_d != 0 or
@@ -264,9 +261,15 @@ pub fn Emitter(comptime instrumented: bool) type {
             }
             const shared_colors = if (uniform) try colors(shared_cell, p) else null;
             const shared_style = if (uniform) variant(span.attrs) else undefined;
+            var backgrounds = false;
+            var decorations = uniform and (span.attrs.underline or span.attrs.strikethrough or span.attrs.enclosure != .none);
             if (!uniform) for (cells, 0..) |cell, col| {
                 try validate(cell);
+                backgrounds = backgrounds or cell.attrs.reverse != p.reverse_screen or cell.attrs.bg.kind != .default;
+                // A scaled fragment can inherit decorations from a different row.
+                decorations = decorations or hasDecorations(cell);
                 if (needsScale(cell)) {
+                    decorations = true;
                     if (cell.x > col) return error.UnsupportedScene;
                     const geometry = if (history) |recency| screen.historyLineGeometry(recency) else screen.lineGeometry(logical_row);
                     if (geometry != .single_width or (cell.y != 0 and (cell.codepoint != 0 or cell.combining_len != 0))) return error.UnsupportedScene;
@@ -299,32 +302,33 @@ pub fn Emitter(comptime instrumented: bool) type {
             };
             const row_clip: frame.Rect = .{ .x = 0, .y = 0, .width = columns * ctx.cell_width, .height = ctx.cell_height };
             var used: usize = 0;
-            var column: usize = 0;
-            // Maximal non-default background runs match the native oracle's phase.
+            // Close a run on a colour change or at the end of the row.
+            // Carry its successor forward instead of resolving the boundary twice.
+            const background = rgba(p.background);
             if (shared_colors) |c| {
-                if (!std.meta.eql(c.bg, rgba(p.background)))
+                if (!std.meta.eql(c.bg, background))
                     try solid(ctx.command_bytes_written, output, &used, row_clip, row_clip, c.bg);
-            } else while (column < columns) {
-                const attrs = cells[column].attrs;
-                if (attrs.reverse == p.reverse_screen and attrs.bg.kind == .default) {
-                    column += 1;
-                    continue;
+            } else if (backgrounds) {
+                var previous = background;
+                var start: usize = 0;
+                for (0..cells.len + 1) |end| {
+                    const in_run = !std.meta.eql(previous, background);
+                    const next = if (end == cells.len or (!in_run and cells[end].attrs.reverse == p.reverse_screen and cells[end].attrs.bg.kind == .default))
+                        background
+                    else
+                        (try colors(cells[end], p)).bg;
+                    if (std.meta.eql(next, previous)) continue;
+                    if (in_run)
+                        try solid(ctx.command_bytes_written, output, &used, .{ .x = @as(i32, @intCast(start)) * ctx.cell_width, .y = 0, .width = @as(u16, @intCast(end - start)) * ctx.cell_width, .height = ctx.cell_height }, row_clip, previous);
+                    start = end;
+                    previous = next;
                 }
-                const c = try colors(cells[column], p);
-                if (std.meta.eql(c.bg, rgba(p.background))) {
-                    column += 1;
-                    continue;
-                }
-                const start = column;
-                column += 1;
-                while (column < columns and std.meta.eql((try colors(cells[column], p)).bg, c.bg)) column += 1;
-                try solid(ctx.command_bytes_written, output, &used, .{ .x = @as(i32, @intCast(start)) * ctx.cell_width, .y = 0, .width = @as(u16, @intCast(column - start)) * ctx.cell_width, .height = ctx.cell_height }, row_clip, c.bg);
             }
             const background_end = used;
             var has_blink = false;
             const metrics = cache.fontFaces(ctx.atlas).metrics();
             const line_offset = @divFloor(@as(i32, ctx.cell_height) - metrics.line_height, 2);
-            if (!uniform or span.attrs.underline or span.attrs.strikethrough or span.attrs.enclosure != .none) for (cells, 0..) |cell, col| {
+            if (decorations) for (cells, 0..) |cell, col| {
                 if (cell.x != 0) continue;
                 if (needsScale(cell)) {
                     if (retained_row < cell.y) continue;
@@ -346,7 +350,7 @@ pub fn Emitter(comptime instrumented: bool) type {
             const clusters = ctx.clusters.?;
             const glyphs = ctx.shaped.?;
             var operators: [max_columns]u32 = undefined;
-            column = 0;
+            var column: usize = 0;
             while (column < columns) {
                 const col = column;
                 column += 1;
@@ -934,7 +938,7 @@ pub fn Emitter(comptime instrumented: bool) type {
                 },
             }
             const p = vt.presentation();
-            const resolved = try colors(cell, p);
+            const resolved = try colors(cell, &p);
             var color = if (p.cursor) |explicit| rgba(explicit) else resolved.fg;
             if (p.cursor == null) {
                 color.a = 255;
