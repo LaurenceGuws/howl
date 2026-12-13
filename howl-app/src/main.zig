@@ -965,8 +965,11 @@ pub const App = struct {
         const broker = self.broker orelse return error.ClipboardUnavailable;
         try self.checkClipboardTrigger(location, self.clipboard_trigger orelse return error.NoClipboardTrigger);
         clipboard_ui.syncClipboardFocus(self);
-        const selection = self.clipboardSelection(location);
-        if (selection != .known) return error.ClipboardUnavailable;
+        const offer = switch (self.clipboardSelection(location)) {
+            .known => |value| value,
+            .oversized => return error.MimeLimit,
+            .unknown, .unavailable => return error.ClipboardUnavailable,
+        };
         const inventory = switch (self.clipboardInventory(location)) {
             .available => |value| value,
             .unavailable => return error.ClipboardUnavailable,
@@ -984,7 +987,7 @@ pub const App = struct {
         defer allocator.free(bytes);
         defer std.crypto.secureZero(u8, bytes);
         const event = broker.reservePaste(destination.worker, mode, location, &password, self.clipboardNow()) orelse return error.NoClipboardDestination;
-        self.paste_offers.set(location, .{ .digest = event.digest, .offer = selection.known });
+        self.paste_offers.set(location, .{ .digest = event.digest, .offer = offer });
         try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
         return true;
     }

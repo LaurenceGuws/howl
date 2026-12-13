@@ -262,6 +262,14 @@ presentation, native client policy and expanded protocol limits remain
 caller-owned or deferred. The local app has its own 32-record per-pane index,
 not an alternative VT status store.
 
+The C interface exposes OSC 5522 as an HVT_CLIPBOARD_PACKET with
+protocol HVT_CLIPBOARD_KITTY_5522. Copy the body with
+hvt_copy_request_payload and retire the occurrence with hvt_consume_request.
+The body includes the location metadata. The selection field is empty.
+hvt_reply_clipboard handles OSC 52 queries only. Passing a Kitty packet
+returns HVT_REQUEST_MISMATCH and leaves the packet pending. The standalone
+C terminal reports mode 5522 unsupported, even after a set request.
+
 Named reply bodies are at most 65,536 bytes at this boundary, with canonical queue,
 pointer and title limits potentially smaller. Platform permissions and truthful
 clipboard/window values belong to the caller. No automatic headless policy is added.

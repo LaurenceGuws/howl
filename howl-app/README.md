@@ -454,8 +454,10 @@ Local text copy still caps each offer at 1 MiB. Focused period-only
 queries copy MIME names from the requested selection without fetching
 payloads. Oversized inventories return EBUSY without granting authority.
 A focused terminal can request up to 256 distinct formats from either
-the clipboard or primary selection with OSC 5522. Each name is limited
-to 255 bytes, with 4096 bytes total including one separator per name.
+the clipboard or primary selection with OSC 5522. Listings and requests
+share a 4096-byte budget including one separator per name. A request
+can use the complete advertised name. If the offer exceeds either limit,
+a paste gesture reports MimeLimit and sends no partial notification.
 Allow once covers the displayed format count for that exact request and
 offer. With a nonempty name and password, a live offer and room for a
 separate button, the user can choose **Allow same request for 30s**.

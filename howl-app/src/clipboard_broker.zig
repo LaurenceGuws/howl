@@ -757,7 +757,7 @@ pub const Broker = struct {
                     std.mem.trim(u8, read.mime_types, " \t\r\n\x0b\x0c").len != read.mime_types.len) return .unhandled;
                 var types = read.names();
                 while (types.next()) |name| {
-                    if (name.len > 255 or std.mem.eql(u8, name, "application/x-sdl3-source-id")) return .unhandled;
+                    if (std.mem.eql(u8, name, "application/x-sdl3-source-id")) return .unhandled;
                     var prior = std.mem.tokenizeScalar(u8, requested.bytes[0..requested.len], '\n');
                     while (prior.next()) |previous| if (std.mem.eql(u8, previous, name)) return .unhandled;
                     requested.append(name) catch return .unhandled;
@@ -1411,6 +1411,46 @@ test "Kitty payload opt-in excludes duplicate types, surrounding whitespace and 
         try terminal.declineKittyClipboard(terminal.consequenceHead().?.id());
         try std.testing.expectEqualStrings(payload_denied, terminal.replyBytes());
         try terminal.consumeReplyBytes(terminal.replyBytes().len);
+    }
+}
+
+test "Kitty reads admit complete long MIME names up to the inventory byte and count limits" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const encoder = std.base64.standard.Encoder;
+    const long: [Inventory.max_bytes]u8 = @splat('x');
+    var many: [4 * (Inventory.max_names + 1)]u8 = undefined;
+    for (0..Inventory.max_names + 1) |i| {
+        const entry = try std.fmt.bufPrint(many[i * 4 ..], "{d:0>3} ", .{i});
+        try std.testing.expectEqual(4, entry.len);
+    }
+    for ([_][]const u8{ long[0..256], long[0 .. long.len - 1], &long, many[0 .. many.len - 5], many[0 .. many.len - 1] }) |list| {
+        var broker = Broker.init(threaded.io());
+        defer broker.deinit();
+        broker.payload_reads = true;
+        var terminal = try Terminal.init(a, 3, 8);
+        defer terminal.deinit();
+        broker.setFocus(terminal.observation().occurrenceIdentity(), 0);
+        var encoded: [encoder.calcSize(Inventory.max_bytes)]u8 = undefined;
+        var packet: [encoded.len + 64]u8 = undefined;
+        try feed(&terminal, try std.fmt.bufPrint(&packet, "\x1b]5522;type=read;{s}\x07", .{encoder.encode(&encoded, list)}));
+        const count = std.mem.countScalar(u8, list, ' ') + 1;
+        if (list.len + 1 > Inventory.max_bytes or count > Inventory.max_names) {
+            try std.testing.expectEqual(Service.unhandled, try broker.service(&terminal, 1));
+            try std.testing.expect(broker.prompt(1) == null);
+            continue;
+        }
+        try std.testing.expectEqual(Service.waiting, try broker.service(&terminal, 1));
+        const prompt_value = broker.prompt(1).?;
+        try std.testing.expectEqual(count, prompt_value.read_count);
+        try std.testing.expect(broker.decide(prompt_value.ticket, .once, 1));
+        const requested = broker.takeRead(prompt_value.ticket, 1).?.requested;
+        try std.testing.expectEqual(list.len + 1, requested.len);
+        var names: [Inventory.max_names][]const u8 = undefined;
+        var tokens = std.mem.tokenizeScalar(u8, list, ' ');
+        for (requested.names(&names)) |name| try std.testing.expectEqualStrings(tokens.next().?, name);
+        try std.testing.expect(tokens.next() == null);
     }
 }
 

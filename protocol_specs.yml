@@ -12678,6 +12678,9 @@ specifications:
       wire: type=read
       rule: Requests selected MIME types or the available MIME list, with the terminal allowed to require user permission.
       test_locations:
+      - file: howl-app/src/clipboard_broker.zig
+        test: Kitty reads admit complete long MIME names up to the inventory byte and count limits
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Kitty OSC 5522 shares ordered clipboard admission without caller policy
         relation: protocol-family
@@ -25542,6 +25545,9 @@ specifications:
       - kind: extends
         clause: kitty_clipboard.read
       test_locations:
+      - file: howl-app/src/clipboard_broker.zig
+        test: Kitty reads admit complete long MIME names up to the inventory byte and count limits
+        relation: protocol-family
       - file: howl-app/src/clipboard_broker.zig
         test: Kitty paste password arms on complete delivery and is spent before a successful or failed receive
         relation: protocol-family
@@ -43087,8 +43093,8 @@ reconciliation:
       Never renew the deadline. Remove the grant during use and restore only on success. Focus loss, retirement,
       reset, selection replacement or a different admitted payload request on that channel ends reuse. Inventory
       does not use or clear a grant. Never reuse read permission for writes. Keep credentials out of prompts,
-      notices and responses. Store no passwords on disk. Accept up to 256 distinct MIME names of at most 255
-      bytes and at most 4096 bytes with one separator per name. Reject duplicates, mixed period lists, surrounding
+      notices and responses. Store no passwords on disk. Accept up to 256 distinct MIME names within the same
+      4096 bytes as the inventory, with one separator per name. Reject duplicates, mixed period lists, surrounding
       whitespace and the transport marker. The bare period keeps its separate metadata policy.
       After approval, receive each offered type once in order, one pipe at a time. All formats share 1 MiB
       of decoded data and five seconds total. Each pipe may idle for at most one second. Omit DATA for absent
@@ -43107,7 +43113,8 @@ reconciliation:
     format from exposing earlier bytes. A detached cursor preserves ordering under backpressure without retaining
     the entire Base64 response or occupying the shared broker while a slow child drains it. The optional
     short read window is a Howl policy. It bounds repeat access without trusting a program name as identity
-    or letting a previous approval disclose the next selection.
+    or letting a previous approval disclose the next selection. Use the same metadata budget for requests
+    and listings so every complete advertised name can be requested. The transport separately bounds its messages.
   evidence_basis: Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 docs/clipboard.rst SHA256
     a39c5000237a51b35bde98b07b0c335547013c9df92c290ab28598500b29afa9 lines50-102 and kitty/clipboard.py650-682
     for permission, routing, opening statuses, skipped unavailable representations and binary framing.
@@ -43139,6 +43146,9 @@ reconciliation:
     - howl-app/src/clipboard_ui.zig:release
     - howl-app/src/main.zig:beginKittyRead
     tests:
+    - file: howl-app/src/clipboard_broker.zig
+      test: Kitty reads admit complete long MIME names up to the inventory byte and count limits
+      relation: protocol-family
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty single MIME snapshot rolls back every packet before retry and rejects other requests
       relation: protocol-family
@@ -43209,7 +43219,11 @@ reconciliation:
       before the original deadline and a later request required approval. A named write still required its own
       gesture. Changing focus to a second terminal and back ended reuse. At 410 by 480 the timed row was
       inactive while Allow once and Deny worked on both selections. A blocked VT reply cannot create a grant.
-      Synthetic tests cover exact expiry and owner retirement.
+      Synthetic tests cover exact expiry and owner retirement. The broker accepts a 4095-byte single name,
+      rejects a 4096-byte name with its separator and enforces the 256-name limit. With a private KWin
+      ext-data-control provider, 2ce6172 listed 256-byte and 4083-byte names but refused both reads before
+      any provider callback. Both names now round-trip on both selections. A 4083-byte name fills a 4096-byte
+      Wayland offer message including the header, string length and terminator.
     boundary: Synthetic private Wayland selections only. No persistent grant or external delivery acknowledgement.
     not_full_because: Reads above 1 MiB are outside this policy. Paste gestures have a separate assessment.
   applies_to:
@@ -43279,6 +43293,11 @@ reconciliation:
       newer gesture, expiry, mode cycling, reset and write reuse required separate consent. Each selection
       retained its own password even when redeemed in reverse order. Replacing the ordinary offer left
       primary permission intact. Worker tests cover retry behind an earlier reply and discard of stale tasks.
+      A private ext-data-control peer recorded no sends for listing or notification, then exactly one per
+      requested offered type in request order, including empty data. Both selections passed 256 reversed names
+      at 4096 bytes and a separate 4083-byte name plus an 11-byte name with a 1 MiB payload. Excess offers
+      at 257 names or 4097 bytes produced EBUSY on query, MimeLimit on gesture, no partial event and no sends.
+      Valid replacement recovered. A one-byte payload overflow yielded only EBUSY before the following DSR.
     boundary: Synthetic Wayland peers and deterministic worker tests. No persistent credentials or C API change.
     not_full_because: Bounded inventories and payloads. No exhaustive multiplexer, backend or overload matrix.
   applies_to:

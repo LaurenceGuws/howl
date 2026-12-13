@@ -564,6 +564,21 @@ int main(void) {
     CHECK(hvt_reply_clipboard(value,clipboard_id,NULL,0)==HVT_OK);
     CHECK(hvt_copy_replies(value,bytes,sizeof bytes,&count)==HVT_OK && count==9 && memcmp(bytes,"\033]52;c;\033\\",9)==0);
     CHECK(drain(value)==HVT_OK);
+    /* The standalone host exposes the packet but has no MIME paste consumer. */
+    CHECK(feed_all(value,"\033[?5522h\033[?5522$p\033[?5522l")==HVT_OK);
+    const char unsupported[]="\033[?5522;0$y";
+    CHECK(hvt_copy_replies(value,bytes,sizeof bytes,&count)==HVT_OK && count==sizeof unsupported-1 && memcmp(bytes,unsupported,count)==0);
+    CHECK(drain(value)==HVT_OK);
+    CHECK(feed_all(value,"\033]5522;type=read:loc=primary:id=m;Lg==\007")==HVT_OK);
+    CHECK(hvt_request_head(value,&request)==HVT_OK && request.kind==HVT_REQUEST_CLIPBOARD && !request.reply_required);
+    CHECK(request.data.clipboard.protocol==HVT_CLIPBOARD_KITTY_5522 && request.data.clipboard.operation==HVT_CLIPBOARD_PACKET);
+    CHECK(request.data.clipboard.selection_len==0);
+    const uint64_t mime_id=request.occurrence_id;
+    const char packet[]="type=read:loc=primary:id=m;Lg==";
+    CHECK(hvt_reply_clipboard(value,mime_id,NULL,0)==HVT_REQUEST_MISMATCH);
+    CHECK(hvt_copy_request_payload(value,mime_id,bytes,sizeof bytes,&count)==HVT_OK && count==sizeof packet-1 && memcmp(bytes,packet,count)==0);
+    CHECK(hvt_consume_request(value,mime_id)==HVT_OK);
+    CHECK(hvt_copy_replies(value,bytes,sizeof bytes,&count)==HVT_OK && !count);
     CHECK(feed_all(value,"\033]52;c;QQ==\007")==HVT_OK);
     CHECK(hvt_request_head(value,&request)==HVT_OK);
     CHECK(hvt_reply_clipboard(value,request.occurrence_id,NULL,0)==HVT_REQUEST_MISMATCH);
