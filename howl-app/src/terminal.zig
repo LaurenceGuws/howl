@@ -3812,3 +3812,121 @@ test "Kitty paste event retries atomically behind replies and excludes bracketed
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
     try std.testing.expectEqualStrings("\x1b[200~plain\x1b[201~", core.writes.bytes[0..core.writes.count]);
 }
+
+test "Kitty queued paste rechecks selection and mode authority before ordered admission" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const Change = enum { keep, replace, other, cycle, restore, reset, refocus, newer };
+    const secret = "0123456789abcdef0123456789abcdef";
+    const newer_secret = "fedcba9876543210fedcba9876543210";
+    const secret64 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const newer64 = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=";
+    for (std.enums.values(vt.Terminal.KittyLocation)) |location| for (std.enums.values(Change)) |change| {
+        var broker = clipboard_broker.Broker.init(threaded.io());
+        defer broker.deinit();
+        broker.paste_events = true;
+        broker.payload_reads = true;
+        const core = try a.create(pty_vt.Core);
+        defer a.destroy(core);
+        core.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
+        try vt.Terminal.initWithHistoryInto(&core.terminal, a, 2, 8, 0);
+        defer core.terminal.deinit();
+        core.terminal.setPasteEventConsumer(true);
+        const owner = core.terminal.observation().occurrenceIdentity();
+        const selections = clipboard_broker.Broker.Selections{ .primary = .ready };
+        try std.testing.expect(broker.updateFocus(owner, selections, 0));
+        const wake_fd = try host_wake.open();
+        defer host_wake.close(wake_fd);
+        var state: State = .{
+            .allocator = a,
+            .program_status_index = host_status.Index.init(a),
+            .io = threaded.io(),
+            .core = core,
+            .broker = &broker,
+            .occurrence_identity = owner,
+            .projection = undefined,
+            .history_capacity = 0,
+            .wake_fd = wake_fd,
+            .notification = null,
+        };
+        defer state.program_status_index.deinit();
+        defer state.cancelPending();
+        try std.testing.expect((try core.terminal.feed("\x1b[?2004;5522h\x1b[?5522s\x1b[5n")).stateChanged());
+        const mode = core.terminal.pasteEventGeneration().?;
+        const now: u64 = @intCast(std.Io.Clock.awake.now(state.io).toNanoseconds());
+        const bytes = try vt.Terminal.encodeKittyPaste(a, location, &.{"a"}, secret);
+        defer a.free(bytes);
+        const event = broker.reservePaste(owner, mode, location, secret, now).?;
+        @memset(&core.writes.bytes, 'P');
+        core.writes.count = core.writes.bytes.len - bytes.len;
+        try state.submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
+        try std.testing.expectEqual(State.QueueTurn.backpressured, try state.applyQueued());
+        try std.testing.expect(broker.pasteDelivery(event, now, .check));
+        try std.testing.expect(!broker.pastes.get(location).?.delivered);
+        try std.testing.expectEqualStrings("\x1b[0n", core.terminal.replyBytes());
+        try std.testing.expectEqual(core.writes.bytes.len - bytes.len, core.writes.count);
+        for (core.writes.bytes[0..core.writes.count]) |byte| try std.testing.expectEqual(@as(u8, 'P'), byte);
+        const other = if (location == .clipboard) vt.Terminal.KittyLocation.primary else .clipboard;
+        const new_bytes = try vt.Terminal.encodeKittyPaste(a, location, &.{"a"}, newer_secret);
+        defer a.free(new_bytes);
+        var selected_event = event;
+        switch (change) {
+            .keep => {},
+            .replace => {
+                const changed = broker.supersede(location);
+                try std.testing.expect(changed == (location == .clipboard));
+            },
+            .other => {
+                const changed = broker.supersede(other);
+                try std.testing.expect(changed == (other == .clipboard));
+            },
+            .cycle => try std.testing.expect((try core.terminal.feed("\x1b[?5522l\x1b[?5522h")).stateChanged()),
+            .restore => try std.testing.expect((try core.terminal.feed("\x1b[?5522l\x1b[?5522r")).stateChanged()),
+            .reset => {
+                core.terminal.hardReset();
+                try std.testing.expect((try core.terminal.feed("\x1b[?2004;5522h")).stateChanged());
+            },
+            .refocus => {
+                try std.testing.expect(broker.updateFocus(null, selections, now));
+                try std.testing.expect(broker.updateFocus(owner, selections, now));
+            },
+            .newer => {
+                selected_event = broker.reservePaste(owner, mode, location, newer_secret, now).?;
+                try state.submit(.{ .selection_paste = .{ .bytes = new_bytes, .event = selected_event } });
+            },
+        }
+        try state.submit(.{ .input = .{ .bytes = "tail" } });
+        core.writes = .{};
+        try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
+        const delivered = change == .keep or change == .other or change == .newer;
+        const listing = if (change == .newer) new_bytes else bytes;
+        const expected = try std.mem.concat(a, u8, &.{ "\x1b[0n", if (delivered) listing else "", "tail" });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, core.writes.bytes[0..core.writes.count]);
+        if (delivered) try std.testing.expect(broker.pastes.get(location).?.delivered);
+        // A retired or invalidated notification cannot authorize its read. A
+        // delivered notification authorizes exactly one read, even on failure.
+        const loc = if (location == .primary) ":loc=primary" else "";
+        const request = try std.fmt.allocPrint(a, "\x1b]5522;type=read{s}:id=r:name=YQ==:pw={s};YQ==\x07", .{ loc, if (change == .newer) newer64 else secret64 });
+        defer a.free(request);
+        try std.testing.expect((try core.terminal.feed(request)).stateChanged());
+        try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&core.terminal, now));
+        if (delivered) {
+            try std.testing.expect(broker.prompt(now) == null);
+            const ticket = broker.noticeFor(owner).?.read;
+            const admission = broker.takeRead(ticket, now).?;
+            try std.testing.expectEqualDeep(selected_event.digest, admission.authority.paste);
+            try std.testing.expect(broker.recordRead(ticket, null, now));
+            try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&core.terminal, now));
+            try core.terminal.consumeReplyBytes(core.terminal.replyBytes().len);
+            try std.testing.expect((try core.terminal.feed(request)).stateChanged());
+            try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&core.terminal, now));
+        }
+        try std.testing.expect(broker.noticeFor(owner).? == .prompt);
+        const prompt = broker.prompt(now).?.ticket;
+        try std.testing.expect(broker.decide(prompt, .deny, now));
+        try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&core.terminal, now));
+        try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=r\x1b\\", core.terminal.replyBytes());
+    };
+}

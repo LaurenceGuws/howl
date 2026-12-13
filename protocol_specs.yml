@@ -43659,6 +43659,9 @@ reconciliation:
     - file: howl-app/src/terminal.zig
       test: Kitty paste event retries atomically behind replies and excludes bracketed paste
       relation: protocol-family
+    - file: howl-app/src/terminal.zig
+      test: Kitty queued paste rechecks selection and mode authority before ordered admission
+      relation: protocol-family
     - file: howl-app/src/main.zig
       test: clipboard transfer refusals use the bounded window notice
       relation: protocol-family
@@ -43679,9 +43682,23 @@ reconciliation:
       The standalone C peer now explicitly registers a consumer, checks mode and reset generations, and compares
       complete primary notification framing, short-buffer preservation and stale generation refusal. The C facade
       delegates encoding to VT and grants no gesture or provider permission.
+      The maintained worker matrix exercises both selections and eight changes while a notification is blocked
+      behind earlier reply/input capacity, covering keep, same or opposite selection replacement, mode cycle, save/restore,
+      reset, focus round trip and newer gesture. The exact retained prefix and unarmed credential survive the blocked
+      attempt. After recovery only a valid current notification precedes later input. Its named read spends authority
+      even on provider failure; invalid or replayed credentials require consent.
+      In two private KWin seats, an independent peer supplies a committed 1 MiB response and the raw child pauses
+      after OK. Both selections exercise keep, same/opposite replacement, mode cycling, expiry, newer gesture and
+      combined cycling/replacement/expiry. The earlier 256 DATA packets and DONE are unchanged. Valid delayed
+      gestures emit one complete notification and invalid gestures emit none; the next ordinary key arrives exactly.
+      Mode queries confirm the cycled mode, and expiry cases wait over 5.35 seconds before draining. A fresh gesture
+      recovers each suppressed event; every accepted notification authorizes the exact subsequent 17-byte named
+      read without a new prompt. Final replay on each channel requires consent and returns EPERM. All 16 live cases
+      passed, with precisely 28 payload callbacks for the explicit reads, none for notifications or replay.
     boundary: Synthetic Wayland peers and deterministic worker tests, plus standalone typed C caller. No persistent credentials.
-    not_full_because: Mode cycling, offer replacement and expiry across stalled delivery have incomplete
-      combined coverage. No real multiplexer paste-event routing proof.
+    not_full_because: Stalled delivery with mode cycling, replacement and expiry is qualified in the tested
+      worker and real PTY schedules. Other concurrent delivery/permission schedules and real multiplexer
+      paste-event routing remain unqualified.
   applies_to:
     clauses:
     - kitty_clipboard.password
