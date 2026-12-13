@@ -1113,10 +1113,13 @@ fn decodeCsi(
         'G', '`' => return SemanticEvent{ .cursor_horizontal_absolute = paramAtOrDefault1(params, 0) - 1 },
         'd' => return SemanticEvent{ .cursor_vertical_absolute = paramAtOrDefault1(params, 0) - 1 },
         'I' => return SemanticEvent{ .horizontal_tab_forward = paramAtOrDefault1(params, 0) },
-        'g' => switch (paramAtOrDefault0(params, 0)) {
-            0 => return SemanticEvent.tab_clear_current,
-            3 => return SemanticEvent.tab_clear_all,
-            else => return null,
+        'g' => {
+            if (!separators.eql(parser_mod.CsiSeparatorList.empty)) return null;
+            return switch (paramAtOrDefault0(params, 0)) {
+                0 => .tab_clear_current,
+                3 => .tab_clear_all,
+                else => null,
+            };
         },
         'Z' => return SemanticEvent{ .horizontal_tab_back = paramAtOrDefault1(params, 0) },
         'L' => return SemanticEvent{ .insert_lines = paramAtOrDefault1(params, 0) },
@@ -4325,17 +4328,22 @@ fn applySemantic(vt: *Terminal, event: SemanticEvent) SemanticEventError!bool {
         .write_codepoint => |codepoint| {
             return vt.screen_state.active().writeCodepoint(codepoint);
         },
+        .horizontal_tab_set,
+        .tab_clear_current,
+        .tab_clear_all,
+        .reset_default_tab_stops,
+        => {
+            const action = screenAction(event);
+            std.debug.assert(action != null);
+            return if (action) |value| vt.screen_state.active().applyTabState(value) else false;
+        },
         .write_text,
         .carriage_return,
         .horizontal_tab_forward,
         .horizontal_tab_back,
-        .horizontal_tab_set,
-        .tab_clear_current,
-        .tab_clear_all,
         .cursor_color,
         .cursor_text_color,
         .insert_mode,
-        .reset_default_tab_stops,
         => {
             const action = screenAction(event);
             std.debug.assert(action != null);
@@ -9764,6 +9772,13 @@ fn resizeTerminalTransaction(allocator: std.mem.Allocator, alternate_active: boo
     terminal.screen_state.primary.left_right_margin_mode = true;
     terminal.screen_state.primary.left_margin = 1;
     terminal.screen_state.primary.right_margin = 2;
+    try std.testing.expect(!terminal.screen_state.primary.tab_stops.clearAll());
+    try std.testing.expect(terminal.screen_state.primary.tab_stops.set(1));
+    try std.testing.expect(terminal.screen_state.primary.tab_stops.set(3));
+    try std.testing.expect(!terminal.screen_state.alternate.tab_stops.clearAll());
+    try std.testing.expect(terminal.screen_state.alternate.tab_stops.set(2));
+    const primary_tabs = terminal.screen_state.primary.tab_stops.stops.?;
+    const alternate_tabs = terminal.screen_state.alternate.tab_stops.stops.?;
     const primary_history_count = terminal.screen_state.primary.historyCount();
     const primary_history_cell = terminal.screen_state.primary.historyRowAt(0, 0);
     const alternate_cell = terminal.screen_state.alternate.cellAt(0, 0);
@@ -9779,6 +9794,10 @@ fn resizeTerminalTransaction(allocator: std.mem.Allocator, alternate_active: boo
         try std.testing.expectEqual(alternate_cell, terminal.screen_state.alternate.cellAt(0, 0));
         try std.testing.expectEqual(alternate_active, terminal.screen_state.alt_active);
         try std.testing.expectEqual(semantic_sequence_before, terminal.semanticSequence());
+        try std.testing.expectEqual(primary_tabs.ptr, terminal.screen_state.primary.tab_stops.stops.?.ptr);
+        try std.testing.expectEqual(alternate_tabs.ptr, terminal.screen_state.alternate.tab_stops.stops.?.ptr);
+        try std.testing.expectEqualSlices(bool, &.{ false, true, false, true }, terminal.screen_state.primary.tab_stops.stops.?);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, terminal.screen_state.alternate.tab_stops.stops.?);
         try std.testing.expect(terminal.screen_state.primary.left_right_margin_mode);
         try std.testing.expectEqual(@as(u16, 1), terminal.screen_state.primary.left_margin);
         try std.testing.expectEqual(@as(u16, 2), terminal.screen_state.primary.right_margin);
@@ -9792,6 +9811,8 @@ fn resizeTerminalTransaction(allocator: std.mem.Allocator, alternate_active: boo
     try std.testing.expectEqual(@as(u16, 3), terminal.screen_state.alternate.rows);
     try std.testing.expectEqual(@as(u16, 3), terminal.screen_state.alternate.cols);
     try std.testing.expectEqual(alternate_active, terminal.screen_state.alt_active);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, terminal.screen_state.primary.tab_stops.stops.?);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true }, terminal.screen_state.alternate.tab_stops.stops.?);
     try std.testing.expect(!terminal.screen_state.primary.left_right_margin_mode);
     try std.testing.expectEqual(@as(u16, 0), terminal.screen_state.primary.left_margin);
     try std.testing.expectEqual(@as(u16, 2), terminal.screen_state.primary.right_margin);
@@ -14288,4 +14309,203 @@ test "XTQMODKEYS reply pressure preserves prior output and permits exact whole-q
         try std.testing.expectEqual(@as(u21, 'Z'), terminal.semanticView(0).cellAt(0, 1));
         try std.testing.expectEqualStrings("", terminal.replyBytes());
     };
+}
+
+test "TBC selected grammar clears exact active stops and preserves unsupported forms across splits" {
+    const cases = [_]struct { body: []const u8, effect: enum { current, all, ignored } }{
+        .{ .body = "g", .effect = .current },
+        .{ .body = "0g", .effect = .current },
+        .{ .body = "000g", .effect = .current },
+        .{ .body = ";g", .effect = .current },
+        .{ .body = "0;g", .effect = .current },
+        .{ .body = "3g", .effect = .all },
+        .{ .body = "003g", .effect = .all },
+        .{ .body = "3;g", .effect = .all },
+        .{ .body = "1g", .effect = .ignored },
+        .{ .body = "2g", .effect = .ignored },
+        .{ .body = "4g", .effect = .ignored },
+        .{ .body = "5g", .effect = .ignored },
+        .{ .body = "5;g", .effect = .ignored },
+        .{ .body = "6g", .effect = .ignored },
+        .{ .body = "65535g", .effect = .ignored },
+        .{ .body = "2147483647g", .effect = .ignored },
+        .{ .body = "2147483648g", .effect = .ignored },
+        .{ .body = "0: g", .effect = .ignored },
+        .{ .body = "0:g", .effect = .ignored },
+        .{ .body = "3:g", .effect = .ignored },
+        .{ .body = "0:0g", .effect = .ignored },
+        .{ .body = "3:0g", .effect = .ignored },
+        .{ .body = "0;0g", .effect = .ignored },
+        .{ .body = "3;0g", .effect = .ignored },
+        .{ .body = "0;;g", .effect = .ignored },
+        .{ .body = "3;;g", .effect = .ignored },
+        .{ .body = ";3g", .effect = .ignored },
+        .{ .body = ">3g", .effect = .ignored },
+        .{ .body = "=3g", .effect = .ignored },
+        .{ .body = "<3g", .effect = .ignored },
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |alternate| for ([_][]const u8{ "\x1b[", "\x9b" }) |csi| for (0..cases.len + 16) |i| {
+        var intermediate: [3]u8 = .{ '3', ' ', 'g' };
+        const case = if (i < cases.len) cases[i] else value: {
+            intermediate[1] += @intCast(i - cases.len);
+            break :value @TypeOf(cases[0]){ .body = &intermediate, .effect = .ignored };
+        };
+        var raw: [64]u8 = undefined;
+        const query = try std.fmt.bufPrint(&raw, "{s}{s}", .{ csi, case.body });
+        for (0..query.len + 1) |split| {
+            var failing = std.testing.FailingAllocator.init(a, .{});
+            var terminal = try Terminal.init(failing.allocator(), 3, 20);
+            defer terminal.deinit();
+            try std.testing.expect((try terminal.feed("\x1b[3g\x1b[6G\x1bH\x1b[11G\x1bH\x1b[?1049h\x1b[3g\x1b[9G\x1bH\x1b[17G\x1bH")).stateChanged());
+            if (!alternate) try std.testing.expect((try terminal.feed("\x1b[?1049l")).stateChanged());
+            const position = try terminal.feed(if (alternate) "\x1b[9G" else "\x1b[6G");
+            try std.testing.expect(!position.historyLost());
+            try std.testing.expectEqual(if (alternate) @as(u16, 8) else @as(u16, 5), terminal.screen_state.active().cursor.col);
+            // Keep a real earlier reply and exact cursor/mode identity.
+            try std.testing.expect((try terminal.feed("\x1b[5n")).stateChanged());
+            const primary = terminal.screen_state.primary.tab_stops.stops.?;
+            const alt = terminal.screen_state.alternate.tab_stops.stops.?;
+            var expected_primary: [20]bool = primary[0..20].*;
+            var expected_alt: [20]bool = alt[0..20].*;
+            const selected = if (alternate) &expected_alt else &expected_primary;
+            const active = terminal.screen_state.active();
+            const cursor = active.cursor;
+            const wrap = active.wrap_pending;
+            const before = terminal.semanticSequence();
+            const content = terminal.contentSequence();
+            const modes = terminal.interactionState();
+            const row_generation = active.rowGeneration(0);
+            const cell = active.cellInfoAt(0, 0);
+            const changed = case.effect != .ignored;
+            switch (case.effect) {
+                .current => selected[cursor.col] = false,
+                .all => @memset(selected, false),
+                .ignored => {},
+            }
+            const allocation = failing.alloc_index;
+            const remap = failing.resize_index;
+            failing.fail_index = allocation;
+            failing.resize_fail_index = remap;
+            const first = try terminal.feed(query[0..split]);
+            try std.testing.expectEqual(changed and split == query.len, first.stateChanged());
+            if (split != query.len) {
+                try std.testing.expectEqual(before, terminal.semanticSequence());
+                try std.testing.expectEqual(content, terminal.contentSequence());
+            }
+            const second = try terminal.feed(query[split..]);
+            if (second.stateChanged() != (changed and split != query.len)) {
+                std.debug.print("TBC unexpected mutation wire={any} split={d} alternate={any}\n", .{ query, split, alternate });
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqualSlices(bool, &expected_primary, terminal.screen_state.primary.tab_stops.stops.?);
+            try std.testing.expectEqualSlices(bool, &expected_alt, terminal.screen_state.alternate.tab_stops.stops.?);
+            try std.testing.expectEqual(primary.ptr, terminal.screen_state.primary.tab_stops.stops.?.ptr);
+            try std.testing.expectEqual(alt.ptr, terminal.screen_state.alternate.tab_stops.stops.?.ptr);
+            try std.testing.expectEqualDeep(cursor, active.cursor);
+            try std.testing.expectEqual(wrap, active.wrap_pending);
+            try std.testing.expectEqualDeep(modes, terminal.interactionState());
+            try std.testing.expectEqual(row_generation, active.rowGeneration(0));
+            try std.testing.expectEqualDeep(cell, active.cellInfoAt(0, 0));
+            try std.testing.expectEqualStrings("\x1b[0n", terminal.replyBytes());
+            const committed = terminal.semanticSequence();
+            try std.testing.expectEqual(before + @as(u64, @intFromBool(changed)), committed);
+            try std.testing.expectEqual(allocation, failing.alloc_index);
+            try std.testing.expectEqual(remap, failing.resize_index);
+            try std.testing.expect(!failing.has_induced_failure);
+        }
+    };
+}
+
+test "TBC bank-local clear survives shrink growth discard and selected resets" {
+    for ([_]bool{ false, true }) |alternate| {
+        var terminal = try Terminal.init(std.testing.allocator, 3, 20);
+        defer terminal.deinit();
+        const primary = &terminal.screen_state.primary;
+        const alt = &terminal.screen_state.alternate;
+        try std.testing.expect((try terminal.feed("\x1b[3g\x1b[6G\x1bH\x1b[18G\x1bH\x1b[?1049h\x1b[3g\x1b[7G\x1bH\x1b[19G\x1bH")).stateChanged());
+        if (!alternate) try std.testing.expect((try terminal.feed("\x1b[?1049l")).stateChanged());
+        // Clear the low stop in one bank; the other must remain intact.
+        const clear = if (alternate) "\x1b[7G\x1b[g" else "\x1b[6G\x1b[0g";
+        try std.testing.expect((try terminal.feed(clear)).stateChanged());
+        try std.testing.expectEqual(alternate, primary.tabStopAt(5));
+        try std.testing.expectEqual(!alternate, alt.tabStopAt(6));
+        const before = terminal.semanticSequence();
+        const p_ptr = primary.tab_stops.stops.?.ptr;
+        const a_ptr = alt.tab_stops.stops.?.ptr;
+        var prepared = try terminal.prepareResize(4, 10);
+        prepared.deinit();
+        try std.testing.expectEqual(before, terminal.semanticSequence());
+        try std.testing.expectEqual(p_ptr, primary.tab_stops.stops.?.ptr);
+        try std.testing.expectEqual(a_ptr, alt.tab_stops.stops.?.ptr);
+        try std.testing.expect(primary.tabStopAt(17) and alt.tabStopAt(18));
+        try terminal.resize(4, 10);
+        try terminal.resize(3, 26);
+        // The truncated stops do not reappear; newly allocated columns
+        // start with their defaults, while the surviving prefix is exact.
+        for (0..26) |i| {
+            const col: u16 = @intCast(i);
+            const default_new = col == 16 or col == 24;
+            try std.testing.expectEqual(default_new or (alternate and col == 5), primary.tabStopAt(col));
+            try std.testing.expectEqual(default_new or (!alternate and col == 6), alt.tabStopAt(col));
+        }
+        // Private ?g is the independent XTQFMTKEYS report, never TBC.
+        try std.testing.expect((try terminal.feed("\x1b[?3g")).stateChanged());
+        try std.testing.expectEqualStrings("\x1b[>3;0f", terminal.replyBytes());
+        try terminal.consumeReplyBytes(terminal.replyBytes().len);
+        for (0..26) |i| {
+            const col: u16 = @intCast(i);
+            const default_new = col == 16 or col == 24;
+            try std.testing.expectEqual(default_new or (alternate and col == 5), primary.tabStopAt(col));
+            try std.testing.expectEqual(default_new or (!alternate and col == 6), alt.tabStopAt(col));
+        }
+        // The two allocated owners survive 47,1047,1049 and cursor
+        // savepoints; DECSTR restores defaults only on the active bank.
+        for ([_][]const u8{ "\x1b[?47", "\x1b[?1047", "\x1b[?1049" }) |bank| {
+            var wire: [24]u8 = undefined;
+            const command = try std.fmt.bufPrint(&wire, "{s}{c}", .{ bank, if (alternate) @as(u8, 'l') else 'h' });
+            try std.testing.expect((try terminal.feed(command)).stateChanged());
+            try std.testing.expectEqual(alternate, primary.tabStopAt(5));
+            try std.testing.expectEqual(!alternate, alt.tabStopAt(6));
+            const restore = try std.fmt.bufPrint(&wire, "{s}{c}", .{ bank, if (alternate) @as(u8, 'h') else 'l' });
+            try std.testing.expect((try terminal.feed(restore)).stateChanged());
+        }
+        try std.testing.expect((try terminal.feed("\x1b7\x1b[3g\x1b8")).stateChanged());
+        try std.testing.expect(!terminal.screen_state.active().tabStopAt(16));
+        try std.testing.expect((try terminal.feed("\x1b[!p")).stateChanged());
+        const active = terminal.screen_state.active();
+        const hidden = if (alternate) primary else alt;
+        try std.testing.expect(active.tabStopAt(8) and active.tabStopAt(16) and active.tabStopAt(24));
+        try std.testing.expect(!hidden.tabStopAt(8) and hidden.tabStopAt(16) and hidden.tabStopAt(24));
+        try std.testing.expect((try terminal.feed("\x1bc")).stateChanged());
+        for ([_]*Screen{ primary, alt }) |screen| for (0..26) |i| {
+            try std.testing.expectEqual(i != 0 and i % 8 == 0, screen.tabStopAt(@intCast(i)));
+        };
+    }
+}
+
+test "tab owner reports only actual stop mutations and retains pending wrap" {
+    for ([_]bool{ false, true }) |alternate| {
+        var terminal = try Terminal.init(std.testing.allocator, 3, 20);
+        defer terminal.deinit();
+        if (alternate) try std.testing.expect((try terminal.feed("\x1b[?1049h")).stateChanged());
+        // Install a stop at the physical right edge with wrap pending.
+        try std.testing.expect((try terminal.feed("\x1b[20GX\x1bH")).stateChanged());
+        const active = terminal.screen_state.active();
+        try std.testing.expect(active.wrap_pending and active.tabStopAt(19));
+        const commands = [_][]const u8{ "\x1bH", "\x1b[g", "\x1b[0g", "\x1b[3g", "\x1b[3g", "\x1b[?5W", "\x1b[?5W" };
+        const mutations = [_]bool{ false, true, false, true, false, true, false };
+        for (commands, mutations) |command, changed| {
+            const before = terminal.semanticSequence();
+            const cursor = active.cursor;
+            const cell = active.cellInfoAt(0, 19);
+            try std.testing.expectEqual(changed, (try terminal.feed(command)).stateChanged());
+            try std.testing.expectEqual(before + @as(u64, @intFromBool(changed)), terminal.semanticSequence());
+            try std.testing.expect(active.wrap_pending);
+            try std.testing.expectEqualDeep(cursor, active.cursor);
+            try std.testing.expectEqualDeep(cell, active.cellInfoAt(0, 19));
+        }
+        try std.testing.expect(active.tabStopAt(8) and active.tabStopAt(16) and !active.tabStopAt(19));
+        try std.testing.expectEqualStrings("", terminal.replyBytes());
+    }
 }

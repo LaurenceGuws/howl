@@ -36553,11 +36553,11 @@ reconciliation:
   implementation_mapping: The protocol decision did not itself establish implementation conformance. See the separately scoped,
     evidence-qualified implementation_assessment below.
   implementation_assessment:
-    as_of: '2026-11-23'
+    as_of: '2026-12-13'
     scope: CSI Ps g clears current stop for 0 and all stops for 3; 1,2,4,5 do not alter stops
     intent: target
     priority: not-yet-triaged
-    status: PARTIAL
+    status: FULL
     owners:
     - howl-vt/src/terminal.zig:decodeCsi
     - howl-vt/src/screen.zig:applyTabState
@@ -36568,11 +36568,52 @@ reconciliation:
       test: 'terminal: tab controls share exact stored-stop and clamping behavior'
     - file: howl-vt/test/unit/terminal_end_to_end_test.zig
       test: 'terminal: accepted TBC subset rejects excess operands and ignores mode five'
-    verified_subset: All unsupported selectors now preserve the exact custom stop, mutation identity and reply queue, including
-      C1 representation and split input. Ps=0 and Ps=3 retain dedicated positive state tests.
-    not_full_because: Complete original DEC/xterm tab-stop lifetime, resizing/bank behavior, default/zero and all malformed
-      parameter spellings are not yet source-exhaustively proven.
-    boundary: Current canonical VT only; app/render/backend conformance and broad discovery inventory have not been assessed.
+    - file: howl-vt/src/terminal.zig
+      test: TBC selected grammar clears exact active stops and preserves unsupported forms across splits
+    - file: howl-vt/src/terminal.zig
+      test: TBC bank-local clear survives shrink growth discard and selected resets
+    - file: howl-vt/src/terminal.zig
+      test: tab owner reports only actual stop mutations and retains pending wrap
+    - file: howl-vt/src/terminal.zig
+      test: terminal resize allocation failures preserve primary state
+    - file: howl-vt/src/terminal.zig
+      test: terminal resize allocation failures preserve alternate state
+    - file: howl-vt/src/tab_stops.zig
+      test: owned tab stops mutate clear and report exact default restoration
+    - file: howl-vt/src/tab_stops.zig
+      test: allocation-free tab stops retain standard fallback semantics
+    verified_subset: >-
+      The indexed VT100 TBC rule and preserved xterm author snapshot
+      (SHA-256 8c62d6c9f72af9f53c4744526132fee39630f465fd8d431766929faf1454e47f,
+      ctlseqs lines 871-875) define default/current 0 and all 3, with other selectors ignored.
+      Pinned xterm 5afc76e089167da6d07c49334d0bf350377f6c0a charproc.c CASE_TBC (4295-4302)
+      confirms default/current and all dispatch. The accepted bank-local storage and resize-prefix
+      behavior is independently sourced from pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184,
+      screen.c 850-880,2169-2178,2625 onward and vt-parser.c 1359, and the 20 November
+      owner decisions. Keep the existing explicit trailing-semicolon compatibility and
+      reject colon subparameters, which previously admitted an unintended clear.
+      Forty-six wire forms, both screen banks, both input CSI encodings and every split
+      produce 164 exact positive and 920 negative schedules. Each preserves the opposite
+      bank, cursor, row identity, cell, interaction state and prior reply; deny allocation
+      and remap throughout the command. No new allocations or reply bytes.
+      An already satisfied tab operation previously manufactured a semantic mutation.
+      The existing tab owner now reports exact flag changes for set, current clear, all
+      clear and default restoration. Repeated operations retain the same revision,
+      pending wrap and right-edge cell; fallback and out-of-range owner calls are inert.
+      Both banks retain exact custom prefixes through discarded resize, shrink and growth;
+      truncated nondefault stops never reappear and new columns receive defaults.
+      Mode 47/1047/1049 and cursor savepoints preserve independent stop sets; selected
+      DECSTR restores only the active bank, RIS both. Private XTQFMTKEYS remains a distinct
+      report, not TBC. The existing all-allocation resize failure proofs now also verify
+      both exact stop buffers, their identities, and successful prefix copying.
+    boundary: >-
+      FULL applies to the selected TBC selector/default behavior and its existing
+      bank-local bounded Howl tab owner, not every ECMA-48 tab function or xterm's
+      global/offscreen table. The originating xterm and iTerm2 lifetime differences
+      remain explicit; no change to the previously accepted bank/resize/reset ownership,
+      trailing-semicolon compatibility, HTS phantom-edge policy or tab movement geometry.
+      The selected TBC scope performs no I/O, rendering or reply admission. Other tab
+      movement, DECST8C and presentation-state protocol grammars remain separately assessed.
   applies_to:
     clauses:
     - dec_vt100.tbc

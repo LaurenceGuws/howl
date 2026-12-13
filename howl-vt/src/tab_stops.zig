@@ -50,21 +50,32 @@ pub const State = struct {
         return defaultAt(column);
     }
 
-    /// Sets one in-bounds explicit stop; allocation-free states remain unchanged.
-    pub fn set(self: *State, column: u16) void {
-        const stops = self.stops orelse return;
-        if (column < stops.len) stops[column] = true;
+    /// Sets one in-bounds explicit stop and reports actual mutation.
+    pub fn set(self: *State, column: u16) bool {
+        const stops = self.stops orelse return false;
+        if (column >= stops.len or stops[column]) return false;
+        stops[column] = true;
+        return true;
     }
 
-    /// Clears one in-bounds explicit stop; allocation-free states remain unchanged.
-    pub fn clear(self: *State, column: u16) void {
-        const stops = self.stops orelse return;
-        if (column < stops.len) stops[column] = false;
+    /// Clears one in-bounds explicit stop and reports actual mutation.
+    pub fn clear(self: *State, column: u16) bool {
+        const stops = self.stops orelse return false;
+        if (column >= stops.len or !stops[column]) return false;
+        stops[column] = false;
+        return true;
     }
 
-    /// Clears every explicit stop while preserving allocation ownership.
-    pub fn clearAll(self: *State) void {
-        if (self.stops) |stops| @memset(stops, false);
+    /// Clears every explicit stop and reports actual mutation without allocating.
+    pub fn clearAll(self: *State) bool {
+        const stops = self.stops orelse return false;
+        for (stops) |stop| {
+            if (stop) {
+                @memset(stops, false);
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Restores explicit defaults while preserving allocation ownership.
@@ -139,9 +150,9 @@ test "allocation-free tab stops retain standard fallback semantics" {
     try std.testing.expect(state.at(8));
     try std.testing.expect(state.at(16));
     try std.testing.expect(!state.at(17));
-    state.set(3);
-    state.clear(8);
-    state.clearAll();
+    try std.testing.expect(!state.set(3));
+    try std.testing.expect(!state.clear(8));
+    try std.testing.expect(!state.clearAll());
     state.reset();
     try std.testing.expect(state.at(8));
     try std.testing.expect(!state.resetChanged());
@@ -154,8 +165,12 @@ test "owned tab stops mutate clear and report exact default restoration" {
     try std.testing.expect(state.at(8));
     try std.testing.expect(state.at(16));
 
-    state.clear(8);
-    state.set(3);
+    try std.testing.expect(state.clear(8));
+    try std.testing.expect(!state.clear(8));
+    try std.testing.expect(state.set(3));
+    try std.testing.expect(!state.set(3));
+    try std.testing.expect(!state.set(18));
+    try std.testing.expect(!state.clear(18));
     try std.testing.expect(!state.at(8));
     try std.testing.expect(state.at(3));
     try std.testing.expect(state.resetChanged());
@@ -163,7 +178,8 @@ test "owned tab stops mutate clear and report exact default restoration" {
     try std.testing.expect(!state.at(3));
     try std.testing.expect(!state.resetChanged());
 
-    state.clearAll();
+    try std.testing.expect(state.clearAll());
+    try std.testing.expect(!state.clearAll());
     try std.testing.expect(!state.at(8));
     state.reset();
     try std.testing.expect(state.at(8));
@@ -172,8 +188,8 @@ test "owned tab stops mutate clear and report exact default restoration" {
 test "resize copy preserves overlap and defaults only new columns" {
     var source = try State.init(std.testing.allocator, 10);
     defer source.deinit(std.testing.allocator);
-    source.clear(8);
-    source.set(3);
+    try std.testing.expect(source.clear(8));
+    try std.testing.expect(source.set(3));
 
     var wider = try State.initCopied(std.testing.allocator, 18, source);
     defer wider.deinit(std.testing.allocator);

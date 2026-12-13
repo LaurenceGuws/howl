@@ -1633,7 +1633,11 @@ pub const Screen = struct {
             .tab_clear_current,
             .tab_clear_all,
             .reset_default_tab_stops,
-            => self.applyTabState(event),
+            => {
+                // zig-audit: acknowledge discard
+                // reason: This convenience action lane deliberately omits mutation reporting; the terminal uses applyTabState directly.
+                _ = self.applyTabState(event);
+            },
             .cursor_visible,
             .cursor_style,
             .cursor_shape,
@@ -1743,16 +1747,17 @@ pub const Screen = struct {
         }
     }
 
-    fn applyTabState(self: *Screen, event: Screen.Action) void {
-        switch (event) {
+    /// Applies a tab-stop action and reports only actual stored-state mutation.
+    pub fn applyTabState(self: *Screen, event: Screen.Action) bool {
+        return switch (event) {
             .horizontal_tab_set => self.tab_stops.set(self.cursor.col),
             .tab_clear_current => self.tab_stops.clear(self.cursor.col),
             .tab_clear_all => self.tab_stops.clearAll(),
-            .reset_default_tab_stops => self.tab_stops.reset(),
+            .reset_default_tab_stops => self.tab_stops.resetChanged(),
             // zig-audit: acknowledge unreachable
             // reason: The surrounding validation and exhaustive state machine exclude this branch; reaching it would prove an internal invariant violation.
             else => unreachable,
-        }
+        };
     }
 
     /// Backward movement follows the selected terminal wrapping mode.
