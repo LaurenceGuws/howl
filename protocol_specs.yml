@@ -43376,12 +43376,23 @@ reconciliation:
       An inconsistent source count or byte length returns busy before any prefix can escape, including
       a hidden marker followed by undeclared bytes. The pinned provider normally constructs exact snapshots.
       A separate VT sweep checked all id lengths at OK, DATA and DONE, plus every interior split of
-      each maximum request. All 4096 threaded retries yielded one complete list or one routed denial.
+      each maximum request. All 4096 threaded retries yielded one complete list or one routed denial. Four private KWin seats then checked
+      22 live cases at 256 names and 4096 metadata bytes, with maximum ordinary and primary routes. The unmodified build
+      preserved each committed inventory after replacement and returned the new inventory on a fresh query. In a disposable
+      source snapshot, prepare enough reply-buffer capacity for OK but not DATA, then deny actual allocation and remap
+      only during inventory serialization. With 49152 earlier DSR reply bytes and a paused child, 14 retained requests
+      encountered 58 induced allocation failures. Every failed attempt restored the reply prefix and retained the exact head
+      and revision. Recovery and opposite-selection turnover returned the original complete list. Same-selection turnover,
+      withdrawal, replacement by an oversized offer and both sampled concurrent release/replacement schedules returned
+      only EPERM. Fresh oversized requests returned EBUSY. Exited workers relinquished authority before successor reads;
+      both PID anchors reaped on pane close. Exactly one metadata-provider record per blocked request and no data fetches.
+      Fault injection was test-only; no runtime code changed.
     boundary: An oversized offer identifies the focused error recipient only. It cannot authorize a write, payload
       transfer or metadata prefix. The Wattle inventory bound applies before transport marker filtering.
-    not_full_because: Maximum pressure and revocation used synthetic provider results. Live Wayland
-      offer turnover during blocked admission, arbitrary metadata and framing combinations and the
-      full range of concurrent provider schedules remain unproved. Payload and gesture policies are separate.
+    not_full_because: Live turnover and worker retirement during injected reply-allocation failure are qualified on both selections.
+      Exact ReplyLimit boundaries remain deterministically qualified, not reproduced by exhausting the live VT reply buffer.
+      Other allocation positions, arbitrary metadata/framing combinations, and wider provider orderings remain unproved.
+      Payload and gesture policies are separate.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
