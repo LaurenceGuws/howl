@@ -560,8 +560,12 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
 
             fn sample(self: Sink, row: i32, destination: commands.Rect, clip: commands.Rect, view: commands.ResourceView, tint: ?commands.Color) !void {
                 const texture = try self.owner.lookup(view);
-                const visible = try self.canvas.child(try self.rect(clip, row));
-                const local: render.Rect = .{
+                // A sample already covers only its destination. Keep the pane
+                // clip unless the command needs a separate cropping rectangle.
+                const bounds = try self.rect(clip, row);
+                const direct = std.meta.eql(destination, clip);
+                const visible = if (direct) self.canvas else try self.canvas.child(bounds);
+                const local: render.Rect = if (direct) bounds else .{
                     .x = try std.math.sub(i32, destination.x, clip.x),
                     .y = try std.math.sub(i32, destination.y, clip.y),
                     .width = destination.width,
@@ -930,6 +934,13 @@ test "Wattle independent pixels prove depth order selection ink cursor and clipp
         .cursor_component = true,
     } };
     snap.glyphs[0] = &.{ alpha, fixtureSolid(20, 0, 10, 10, yellow), fixtureImage(15, 1, 3, 4, color_ref) };
+    // Equal and narrower clips on the second row exercise both origins.
+    var direct = alpha;
+    direct.alpha_mask.clip = direct.alpha_mask.destination;
+    var cropped = alpha;
+    cropped.alpha_mask.destination.x = 21;
+    cropped.alpha_mask.clip = .{ .x = 22, .y = 1, .width = 1, .height = 4 };
+    snap.glyphs[1] = &.{ direct, cropped };
     const refs = [_]commands.ResourceRef{
         .{ .resource = @fromBackingInt(3), .generation = @fromBackingInt(1) },
         .{ .resource = @fromBackingInt(4), .generation = @fromBackingInt(1) },
@@ -962,6 +973,10 @@ test "Wattle independent pixels prove depth order selection ink cursor and clipp
     try expectPixel(&pixels, snap.surface, 18, 5, 0x0000ff00);
     try expectPixel(&pixels, snap.surface, 25, 5, 0x00ffffff);
     try expectPixel(&pixels, snap.surface, 35, 5, 0x000a141e);
+    try expectPixel(&pixels, snap.surface, 11, 12, 0x00ffff00);
+    try expectPixel(&pixels, snap.surface, 12, 12, 0x00ffff00);
+    try expectPixel(&pixels, snap.surface, 21, 12, 0x000a141e);
+    try expectPixel(&pixels, snap.surface, 22, 12, 0x00ffff00);
     pane.selection_paint = .{ .rows = 2 };
     pane.selection_paint.add(0, 1, 1);
     snap.selection_background = .{ .r = 80, .g = 100, .b = 140 };
