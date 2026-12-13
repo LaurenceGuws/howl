@@ -43094,13 +43094,25 @@ reconciliation:
       expiry, completion and one of supersession, reset or owner retirement preserve a single DONE or EIO
       outcome or suppress delivery to a retired owner. A separate 4096-case threaded synthetic provider
       run covered completion against blocked admission, reset and retirement.
-    boundary: Selected synthetic broker and real worker/main scheduling under kitty-clipboard-selected-host-lifecycle; native
-      local provider under kitty-clipboard-native-local-submission. Shared slot limits staging, not total provider-owned
+      Two actual Howl panes in private KWin exercise both selections. Background starts during pending consent
+      or staged writes return EPERM without disturbing the selected owner. Stable focus permits one complete
+      publication with independently verified binary bytes and aliases. Focus transfer revokes staging with EPERM;
+      stale continuations are ignored and a fresh successor approval succeeds. A disposable archived-source probe
+      holds prepared work before takePublication and denies real cancellation reply allocation on focus transfer.
+      Background prepared competitors return EPERM; the newly focused pane receives EBUSY for requests targeting
+      either selection until the old routed refusal retires. Ten induced allocation failures preserve the old reply
+      prefix and revision. No revoked publication escapes. Both successor approvals commit exactly once. Across
+      six live scenarios, 24 routed outcomes include six DONE, four EBUSY and fourteen EPERM. Independent readers
+      verify both selections and every successful alias; six actual set-selection requests match six DONE outcomes.
+    boundary: Synthetic broker and live two-pane pre-admission contention, including a disposable cancellation-fault probe;
+      real worker/main scheduling under kitty-clipboard-selected-host-lifecycle; native local provider under
+      kitty-clipboard-native-local-submission. Shared slot limits staging, not total provider-owned
       clipboard bytes. Complete cross-thread stress remains open. Reusable write permission is intentionally excluded;
       caller-side C transaction helpers are assessed separately.
       Inventory and approved payload reads have separate assessments.
-    not_full_because: Ordered post-admission checks and sampled threaded races do not exhaust pre-admission
-      contention across multiple panes, concurrent selection changes or all provider failure schedules.
+    not_full_because: Tested two-pane pending, staging and prepared contention includes cancellation allocation failure.
+      Concurrent selection changes around admission, other provider failure schedules and wider pre/post-admission
+      interleavings remain open.
   applies_to:
     clauses:
     - kitty_clipboard.envelope
@@ -43174,6 +43186,11 @@ reconciliation:
       consent in both directions. Replacing primary revoked pending primary reads and writes before approval.
       With kitten 0.51.1, private pointer denial on either selection preserved the previous 64 MiB offer on
       write and returned no payload on read. A fresh decision then allowed the next operation.
+      Live two-pane controls verify that a pending consent modal consumes the pane-cycle key. Background writes
+      during that prompt and subsequent staging cannot inherit approval. Actual pane cycling after staging revokes
+      the previous owner; a fresh real pointer approval authorizes the successor. A disposable prepared-admission
+      pause and cancellation allocation fault additionally verify that focus changes cannot publish the old offer.
+      No production code or approval policy changed.
     boundary: Synthetic and kitten PTY clients with private input on one host and compositor.
     not_full_because: Concurrent expiry and presentation races and other backends remain open.
   applies_to:
