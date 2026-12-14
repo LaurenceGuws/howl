@@ -141,14 +141,16 @@ pub fn content(sink: anytype, snapshot: *const Snapshot, first: u16, end: u16, s
         }
     }
     for (snapshot.graphics.negative) |command| try sink.emit(0, command);
-    inline for (.{ "decorations", "glyphs" }) |phase| {
-        for (first..end) |row| {
-            const y: i32 = @intCast(row * snapshot.cell_height);
-            for (@field(snapshot, phase)[row]) |command| {
-                if (!snapshot.text_blink_visible and output_commands.blinks(command)) continue;
-                try sink.emit(y, command);
-            }
+    for (first..end) |row| {
+        const y: i32 = @intCast(row * snapshot.cell_height);
+        for (snapshot.decorations[row]) |command| {
+            if (!snapshot.text_blink_visible and output_commands.blinks(command)) continue;
+            try sink.emit(y, command);
         }
+    }
+    for (first..end) |row| {
+        const y: i32 = @intCast(row * snapshot.cell_height);
+        try sink.glyphs(y, snapshot.glyphs[row], snapshot.text_blink_visible);
     }
     for (snapshot.graphics.positive) |command| try sink.emit(0, command);
     if (show_cursor) if (snapshot.cursor) |command| {

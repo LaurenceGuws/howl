@@ -699,6 +699,55 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 }
             }
 
+            /// Accumulate only adjacent, uncropped one-to-one mask commands.
+            pub fn glyphs(self: Sink, row: i32, items: []const commands.Command, blink_visible: bool) !void {
+                if (comptime cpu) {
+                    for (items) |item| {
+                        if (!blink_visible and commands.blinks(item)) continue;
+                        try self.emit(row, item);
+                    }
+                    return;
+                }
+                var batch: [64]DrawingCanvas.Mask = undefined;
+                var count: usize = 0;
+                var atlas: render.Texture = undefined;
+                for (items) |item| {
+                    if (!blink_visible and commands.blinks(item)) continue;
+                    if (self.narrow_width) |width| {
+                        if (outsideBand(item, self.x, width)) continue;
+                    }
+                    if (item == .alpha_mask) {
+                        const mask = item.alpha_mask;
+                        if (mask.resource.source) |src| {
+                            if (src.width == mask.destination.width and src.height == mask.destination.height and std.meta.eql(mask.destination, mask.clip)) {
+                                const texture = try self.owner.lookup(mask.resource);
+                                if (count != 0 and (count == batch.len or !std.meta.eql(texture, atlas))) {
+                                    try self.canvas.drawTextureMasks(atlas, batch[0..count]);
+                                    count = 0;
+                                }
+                                atlas = texture;
+                                const dst = try self.rect(mask.destination, row);
+                                batch[count] = .{
+                                    .x = dst.x,
+                                    .y = dst.y,
+                                    .source = .{ .x = src.x, .y = src.y, .width = src.width, .height = src.height },
+                                    .opacity = mask.color.a,
+                                    .tint = rgb(mask.color),
+                                };
+                                count += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if (count != 0) {
+                        try self.canvas.drawTextureMasks(atlas, batch[0..count]);
+                        count = 0;
+                    }
+                    try self.emit(row, item);
+                }
+                if (count != 0) try self.canvas.drawTextureMasks(atlas, batch[0..count]);
+            }
+
             fn sample(self: Sink, row: i32, destination: commands.Rect, clip: commands.Rect, view: commands.ResourceView, tint: ?commands.Color) !void {
                 const texture = try self.owner.lookup(view);
                 // A sample already covers only its destination. Keep the pane
@@ -1523,7 +1572,10 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
         for (0..rows) |row| {
             var escape: [32]u8 = undefined;
             try owner.feed(try std.fmt.bufPrint(&escape, "\x1b[{d};1H", .{row + 1}));
-            try owner.feed(row_bytes[0..text_width]);
+            // Keep the wide run and exercise the last partial, exact and
+            // overflowing batch sizes against the scalar CPU reference.
+            const width = if (row < 3 and text_width >= 65) 63 + row else text_width;
+            try owner.feed(row_bytes[0..width]);
         }
         try owner.flush();
         try renderer.resize(extent);

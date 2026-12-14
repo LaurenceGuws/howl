@@ -330,6 +330,11 @@ the window GPU scene. With a sole visible pane, the host may retain one
 additional completed content target, repairing only the damage ranges
 and sampling it directly before selection/cursor/IME/chrome composition.
 Splits use direct replay; zoomed single-pane layouts may retain.
+Compute replay skips glyphs outside narrow repairs before grouping up to
+64 consecutive one-to-one alpha masks from one atlas. A texture change,
+an ineligible command or the end of a row flushes the run in painter
+order. Cropped ink, scaled glyphs and intrinsic colour images retain
+their individual sampling and clipping rules.
 No CPU-rasterized pane or header upload.
 Completed images present through the exact Wattle surface pin, foreign
 turn and callback token. Deterministic pane preparation resource
