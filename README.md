@@ -21,21 +21,16 @@ the exact tested package versions and Zig pin; VERSION names that combination.
 The Git revision fixes all source bytes in this one-repository snapshot. Packages
 may advance independently; update the changed package and its snapshot entry.
 The audit also checks host-advertised versions against their owning packages.
-Text has moved to the independent Wattle Text package. The root and app
-select Text from the same immutable Wattle distribution dependency; its
-package version and proofs belong to Wattle, not this snapshot. Plain VT
-and PTY acquire no Text or UI dependency. VT selects only the independently
-published pure Zig Wattle Unicode package for grapheme boundaries; it
-retains terminal width and presentation policy. The standalone VT
-manifest acquires no Text distribution or font libraries. Historical Howl Text archives
-remain immutable.
-The root composes their qualified gates without changing package ownership.
 
-Independent core source releases use
-[`tools/package-release`](tools/package-release). Each archive contains one
-module's tracked source at an exact commit. Published historical Instance and
-Render source/ABI artifacts remain recoverable through their immutable Git
-releases; they are not maintained products in this snapshot.
+The root and app use `wattle-text` from the same pinned Wattle distribution.
+Wattle owns the package version and proofs. Neither VT nor PTY depends on
+the text engine or UI. VT uses the independently published pure Zig Wattle
+Unicode package for grapheme boundaries and owns terminal width and
+presentation policy. The root build runs the checks for all three packages.
+
+[`tools/package-release`](tools/package-release) archives `howl-pty` or `howl-vt`
+from an exact Git commit. Historical Text, Instance and Render artifacts
+remain available through their immutable Git releases.
 
 ## Ownership model
 

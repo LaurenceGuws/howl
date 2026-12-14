@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-  printf 'usage: package-release howl-{pty,vt,text} COMMIT OUTPUT_DIRECTORY\n' >&2
+  printf 'usage: package-release howl-{pty,vt} COMMIT OUTPUT_DIRECTORY\n' >&2
   exit 2
 fi
 
@@ -12,7 +12,7 @@ module=$1
 revision=$2
 output_dir=$3
 case "$module" in
-  howl-pty|howl-vt|howl-text) ;;
+  howl-pty|howl-vt) ;;
   *) printf 'unrecognised Howl release package: %s\n' "$module" >&2; exit 2 ;;
 esac
 repo_root=$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)

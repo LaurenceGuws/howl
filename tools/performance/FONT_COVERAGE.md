@@ -1,6 +1,10 @@
 # Font coverage and fallback cost — 23 October 2026
 
-The existing public howl-text API already accepts 24 ordered fallback paths.
+This report describes [the October checkpoint](https://github.com/LaurenceGuws/howl/tree/e65c7a755fa7782899b4bd241573bc1b7efc503e)
+before Howl adopted `wattle-text`. All measurements and recommendations
+below refer to that revision.
+
+The public text API at this checkpoint accepts 24 ordered fallback paths.
 The desktop supplies Arabic, CJK and an automatic emoji face; its saved settings
 expose only the first two fallbacks. Most of the missing script coverage is a
 host recipe limitation. One independent variation-selector defect belongs to
@@ -8,7 +12,7 @@ the text module and is corrected by this checkpoint.
 
 ## Public-module qualification
 
-An external LLVM Fast consumer imports the actual public howl_text build module.
+An external LLVM Fast consumer imports the public text module from that revision.
 It decomposes the earlier 66 slot samples into 102 cell sequences, keeping each
 combining/emoji grapheme intact. No private font handles are inspected.
 For each sequence it checks faceFor, shapes through that selected face and
@@ -111,8 +115,8 @@ native faces, per-style private state, cold misses and raster/atlas growth.
    returned u8 face slot within a FontSet.
 2. **Desktop recipe:** replace the two script-specific slots with a bounded,
    ordered fallback list and deliberate automatic discovery. Resolve system
-   choices when constructing/replacing the recipe; pass explicit sources into
-   howl-text. Preserve primary metrics and existing transactional replacement.
+   choices when building or replacing the recipe and pass explicit sources to
+   the text engine. Preserve primary metrics and transactional replacement.
    Text faces should precede generic emoji fallback where that is the intended
    presentation; explicit variation matches still take priority.
 3. **Desktop consistency:** settings, saved recipes, installed-font chooser and
