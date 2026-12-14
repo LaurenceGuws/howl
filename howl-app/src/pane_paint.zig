@@ -127,11 +127,13 @@ pub const Damage = struct {
 };
 
 /// Walk the exact immutable content stacking order. Row-local commands
-/// are passed unchanged with their physical row origin.
+/// keep their physical row origin. A single narrow row can supply its
+/// admitted glyph range. Cursor ink belongs to the later overlay pass.
 // zig-audit: acknowledge anytype
 // reason: The backend-specific sink accepts only immutable command facts.
-pub fn content(sink: anytype, snapshot: *const Snapshot, first: u16, end: u16, show_cursor: bool) !void {
+pub fn content(sink: anytype, snapshot: *const Snapshot, first: u16, end: u16, band_glyphs: ?[]const output_commands.Command) !void {
     if (first > end or end > snapshot.rows) return error.InvalidRows;
+    std.debug.assert(band_glyphs == null or end - first == 1);
     try sink.emit(0, snapshot.background);
     for (snapshot.graphics.deep) |command| try sink.emit(0, command);
     if (!try sink.drawGrid()) {
@@ -150,13 +152,9 @@ pub fn content(sink: anytype, snapshot: *const Snapshot, first: u16, end: u16, s
     }
     for (first..end) |row| {
         const y: i32 = @intCast(row * snapshot.cell_height);
-        try sink.glyphs(y, snapshot.glyphs[row], snapshot.text_blink_visible);
+        try sink.glyphs(y, band_glyphs orelse snapshot.glyphs[row], snapshot.text_blink_visible);
     }
     for (snapshot.graphics.positive) |command| try sink.emit(0, command);
-    if (show_cursor) if (snapshot.cursor) |command| {
-        try sink.emit(0, command);
-        for (snapshot.cursor_ink) |ink| try sink.emit(0, ink);
-    };
 }
 
 /// Paint the accepted selection above retained content, below cursor.

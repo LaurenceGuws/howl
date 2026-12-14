@@ -126,6 +126,9 @@ const RetentionAdmission = enum {
 const RepairWork = struct {
     snapshot: *const Snapshot,
     visits: u64 = 0,
+    // One range per narrow repair in this immutable snapshot. The
+    // painter still checks interior gaps and preserves command order.
+    glyphs: [limits.maximum_rows][]const commands.Command = @splat(&.{}),
 
     fn range(snapshot: *const Snapshot, first: u16, end: u16) u64 {
         var result: u64 = 1 + snapshot.graphics.deep.len + snapshot.graphics.negative.len + snapshot.graphics.positive.len;
@@ -138,10 +141,20 @@ const RepairWork = struct {
     pub fn repairRange(self: *RepairWork, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) error{}!void {
         self.visits += range(self.snapshot, first, end) + @intFromBool(clear);
         if (narrow) {
+            std.debug.assert(end == first + 1);
             const band = region.?;
-            for (self.snapshot.glyphs[first]) |glyph| {
-                if (outsideBand(glyph, -band.x, band.width)) self.visits -= 1;
+            const items = self.snapshot.glyphs[first];
+            var start = items.len;
+            var stop: usize = 0;
+            for (items, 0..) |glyph, i| {
+                if (outsideBand(glyph, -band.x, band.width)) {
+                    self.visits -= 1;
+                } else {
+                    start = @min(start, i);
+                    stop = i + 1;
+                }
             }
+            self.glyphs[first] = if (stop == 0) &.{} else items[start..stop];
         }
     }
 
@@ -149,7 +162,7 @@ const RepairWork = struct {
         return range(snapshot, 0, snapshot.rows) + @intFromBool(!policy.opaqueBackground(snapshot));
     }
 
-    fn assess(self: RepairWork, resident: bool) RetentionAdmission {
+    fn assess(self: *const RepairWork, resident: bool) RetentionAdmission {
         const full = fullReplay(self.snapshot);
         const pixels = @as(u64, self.snapshot.surface.width) * self.snapshot.surface.height;
         // R54/R56: require one saved visit per 256 pixels to seed a
@@ -475,7 +488,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 // reason: This scope owns the exact repair recording until end.
                 errdefer drawing.abort() catch unreachable;
                 if (repaired.content_revision == null) try drawing.clear(.{ .red = 0, .green = 0, .blue = 0 }) else try drawing.preserve();
-                try repaired.repair(snapshot, Repair{ .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
+                try repaired.repair(snapshot, Repair{ .work = &work, .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
                 try drawing.end();
             }
             try self.renderer.selectTarget(window_target);
@@ -634,7 +647,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 // Keep the same matte policy as CPU and retained repair.
                 const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
                 if (!policy.opaqueBackground(snapshot)) try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
-                try policy.content(Sink{ .owner = self, .canvas = content, .grid = if (self.grid) |*grid| grid else null }, snapshot, 0, snapshot.rows, false);
+                try policy.content(Sink{ .owner = self, .canvas = content, .grid = if (self.grid) |*grid| grid else null }, snapshot, 0, snapshot.rows, null);
             }
             try policy.selected(sink, snapshot, &self.selection_paint);
             try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
@@ -772,6 +785,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         };
 
         const Repair = struct {
+            work: ?*const RepairWork = null,
             owner: *const Self,
             canvas: DrawingCanvas,
             snapshot: *const Snapshot,
@@ -780,14 +794,21 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             /// explicit black matte for translucent source backgrounds.
             pub fn repairRange(self: Repair, first: u16, end: u16, region: ?commands.Rect, narrow: bool, clear: bool) !void {
                 var sink: Sink = .{ .owner = self.owner, .canvas = self.canvas };
+                var band_glyphs: ?[]const commands.Command = null;
                 if (region) |clip| {
                     sink.canvas = try self.canvas.child(.{ .x = clip.x, .y = clip.y, .width = clip.width, .height = clip.height });
                     sink.x = -clip.x;
                     sink.y = -clip.y;
-                    if (narrow) sink.narrow_width = clip.width;
+                    if (narrow) {
+                        sink.narrow_width = clip.width;
+                        if (self.work) |work| {
+                            std.debug.assert(work.snapshot == self.snapshot and end == first + 1);
+                            band_glyphs = work.glyphs[first];
+                        }
+                    }
                 }
                 if (clear) try sink.canvas.fill(.{ .red = 0, .green = 0, .blue = 0 });
-                try policy.content(sink, self.snapshot, first, end, false);
+                try policy.content(sink, self.snapshot, first, end, band_glyphs);
             }
         };
     };
@@ -1210,6 +1231,34 @@ test "Wattle independent pixels prove depth order selection ink cursor and clipp
     try expectPixel(&pixels, snap.surface, 4, 5, 0x55555555);
     try expectPixel(&pixels, snap.surface, 25, 5, 0x55555555);
     try expectPixel(&pixels, snap.surface, 10, 10, 0x000000ff);
+}
+
+test "narrow repair bounds preserve painter order and exclude edge contact" {
+    var snap = fixtureSnapshot();
+    const ink = snap.background.solid.color;
+    const row = [_]commands.Command{
+        fixtureSolid(5, 0, 5, 10, ink), // ends at the left edge
+        fixtureImage(19, 0, 3, 10, snap.resource),
+        fixtureSolid(20, 0, 10, 10, ink), // begins at the right edge
+        .{ .alpha_mask = .{
+            .destination = .{ .x = 8, .y = 0, .width = 3, .height = 10 },
+            .clip = .{ .x = 8, .y = 0, .width = 3, .height = 10 },
+            .resource = .{ .resource = snap.resource, .format = .alpha8, .size = .{ .width = 1, .height = 1 } },
+            .color = ink,
+            .blink = true,
+        } },
+        fixtureSolid(std.math.maxInt(i32), 0, 1, 10, ink),
+    };
+    snap.glyphs[0] = &row;
+    snap.glyphs[1] = row[0..1];
+    var work: RepairWork = .{ .snapshot = &snap };
+    try work.repairRange(0, 1, .{ .x = 10, .y = 0, .width = 10, .height = 10 }, true, false);
+    try std.testing.expectEqual(@as(u64, 3), work.visits);
+    try work.repairRange(1, 2, .{ .x = 10, .y = 10, .width = 10, .height = 10 }, true, false);
+    try std.testing.expectEqual(@as(u64, 4), work.visits);
+    try std.testing.expectEqual(@as(usize, 3), work.glyphs[0].len);
+    try std.testing.expectEqual(&row[1], &work.glyphs[0][0]);
+    try std.testing.expectEqual(@as(usize, 0), work.glyphs[1].len);
 }
 
 test "only an opaque background covering the pane replaces its matte" {
