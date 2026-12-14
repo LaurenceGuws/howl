@@ -134,9 +134,11 @@ pub fn content(sink: anytype, snapshot: *const Snapshot, first: u16, end: u16, s
     if (first > end or end > snapshot.rows) return error.InvalidRows;
     try sink.emit(0, snapshot.background);
     for (snapshot.graphics.deep) |command| try sink.emit(0, command);
-    for (first..end) |row| {
-        const y: i32 = @intCast(row * snapshot.cell_height);
-        for (snapshot.backgrounds[row]) |command| try sink.emit(y, command);
+    if (!try sink.drawGrid()) {
+        for (first..end) |row| {
+            const y: i32 = @intCast(row * snapshot.cell_height);
+            for (snapshot.backgrounds[row]) |command| try sink.emit(y, command);
+        }
     }
     for (snapshot.graphics.negative) |command| try sink.emit(0, command);
     inline for (.{ "decorations", "glyphs" }) |phase| {

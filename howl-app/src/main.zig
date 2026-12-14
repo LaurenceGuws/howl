@@ -2157,6 +2157,7 @@ const Presentation = struct {
             .mapping_coordinates = 2 * 1024 * 1024,
             .max_allocation_bytes = 256 * 1024 * 1024,
             .cold_upload_bytes = 4 * 1024 * 1024,
+            .overlap_upload_bytes = canvas.background_upload_bytes,
             .rounded_geometry = true,
             .composite = true,
             .compute_tiles = true,
@@ -2203,8 +2204,8 @@ const Presentation = struct {
     // A deterministic scene refusal may occur during recording or the
     // final tile/coordinate admission. This scope owns the abort before
     // the caller releases any referenced resources.
-    fn recordScene(self: Presentation, app: *App) !void {
-        const drawing = try self.renderer.begin(null);
+    fn recordScene(self: Presentation, app: *App, staged: bool) !void {
+        const drawing = if (staged) try self.renderer.beginOverlap(null) else try self.renderer.begin(null);
         // zig-audit: acknowledge catch_unreachable
         // reason: Exact recording lease until completion.
         errdefer drawing.abort() catch unreachable;
@@ -2236,7 +2237,8 @@ const Presentation = struct {
         const retained_pane = app.retentionPane();
         try app.retainOnly(retained_pane);
         if (retained_pane) |pane| try pane.canvas.prepareRetention();
-        self.recordScene(app) catch |failure| switch (failure) {
+        const staged = if (retained_pane) |pane| pane.canvas.stagesBackground() else false;
+        self.recordScene(app, staged) catch |failure| switch (failure) {
             error.CommandBudget, error.MappingBudget => {
                 // All scene commands are refused together. Do not guess
                 // which pane alone exceeded the shared capacity. Retire
@@ -2251,7 +2253,7 @@ const Presentation = struct {
                 };
                 // A single bounded diagnostic attempt uses the same UI
                 // and banner policy. No partial scene or silent fallback.
-                try self.recordScene(app);
+                try self.recordScene(app, false);
             },
             else => return failure,
         };

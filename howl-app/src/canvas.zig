@@ -12,6 +12,74 @@ const policy = @import("pane_paint.zig");
 const cursor_effects = @import("cursor.zig");
 
 const Snapshot = output.Snapshot;
+/// At most one visible pane stages a whole grid in a window submission.
+pub const background_upload_bytes = limits.maximum_cells * @sizeOf(Texel);
+const Texel = [4]u8;
+
+const BackgroundGrid = struct {
+    size: commands.Size,
+    pixels: []Texel,
+    texture: render.Texture,
+    refresh: bool,
+
+    fn view(self: BackgroundGrid) !render.PixelView {
+        return pixelView(std.mem.sliceAsBytes(self.pixels), self.size, .rgba8);
+    }
+};
+
+/// Keep cheap runs as rectangles. On the 384 by 83 density sweep, bands
+/// of four cells paid for a new grid. Eight-cell bands were near parity.
+/// Reuse to that lower boundary to avoid repeated allocation at the edge.
+fn denseBackground(snapshot: *const Snapshot, resident: bool) bool {
+    const count = @as(usize, snapshot.cols) * snapshot.rows;
+    const divisor: usize = if (resident) 8 else 4;
+    const minimum = @max(@as(usize, if (resident) 2048 else 4096), (count + divisor - 1) / divisor);
+    if (count < minimum) return false;
+    var runs: usize = 0;
+    for (snapshot.backgrounds[0..snapshot.rows]) |row| {
+        runs += row.len;
+        if (runs >= minimum) return true;
+    }
+    return false;
+}
+
+/// Only ordered, disjoint, whole-cell solids can replace the background
+/// phase. Leave holes transparent so deep images remain visible.
+fn packBackground(snapshot: *const Snapshot, pixels: []Texel) bool {
+    const width = snapshot.cell_width;
+    std.debug.assert(width > 0 and pixels.len == @as(usize, snapshot.cols) * snapshot.rows);
+    @memset(pixels, @splat(0));
+    for (snapshot.backgrounds[0..snapshot.rows], 0..) |row, y| {
+        const cells = pixels[y * snapshot.cols ..][0..snapshot.cols];
+        var edge: usize = 0;
+        var col: usize = 0;
+        for (row) |*cmd| {
+            if (cmd.* != .solid) return false;
+            const r = cmd.solid.rect;
+            if (r.y != 0 or r.height != snapshot.cell_height or r.x < edge or r.width == 0) return false;
+            const left: usize = @intCast(r.x);
+            if (left != edge) {
+                if (left % width != 0) return false;
+                col = left / width;
+            }
+            edge = left + r.width;
+            if (edge > snapshot.surface.width) return false;
+            const c = cmd.solid.color;
+            const rgba: Texel = .{ c.r, c.g, c.b, c.a };
+            if (r.width == width) {
+                cells[col] = rgba;
+                col += 1;
+            } else {
+                if (r.width % width != 0) return false;
+                const after = edge / width;
+                @memset(cells[col..after], rgba);
+                col = after;
+            }
+        }
+    }
+    return true;
+}
+
 const Slot = struct { residency: commands.Residency, texture: render.Texture };
 
 fn rgb(color: commands.Color) render.Rgb {
@@ -127,6 +195,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pixels: []u8 = &.{},
         size: commands.Size = .{ .width = 0, .height = 0 },
         damage: policy.Damage = .{},
+        grid: if (cpu) void else ?BackgroundGrid = if (cpu) {} else null,
         retention: if (cpu) void else Retention = if (cpu) {} else .{},
 
         /// No allocation until the first admitted cut.
@@ -209,6 +278,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         /// owned by a pane. Called outside all recording leases.
         pub fn releaseRetention(self: *Self) !void {
             if (comptime !cpu) {
+                self.releaseGrid();
                 if (self.retention.target) |id| {
                     try self.renderer.destroyTarget(id);
                 } else if (self.retention.witness.content_revision == null and self.retention.admission == .replay) return;
@@ -281,7 +351,47 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                     return;
                 };
                 try self.prepareRetainedCut(&lease.snapshot);
+                try self.prepareGrid(&lease.snapshot);
             }
+        }
+
+        fn releaseGrid(self: *Self) void {
+            const grid = self.grid orelse return;
+            // zig-audit: acknowledge catch_unreachable
+            // reason: The pane owns this exact texture until its single retirement.
+            self.renderer.destroyTexture(grid.texture) catch unreachable;
+            self.allocator.free(grid.pixels);
+            self.grid = null;
+        }
+
+        /// Cold creation outside a frame uploads once. Later cuts stage
+        /// all pixels, including after an aborted recording.
+        fn prepareGrid(self: *Self, snapshot: *const Snapshot) !void {
+            const size: commands.Size = .{ .width = snapshot.cols, .height = snapshot.rows };
+            if (self.grid) |grid| {
+                if (!std.meta.eql(grid.size, size)) self.releaseGrid();
+            }
+            if (self.retention.drawable or !denseBackground(snapshot, self.grid != null)) return self.releaseGrid();
+            if (self.grid) |*grid| {
+                if (!packBackground(snapshot, grid.pixels)) return self.releaseGrid();
+                grid.refresh = true;
+                return;
+            }
+            const pixels = self.allocator.alloc(Texel, @as(usize, size.width) * size.height) catch return;
+            defer if (self.grid == null) self.allocator.free(pixels);
+            if (!packBackground(snapshot, pixels)) return;
+            const view = try pixelView(std.mem.sliceAsBytes(pixels), size, .rgba8);
+            const texture = self.renderer.createTexture(view) catch |failure| switch (failure) {
+                error.MemoryBudget, error.TextureLimit, error.TextureBudget, error.OutOfMemory, error.HostMemoryExhausted, error.DeviceMemoryExhausted, error.FormatUnavailable => return,
+                else => return failure,
+            };
+            self.grid = .{ .texture = texture, .pixels = pixels, .size = size, .refresh = false };
+        }
+
+        /// Only the sole direct pane can use Wattle's single staged upload.
+        pub fn stagesBackground(self: *const Self) bool {
+            if (comptime cpu) return false;
+            return if (self.grid) |grid| grid.refresh else false;
         }
 
         fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
@@ -338,6 +448,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                     state.witness = next;
                     return;
                 }
+                self.releaseGrid();
                 state.target = self.renderer.createTarget(size) catch |failure| switch (failure) {
                     error.MemoryBudget, error.MappingBudget, error.TargetLimit, error.OutOfMemory, error.DeviceMemoryExhausted, error.HostMemoryExhausted, error.FormatUnavailable => {
                         state.admission = .denied;
@@ -382,6 +493,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         }
 
         fn clearResources(self: *Self) void {
+            if (comptime !cpu) self.releaseGrid();
             for (&self.atlas) |*slot| self.retire(slot);
             for (self.images) |*slot| self.retire(slot);
             self.allocator.free(self.images);
@@ -397,6 +509,9 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             };
             const format: render.PixelFormat = if (residency.format == .alpha8) .alpha8 else .rgba8;
             const view = try pixelView(bytes, residency.size, format);
+            // An optional grid cannot take the last slot or memory needed
+            // by a new canonical resource. Creation drains retired storage.
+            if (comptime !cpu) self.releaseGrid();
             const texture = self.renderer.createTexture(view) catch |failure| blk: {
                 if (comptime !cpu) {
                     // The optional cache never takes priority over an
@@ -519,7 +634,7 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 // Keep the same matte policy as CPU and retained repair.
                 const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
                 if (!policy.opaqueBackground(snapshot)) try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
-                try policy.content(Sink{ .owner = self, .canvas = content }, snapshot, 0, snapshot.rows, false);
+                try policy.content(Sink{ .owner = self, .canvas = content, .grid = if (self.grid) |*grid| grid else null }, snapshot, 0, snapshot.rows, false);
             }
             try policy.selected(sink, snapshot, &self.selection_paint);
             try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
@@ -532,6 +647,20 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             x: i32 = 0,
             y: i32 = 0,
             narrow_width: ?u16 = null,
+            grid: ?*const BackgroundGrid = null,
+
+            /// Sample the entire lattice in pane coordinates. The canvas
+            /// retains its original clip and the window uses physical pixels.
+            pub fn drawGrid(self: Sink) !bool {
+                if (comptime cpu) return false;
+                const grid = self.grid orelse return false;
+                if (grid.refresh) try self.canvas.frame.stageTexture(grid.texture, try grid.view());
+                try self.canvas.drawTexture(grid.texture, .{
+                    .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.owner.size.width), .height = @floatFromInt(self.owner.size.height) },
+                    .filter = .nearest,
+                });
+                return true;
+            }
 
             fn rect(self: Sink, value: commands.Rect, row: i32) !render.Rect {
                 return .{
@@ -2016,4 +2145,158 @@ test "ECMA enclosures and Mintty script ink have distinct bounded pixels" {
         const actual = sampleInk(backend.pixels, snap.surface, @intCast(col * w + x), @intCast(h + y));
         try std.testing.expectEqualDeep([4]u8{ value, value, value, 255 }, actual);
     };
+}
+
+test "background packing preserves holes, alpha and disjoint complete cells" {
+    var snap = fixtureSnapshot();
+    const color: commands.Color = .{ .r = 12, .g = 34, .b = 56, .a = 78 };
+    var row = [_]commands.Command{ fixtureSolid(10, 0, 20, 10, color), fixtureSolid(30, 0, 10, 10, color) };
+    snap.backgrounds[0] = &row;
+    var pixels: [8]Texel = undefined;
+    try std.testing.expect(packBackground(&snap, &pixels));
+    const clear: Texel = @splat(0);
+    const filled: Texel = .{ 12, 34, 56, 78 };
+    try std.testing.expectEqual([8]Texel{ clear, filled, filled, filled, clear, clear, clear, clear }, pixels);
+    for ([_]commands.Rect{
+        .{ .x = -10, .y = 0, .width = 10, .height = 10 },
+        .{ .x = 20, .y = 0, .width = 10, .height = 10 },
+        .{ .x = 31, .y = 0, .width = 9, .height = 10 },
+        .{ .x = 30, .y = 1, .width = 10, .height = 10 },
+        .{ .x = 30, .y = 0, .width = 9, .height = 10 },
+        .{ .x = 30, .y = 0, .width = 20, .height = 10 },
+        .{ .x = 30, .y = 0, .width = 10, .height = 9 },
+        .{ .x = 30, .y = 0, .width = 0, .height = 10 },
+    }) |rect| {
+        row[1].solid.rect = rect;
+        try std.testing.expect(!packBackground(&snap, &pixels));
+    }
+    row[1] = fixtureImage(30, 0, 10, 10, snap.resource);
+    try std.testing.expect(!packBackground(&snap, &pixels));
+}
+
+test "grid admission uses separate creation and reuse densities" {
+    var snap = fixtureSnapshot();
+    snap.cols = 384;
+    snap.rows = 83;
+    const commands_in_row: [96]commands.Command = @splat(fixtureSolid(0, 0, 10, 10, .{ .r = 0, .g = 0, .b = 0, .a = 255 }));
+    for (snap.backgrounds[0..snap.rows]) |*row| row.* = &commands_in_row;
+    try std.testing.expect(denseBackground(&snap, false));
+    snap.backgrounds[0] = commands_in_row[0..95];
+    try std.testing.expect(!denseBackground(&snap, false));
+    try std.testing.expect(denseBackground(&snap, true));
+    for (snap.backgrounds[0..snap.rows]) |*row| row.* = commands_in_row[0..48];
+    try std.testing.expect(denseBackground(&snap, true));
+    snap.backgrounds[0] = commands_in_row[0..47];
+    try std.testing.expect(!denseBackground(&snap, true));
+}
+
+test "dense background grid survives aborted refresh, clipped layers and canonical texture pressure" {
+    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
+    const gpu = @import("wattle_render_vulkan_frame");
+    const a = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 198, .height = 200 };
+    const renderer = try gpu.Renderer.init(a, .{
+        .extent = extent,
+        .max_commands = 8192,
+        .max_textures = 3,
+        .max_texture_bytes = background_upload_bytes,
+        .overlap_upload_bytes = background_upload_bytes,
+        .mapping_coordinates = 4096,
+        .max_allocation_bytes = 32 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+        .rounded_geometry = true,
+    });
+    defer renderer.deinit() catch |failure| std.debug.panic("grid retirement: {t}", .{failure});
+    const cpu_renderer = try testRenderer(a, 1024 * 1024);
+    defer cpu_renderer.deinit();
+    var reference = Canvas.init(a, cpu_renderer, 1024 * 1024);
+    defer reference.deinit();
+    var candidate = CanvasFor(gpu.Renderer, gpu.Canvas).init(a, renderer, 1024 * 1024);
+    defer candidate.deinit();
+    const bytes = extent.width * extent.height * 4;
+    const expected = try a.alloc(u8, bytes);
+    defer a.free(expected);
+    const actual = try a.alloc(u8, bytes);
+    defer a.free(actual);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = bytes };
+    const surround: render.Rgb = .{ .red = 17, .green = 33, .blue = 45 };
+    var snap = fixtureSnapshot();
+    snap.cols = 96;
+    snap.rows = 64;
+    snap.cell_width = 2;
+    snap.cell_height = 3;
+    snap.surface = .{ .width = 192, .height = 192 };
+    snap.background = fixtureSolid(0, 0, 192, 192, .{ .r = 21, .g = 28, .b = 40, .a = 255 });
+    const ref: commands.ResourceRef = .{ .resource = @fromBackingInt(3), .generation = @fromBackingInt(1) };
+    snap.graphics = .{ .images = &.{.{ .resource = ref, .size = .{ .width = 1, .height = 1 }, .pixels = &.{ 41, 96, 175, 255 } }}, .deep = &.{fixtureImage(0, 0, 192, 192, ref)}, .negative = &.{fixtureImage(6, 6, 21, 16, ref)}, .positive = &.{fixtureImage(66, 18, 51, 44, ref)} };
+    var row: [80]commands.Command = undefined;
+    for (&row, 0..) |*c, i| c.* = fixtureSolid(@intCast(i * 2 + 2), 0, 2, 3, .{ .r = @intCast(i + 60), .g = 85, .b = 88, .a = if (i % 2 == 0) 127 else 255 });
+    for (snap.backgrounds[0..snap.rows]) |*r| r.* = &row;
+    const pane: render.Rect = .{ .x = -3, .y = 5, .width = 192, .height = 192 };
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var starved = CanvasFor(gpu.Renderer, gpu.Canvas).init(failing.allocator(), renderer, 1024 * 1024);
+    defer starved.deinit();
+    try starved.prepareGrid(&snap);
+    try std.testing.expect(failing.has_induced_failure and starved.grid == null);
+    for (0..7) |step| {
+        snap.content_revision += 1;
+        snap.visual_context += 1;
+        row[31].solid.color.g = @intCast(10 + step * 30);
+        if (step == 3) {
+            // The third slot is required by a new atlas. Ordinary replay
+            // must still work when the optional texture is refused.
+            snap.color_resource = .{ .resource = @fromBackingInt(2), .generation = @fromBackingInt(1) };
+            snap.color_atlas_width = 1;
+            snap.color_atlas_height = 1;
+            snap.color_atlas_pixels = &.{ 255, 255, 255, 255 };
+        }
+        if (step == 4) snap.color_resource = null;
+        if (step == 5) {
+            // Same physical extent and texel count, different row stride.
+            snap.cols = 64;
+            snap.rows = 96;
+            snap.cell_width = 3;
+            snap.cell_height = 2;
+            for (row[0..64], 0..) |*cell, i| cell.* = fixtureSolid(@intCast(i * 3), 0, 3, 2, .{ .r = 10, .g = @intCast(i), .b = 90, .a = 255 });
+            for (snap.backgrounds[0..snap.rows]) |*r| r.* = row[0..64];
+        }
+        if (step == 6) {
+            try candidate.releaseRetention();
+            try std.testing.expect(candidate.grid == null);
+            for (snap.backgrounds[0..snap.rows]) |*r| r.* = row[0..1];
+        }
+        try reference.prepareCut(1, &snap);
+        try candidate.prepareCut(1, &snap);
+        try candidate.prepareGrid(&snap);
+        try std.testing.expectEqual(step != 3 and step != 6, candidate.grid != null);
+        try std.testing.expectEqual(step == 1 or step == 2, candidate.stagesBackground());
+        const drawing = if (candidate.stagesBackground()) try renderer.beginOverlap(null) else try renderer.begin(null);
+        {
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact GPU lease until abort or completion.
+            errdefer drawing.abort() catch unreachable;
+            try drawing.clear(surround);
+            try candidate.drawCut(try drawing.canvas(), pane, &snap, .hidden, 1, null);
+            if (step == 1) {
+                try drawing.abort();
+                continue;
+            }
+            try drawing.end();
+        }
+        const cpu_frame = try cpu_renderer.begin(try render.Target.init(expected, opts), null);
+        {
+            // zig-audit: acknowledge catch_unreachable
+            // reason: This proof owns the CPU frame until successful end.
+            errdefer cpu_frame.abort() catch unreachable;
+            try cpu_frame.clear(surround);
+            try reference.drawCut(try cpu_frame.canvas(), pane, &snap, .hidden, 1, null);
+            try cpu_frame.end();
+        }
+        try renderer.capture(try render.Target.init(actual, opts));
+        try std.testing.expectEqualSlices(u8, expected, actual);
+    }
+    try std.testing.expect(try candidate.releaseResidency());
+    try renderer.flushUploads();
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
 }
