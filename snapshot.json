@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "version": "0.1.15-dev",
+  "version": "0.1.16-dev",
   "zig": "0.17.0",
   "packages": {
-    "howl-app": "0.1.11-dev",
-    "howl-pty": "0.1.6-dev",
-    "howl-vt": "0.1.11-dev",
+    "howl-app": "0.1.12-dev",
+    "howl-pty": "0.1.7-dev",
+    "howl-vt": "0.1.12-dev",
     "howl-vt/examples/0.1.4-dev": "0.1.4-dev",
     "test/consumer": "0.1.8-dev"
   }
