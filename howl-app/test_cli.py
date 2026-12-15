@@ -36,24 +36,24 @@ def candidates(*args, config=False):
 
 
 help_text = run(["--help"]).stdout
-assert "--profile" in help_text and "--cwd" in help_text
+assert "--profile" in help_text and "--cwd" in help_text and "--hold" in help_text
 assert "howl-app <COMMAND>" in help_text
 assert "howl-app [OPTIONS] [-- ARGV...]" in help_text
 assert run(["-h"]).stdout == help_text
 for args in (["completion", "--help"], ["help", "completion"]):
     child = run(args).stdout
-    assert "--profile" not in child and "--cwd" not in child
+    assert "--profile" not in child and "--cwd" not in child and "--hold" not in child
     assert "SHELL" in child
 assert run(["--version"]).stderr == f"Howl {version} (Zig Wattle app)\n"
 assert run(["-V"]).stderr == f"Howl {version} (Zig Wattle app)\n"
 for shell in ("bash", "fish", "zsh", "nu", "pwsh"):
     assert "howl-app" in run(["completion", shell]).stdout
 for args in (
-    ["--bogus"], ["--profile"], ["--cwd"], ["--"], ["completion"],
+    ["--bogus"], ["--profile"], ["--cwd"], ["--"], ["--hold"], ["--hold", "--"], ["completion"],
     ["completion", "sh"], ["completion", "fish", "--profile", "local"],
     ["--profile", "local", "completion", "fish"],
     ["--cwd", "/", "completion", "fish"],
-    ["completion", "bash", "--cwd", "/"],
+    ["completion", "bash", "--cwd", "/"], ["completion", "bash", "--hold"], ["--hold", "completion", "bash"],
     ["completion", "bash", "--", "literal"],
     ["__cli_describe_v1", "extra"], ["__cli_complete_v1"],
     ["--profile", "local", "--profile", "local"],
@@ -69,12 +69,14 @@ for args in (
 schema = json.loads(run(["__cli_describe_v1"]).stdout)
 assert schema["schema"] == "cli-mod/grammar/v1"
 parent, child = schema["commands"]
-assert {o["name"] for o in parent["options"]} == {"profile", "cwd"}
+assert {o["name"] for o in parent["options"]} == {"profile", "cwd", "hold"}
 assert all(not o["inherited"] for o in parent["options"])
 assert child["path"] == ["howl-app", "completion"] and not child["options"]
 assert candidates("completion", "--") == ["--help"]
 assert "completion" not in candidates("--profile", "local", "comp")
 assert candidates("completion", "f") == ["fish"]
+assert candidates("--ho") == ["--hold"]
+assert candidates("--hold", "comp") == []
 assert candidates("--profile", "", config=True) == ["local", "fixture"]
 assert candidates("--cwd", "how", config=True) == ["howl/"]
 print(f"Howl offline CLI: {count}/{count} executable cases passed")

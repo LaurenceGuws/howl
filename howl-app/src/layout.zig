@@ -155,8 +155,12 @@ pub const Tree = struct {
 
     /// Collapses the active leaf while preserving the complete sibling subtree.
     pub fn close(self: *Tree) error{LastPane}!u8 {
+        return self.closeSlot(self.active);
+    }
+
+    /// Retire an existing leaf; preserve an unaffected active/zoomed pane.
+    pub fn closeSlot(self: *Tree, retiring: u8) error{LastPane}!u8 {
         if (self.count == 1) return error.LastPane;
-        const retiring = self.active;
         const leaf = self.leafIndex(retiring).?;
         const parent = self.parentIndex(leaf).?;
         const branch = self.nodes[parent].split;
@@ -165,8 +169,10 @@ pub const Tree = struct {
         self.nodes[sibling] = .free;
         self.nodes[leaf] = .free;
         self.count -= 1;
-        self.active = self.firstPane(parent);
-        self.zoomed = false;
+        if (retiring == self.active) {
+            self.active = self.firstPane(parent);
+            self.zoomed = false;
+        } else if (self.count == 1) self.zoomed = false;
         return retiring;
     }
 
@@ -681,4 +687,19 @@ test "capture retains fractional ratios and snap tolerance only changes the drag
     tree.drag(held, held.x + 7, held.y);
     try std.testing.expectEqualDeep(before, tree);
     try expectTiling(&tree, rect);
+}
+
+test "closing a background leaf preserves active identity and zoom" {
+    var tree = Tree.init();
+    const first = try tree.split(.horizontal);
+    const second = try tree.split(.vertical);
+    tree.zoomed = true;
+    try std.testing.expectEqual(@as(u8, 0), try tree.closeSlot(0));
+    try std.testing.expectEqual(second, tree.active);
+    try std.testing.expect(tree.zoomed);
+    try std.testing.expectEqual(first, try tree.closeSlot(first));
+    try std.testing.expectEqual(second, tree.active);
+    try std.testing.expect(!tree.zoomed);
+    try std.testing.expectEqual(@as(u8, 1), tree.count);
+    try std.testing.expectError(error.LastPane, tree.closeSlot(second));
 }

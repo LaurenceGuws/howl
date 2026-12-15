@@ -1814,3 +1814,17 @@ launch identity across retry and tab duplication. Use the same validated
 parser scope for completion and help rather than adding a consumer workaround
 for inherited options. Qualify the executable offline with no user config
 or display access. Installation remains separately admitted.
+
+## Explicit command lifetime (15 December 2026)
+
+An explicit forwarded executable is a one-shot recipe unless --hold is
+requested. Retire only that pane after both PTY stream closure and successful
+child reaping, after delivering final host consequences. Retire the tab if
+its last pane exits, and the window only if no tabs remain. A background
+retirement never activates the retiring pane or changes the surviving input
+owner; layout and gestures reconcile with exact pane identity. Observe
+lifecycle on worker wakes instead of introducing polling. Preserve failure,
+signal, held, saved-profile and directory-only recovery; display exact
+child exit status. This is App policy, not a PTY/VT semantic change.
+Consume cli-mod aa465aa's published literal policy addition unchanged;
+no consumer-specific parser workaround or new value policy is needed.

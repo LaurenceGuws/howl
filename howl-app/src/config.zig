@@ -106,8 +106,9 @@ pub const ValidationError = bindings.LoadError || std.Io.Dir.AccessError || erro
     InvalidFontPath,
 };
 
-/// Distinguishes saved-profile reconciliation from one-shot launch overrides.
-pub const RecipeOrigin = enum { saved, transient };
+/// Saved recipes reconcile with configuration; transient and one-shot recipes retain owned overrides.
+/// Only one-shot recipes close their pane on a successful, fully drained child exit.
+pub const RecipeOrigin = enum { saved, transient, one_shot };
 
 /// A pane's owned Local launch recipe; saved-config replacement cannot invalidate it.
 pub const Recipe = struct {

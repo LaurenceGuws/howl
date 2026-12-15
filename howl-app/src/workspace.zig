@@ -256,20 +256,28 @@ pub fn createTab(self: *Host, supplied: config.Profile, font_size: ?u16, origin:
 
 /// Retire the active tab; closing the last ends the app.
 pub fn closeTab(self: *Host) !void {
-    try self.loseKeyboard();
-    const value = self.tab();
-    var i: usize = self.workspace.active;
+    try closeTabAt(self, self.workspace.active);
+}
+
+/// Retire one exact tab, preserving the active owner if it is not retiring.
+fn closeTabAt(self: *Host, index: u8) !void {
+    const focused = index == self.workspace.active;
+    if (focused) try self.loseKeyboard() else self.retireLayoutGestures();
+    const value = self.workspace.tabs[index].?;
+    var i: usize = index;
     while (i + 1 < self.workspace.tab_count) : (i += 1) self.workspace.tabs[i] = self.workspace.tabs[i + 1];
     self.workspace.tab_count -= 1;
     self.workspace.tabs[self.workspace.tab_count] = null;
-    destroyTab(self, value);
     if (self.workspace.tab_count == 0) {
+        destroyTab(self, value);
         self.workspace.running = false;
         return;
     }
-    self.workspace.active = @min(self.workspace.active, self.workspace.tab_count - 1);
+    if (index < self.workspace.active) self.workspace.active -= 1 else if (focused)
+        self.workspace.active = @min(index, self.workspace.tab_count - 1);
+    destroyTab(self, value);
     syncVisible(self);
-    try self.gainKeyboard();
+    if (focused) try self.gainKeyboard();
 }
 
 /// Commit the candidate split only after its pane is admitted.
@@ -287,13 +295,47 @@ pub fn split(self: *Host, axis: layout.Axis) !void {
 
 /// Close one pane, or its entire final tab.
 pub fn closePane(self: *Host) !void {
-    if (self.tab().tree.count == 1) return closeTab(self);
-    try self.loseKeyboard();
-    const retiring = try self.tab().tree.close();
-    destroyPane(self, self.tab().panes[retiring].?);
-    self.tab().panes[retiring] = null;
+    try closePaneAt(self, self.workspace.active, self.tab().tree.active);
+}
+
+fn closePaneAt(self: *Host, index: u8, slot: u8) !void {
+    const t = self.workspace.tabs[index].?;
+    if (t.tree.count == 1) return closeTabAt(self, index);
+    const focused = index == self.workspace.active and slot == t.tree.active;
+    if (focused) try self.loseKeyboard() else if (index == self.workspace.active) self.retireLayoutGestures();
+    const retiring = try t.tree.closeSlot(slot);
+    destroyPane(self, t.panes[retiring].?);
+    t.panes[retiring] = null;
     syncVisible(self);
-    try self.gainKeyboard();
+    if (focused) try self.gainKeyboard();
+}
+
+/// A successful, fully drained explicit command may retire its own pane.
+fn closeOnExit(origin: config.RecipeOrigin, status: terminal.Status) bool {
+    if (origin != .one_shot or !status.closed or status.failure != null) return false;
+    const exited = status.child_exit orelse return false;
+    return exited == .code and exited.code == 0;
+}
+
+/// Consume completed one-shot lifetimes on worker notification only.
+/// Do not activate a background pane or mutate the tree while borrowing its worker.
+pub fn reapExited(self: *Host) !void {
+    var index: u8 = 0;
+    while (index < self.workspace.tab_count) {
+        const t = self.workspace.tabs[index].?;
+        var removed_tab = false;
+        for (t.panes, 0..) |maybe, slot| {
+            const p = maybe orelse continue;
+            if (p.recipe.origin != .one_shot or !closeOnExit(p.recipe.origin, p.snapshot())) continue;
+            // Status publication follows the last serviced output; drain its
+            // host consequences again after observing that terminal boundary.
+            try self.consequences();
+            removed_tab = t.tree.count == 1;
+            try closePaneAt(self, index, @intCast(slot));
+            if (removed_tab) break;
+        }
+        if (!removed_tab) index += 1;
+    }
 }
 
 /// Change active pane without retargeting a held key.
@@ -651,7 +693,7 @@ pub fn profileEnvironment(gpa: std.mem.Allocator, parent: *const std.process.Env
 
 /// Resolve the current saved recipe, otherwise retain the pane's owned recipe.
 pub fn savedRecipe(current: *const config.Config, owned: *const config.Recipe) !config.Profile {
-    if (owned.origin == .transient) return owned.value;
+    if (owned.origin != .saved) return owned.value;
     for (0..current.profileCount()) |index| {
         const value = try current.profile(@intCast(index));
         if (std.mem.eql(u8, value.id, owned.value.id)) return value;
@@ -735,4 +777,15 @@ test "transient recipe never rebinds to a saved profile with the same ID" {
     const saved = try savedRecipe(&current, &recipe);
     try std.testing.expectEqualStrings("", saved.cwd);
     try std.testing.expect(saved.arguments == null);
+}
+
+test "one-shot retirement requires successful reaping and drained stream" {
+    const successful: terminal.Status = .{ .closed = true, .child_exit = .{ .code = 0 } };
+    try std.testing.expect(closeOnExit(.one_shot, successful));
+    try std.testing.expect(!closeOnExit(.saved, successful));
+    try std.testing.expect(!closeOnExit(.transient, successful));
+    try std.testing.expect(!closeOnExit(.one_shot, .{ .child_exit = .{ .code = 0 } }));
+    try std.testing.expect(!closeOnExit(.one_shot, .{ .closed = true }));
+    try std.testing.expect(!closeOnExit(.one_shot, .{ .closed = true, .child_exit = .{ .code = 7 } }));
+    try std.testing.expect(!closeOnExit(.one_shot, .{ .closed = true, .child_exit = .{ .signal = 15 } }));
 }

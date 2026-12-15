@@ -15,13 +15,19 @@ howl-app --help
 howl-app --profile local
 howl-app --cwd /path/to/project
 howl-app --cwd /path/to/project -- nvim README.md
+howl-app --hold -- ls
 howl-app completion fish
 ```
 
 Without arguments, Howl opens the saved default profile. `--profile ID`
 selects an available saved or enabled discovered profile for the first pane.
 `--cwd DIRECTORY` and the literal executable and arguments after `--` override
-that pane's launch recipe; they do not edit saved configuration. Relative
+that pane's launch recipe; they do not edit saved configuration. An explicit
+command closes its own pane after a successful exit and fully drained PTY;
+the last pane closes the window. Nonzero and signalled exits retain the
+terminal with the exit status and restart action. Use `--hold` before `--`
+to retain even a successful command; saved profiles and directory-only
+launches keep their existing recovery behavior. Relative
 executables resolve from the selected working directory and recipe PATH.
 A transient recipe remains intact for retry or tab duplication, while new
 tabs and splits use the saved default. The offline help, version, schema

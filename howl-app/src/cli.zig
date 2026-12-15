@@ -20,6 +20,7 @@ const root: G.Command = .{
     .options = &.{
         .{ .name = "profile", .description = "Select an available profile for the initial pane", .kind = .text, .value_name = "ID" },
         .{ .name = "cwd", .description = "Override the initial pane working directory", .kind = .text, .value_name = "DIRECTORY" },
+        .{ .name = "hold", .description = "Keep the pane after an explicit command exits" },
     },
     .children = &.{.{
         .name = "completion",
@@ -28,7 +29,7 @@ const root: G.Command = .{
         .delimiter = .forbidden,
         .arguments = &.{.{ .name = "SHELL", .description = "Shell adapter", .choices = cli.enumChoices(Shell) }},
     }},
-    .examples = &.{ "howl-app --profile local", "howl-app --cwd /home", "howl-app -- nvim README.md", "howl-app completion fish" },
+    .examples = &.{ "howl-app --profile local", "howl-app --cwd /home", "howl-app -- nvim README.md", "howl-app --hold -- ls", "howl-app completion fish" },
 };
 
 comptime {
@@ -40,6 +41,7 @@ pub const Launch = struct {
     profile: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     forwarded: []const []const u8 = &.{},
+    hold: bool = false,
 };
 
 /// Offline outcomes return an exit status; only a launch may start the application.
@@ -59,6 +61,7 @@ fn launchFrom(call: G.Invocation) Launch {
         .profile = if (call.option("profile")) |value| value.text else null,
         .cwd = if (call.option("cwd")) |value| value.text else null,
         .forwarded = call.forwarded,
+        .hold = call.option("hold") != null,
     };
 }
 
@@ -118,6 +121,7 @@ pub noinline fn dispatch(init: std.process.Init, argv: []const []const u8) !Disp
             .launch => {
                 const request = launchFrom(call);
                 if (request.forwarded.len == 0) {
+                    if (request.hold) return .{ .exit = try writeError(init, "--hold requires an explicit command after --") };
                     for (argv) |word| if (std.mem.eql(u8, word, "--"))
                         return .{ .exit = try writeError(init, "expected an executable after --") };
                 }
@@ -193,6 +197,7 @@ fn writeCompletion(init: std.process.Init, argv: []const []const u8, prefix: []c
 /// Resolve and validate the initial recipe before any graphical initialization.
 /// Allocated absolute paths belong to the caller's arena; no configuration is mutated.
 pub fn select(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, current: *const config.Config, request: Launch) !Selection {
+    if (request.hold and request.forwarded.len == 0) return error.HoldRequiresCommand;
     var recipe = if (request.profile) |id| try current.profileByID(id) else try current.defaultProfile();
     if (request.cwd == null and request.forwarded.len == 0) return .{ .profile = recipe };
     if (request.cwd) |cwd| {
@@ -219,7 +224,7 @@ pub fn select(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         recipe.shell = try discovery.resolveExecutable(a, io, dir, path orelse "", recipe.shell) orelse return error.ExecutableNotFound;
     }
     try config.validateProfile(recipe);
-    return .{ .profile = recipe, .origin = .transient };
+    return .{ .profile = recipe, .origin = if (request.forwarded.len != 0 and !request.hold) .one_shot else .transient };
 }
 
 test "root launches exactly forwarded words without interpreting child options" {
@@ -230,6 +235,10 @@ test "root launches exactly forwarded words without interpreting child options" 
     try std.testing.expectEqualStrings("local", request.profile.?);
     try std.testing.expectEqualStrings("/home", request.cwd.?);
     try std.testing.expectEqualSlices([]const u8, argv[4..], request.forwarded);
+    try std.testing.expect(!request.hold);
+    const held = launchFrom(G.parse(&root, &.{ "--hold", "--", "sh", "--hold" }, &scratch, limits).invoke);
+    try std.testing.expect(held.hold);
+    try std.testing.expectEqualSlices([]const u8, &.{ "sh", "--hold" }, held.forwarded);
     try std.testing.expect(G.parse(&root, &.{"--help"}, &scratch, limits) == .help);
     try std.testing.expect(G.parse(&root, &.{"--version"}, &scratch, limits) == .version);
     try std.testing.expect(G.parse(&root, &.{"--bogus"}, &scratch, limits) == .failure);
@@ -248,7 +257,10 @@ test "initial launch preserves saved profile and exact literal args within recip
     );
     defer current.deinit();
     const selected = try select(arena.allocator(), std.testing.io, &env, &current, .{ .profile = "one", .cwd = "/", .forwarded = &.{ "sh", "-c", "echo literal", "", "--help" } });
-    try std.testing.expectEqual(config.RecipeOrigin.transient, selected.origin);
+    try std.testing.expectEqual(config.RecipeOrigin.one_shot, selected.origin);
+    try std.testing.expectEqual(config.RecipeOrigin.transient, (try select(arena.allocator(), std.testing.io, &env, &current, .{ .cwd = "/" })).origin);
+    try std.testing.expectEqual(config.RecipeOrigin.transient, (try select(arena.allocator(), std.testing.io, &env, &current, .{ .hold = true, .forwarded = &.{"sh"} })).origin);
+    try std.testing.expectError(error.HoldRequiresCommand, select(arena.allocator(), std.testing.io, &env, &current, .{ .hold = true }));
     try std.testing.expect(std.fs.path.isAbsolute(selected.profile.shell));
     try std.testing.expectEqualStrings("sh", std.fs.path.basename(selected.profile.shell));
     try std.testing.expectEqualStrings("/", selected.profile.cwd);

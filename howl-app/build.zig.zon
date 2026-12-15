@@ -1,10 +1,10 @@
 .{
     .name = .howl_app,
-    .version = "0.1.13-dev",
+    .version = "0.1.14-dev",
     .fingerprint = 0xf47649779279c0da,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#649269e6445e43995030d12be550159ecdf385a0", .hash = "cli_mod-0.1.0-dev-Bw2t-n_7BwAdWCJ21FrTWDUG2ceYnoDm7xMQi-CyfbCC" },
+        .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
         .howl_pty = .{ .path = "../howl-pty" },
         .howl_vt = .{ .path = "../howl-vt" },
         .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#0d6945b7e992016ac577a6ff08c25cac9a01e0b2", .hash = "wattle-0.1.0-LJ0dhG1arwGoMqIW9F5kbHa6bkoihetNTRegPMOjyqty" },

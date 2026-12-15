@@ -635,6 +635,12 @@ pub const App = struct {
             self.keyboard.forget(owner);
         }
     }
+    /// Retire geometry-bound gestures without changing the terminal input owner.
+    pub fn retireLayoutGestures(self: *App) void {
+        Gestures.cancelPaneDrag(self);
+        self.hover_divider = null;
+    }
+
     /// Retire the old logical input owner.
     pub fn loseKeyboard(self: *App) !void {
         self.setClipboardFocus(null);
@@ -650,7 +656,7 @@ pub const App = struct {
         }
         try Gestures.finishPointer(self);
         self.wheel.reset();
-        Gestures.cancelPaneDrag(self);
+        self.retireLayoutGestures();
         self.display.input.cancelActiveRepeat();
         try self.keyboard.releaseTerminal();
         if (self.workspace.tab_count == 0 or !self.focused or was_overlay) return;
@@ -1994,8 +2000,14 @@ pub const App = struct {
             const failure = if (p.creation_failure) |f| @errorName(f) else if (p.graphics_failure) |f| @errorName(f) else if (status.failure) |f| @errorName(f) else if (status.presentation_failure) |f| @errorName(f) else if (p.font_failure) |f| @errorName(f) else null;
             if (failure != null or status.closed) {
                 const banner = layout.Rect{ .x = place.rect.x, .y = place.rect.y, .width = place.rect.width, .height = @min(28, place.rect.height) };
-                if (failure != null) try sink.fill(banner, .{ .r = 96, .g = 35, .b = 43, .a = 255 });
-                try sink.label(failure orelse "Exited - Ctrl+Shift+R to restart", banner, banner.x + 8, colors.text, self.scale);
+                const failed_exit = if (status.child_exit) |exit| exit != .code or exit.code != 0 else false;
+                if (failure != null or failed_exit) try sink.fill(banner, .{ .r = 96, .g = 35, .b = 43, .a = 255 });
+                var exit_buf: [96]u8 = undefined;
+                const exit_label = if (status.child_exit) |exit| switch (exit) {
+                    .code => |code| try std.fmt.bufPrint(&exit_buf, "Exited ({d}) - Ctrl+Shift+R to restart", .{code}),
+                    .signal => |signal| try std.fmt.bufPrint(&exit_buf, "Terminated (signal {d}) - Ctrl+Shift+R to restart", .{signal}),
+                } else "PTY closed - awaiting child exit";
+                try sink.label(failure orelse exit_label, banner, banner.x + 8, colors.text, self.scale);
             }
             if (result.panes > 1 and place.pane == self.tab().tree.active) try root.roundedRect(physical(place.rect, self.scale), .{ .radius = 0, .stroke = @as(f64, self.scale), .color = rgb(colors.border) });
         }
@@ -2062,7 +2074,8 @@ pub const App = struct {
         }
     }
 
-    fn consequences(self: *App) !void {
+    /// Deliver queued worker consequences before a retiring pane loses its owner.
+    pub fn consequences(self: *App) !void {
         try self.display.serviceActivation();
         var attention = false;
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
@@ -2394,12 +2407,18 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     if (app.clipboard != null or app.primary != null) app.broker = &broker;
     app.now = try api.wait.nowNs();
     try workspace.createTab(&app, selection.profile, null, selection.origin);
+    var observe_exit = true;
     while (app.workspace.running and !surface.closed) {
         app.now = try api.wait.nowNs();
         try app.drain();
         if (!app.workspace.running or surface.closed) break;
         if (app.visibility_retry_pending) workspace.syncVisible(&app);
         try app.consequences();
+        if (observe_exit) {
+            try workspace.reapExited(&app);
+            if (!app.workspace.running) break;
+            observe_exit = false;
+        }
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try Gestures.selectionTick(&app);
@@ -2422,7 +2441,8 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         try app.imeTurn();
         const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null);
         app.now = try api.wait.nowNs();
-        if (reason == .worker or reason == .timer) surface.invalidate();
+        observe_exit = reason == .worker;
+        if (observe_exit or reason == .timer) surface.invalidate();
         if (!display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {
             if (try display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
         }
