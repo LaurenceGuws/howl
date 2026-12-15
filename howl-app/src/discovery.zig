@@ -76,7 +76,7 @@ pub const Catalogue = struct {
             const home = env.get("HOME") orelse return error.DiscoveryHomeMissing;
             const base = try std.fs.path.join(a, &.{ home, ".ssh" });
             const user_file = try std.fs.path.join(a, &.{ base, "config" });
-            if (try executable(a, io, env.get("PATH") orelse "", "ssh")) |ssh| {
+            if (try resolveExecutable(a, io, .cwd(), env.get("PATH") orelse "", "ssh")) |ssh| {
                 try self.sshFile(io, env, user_file, base, ssh, 0);
                 try self.sshFile(io, env, "/etc/ssh/ssh_config", "/etc/ssh", ssh, 0);
             }
@@ -113,7 +113,7 @@ pub const Catalogue = struct {
     }
     fn shells(self: *Catalogue, io: std.Io, env: *const std.process.Environ.Map, shells_file: []const u8) !void {
         const a = self.arena.allocator();
-        for (presets) |preset| if (try executable(a, io, env.get("PATH") orelse "", preset.executable)) |program| {
+        for (presets) |preset| if (try resolveExecutable(a, io, .cwd(), env.get("PATH") orelse "", preset.executable)) |program| {
             try self.add(preset.kind, preset.name, program, preset.arguments);
         };
         const bytes = (try self.read(io, shells_file)) orelse return;
@@ -123,7 +123,7 @@ pub const Catalogue = struct {
             const line = std.mem.trim(u8, raw[0 .. std.mem.indexOfScalar(u8, raw, '#') orelse raw.len], " \t\r");
             if (line.len == 0) continue;
             if (!std.fs.path.isAbsolute(line)) return error.InvalidShellsFile;
-            if (try executable(a, io, "", line)) |program| {
+            if (try resolveExecutable(a, io, .cwd(), "", line)) |program| {
                 const name = std.fs.path.basename(line);
                 var known = false;
                 for (presets) |preset| if (preset.kind == .shell and std.mem.eql(u8, name, preset.executable)) {
@@ -289,25 +289,28 @@ const SshError = std.Io.Dir.RealPathFileAllocError ||
     @typeInfo(@typeInfo(@TypeOf(Tokens.next)).@"fn".return_type.?).error_union.error_set ||
     GlobError || error{ SshIncludeDepth, SshIncludeFileLimit, InvalidSshAlias };
 
-fn executable(a: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) !?[]const u8 {
+/// Resolve an executable against the selected child directory and PATH; paths
+/// containing slashes bypass PATH. Own the absolute candidate, preserving symlink names.
+pub fn resolveExecutable(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, name: []const u8) !?[]const u8 {
     if (path.len > 64 * 1024) return error.DiscoveryPathLimit;
     if (name.len == 0 or name.len >= path_limit or std.mem.indexOfScalar(u8, name, 0) != null) return error.DiscoveryPathLimit;
-    var directories = std.mem.splitScalar(u8, path, ':');
+    const direct = std.mem.indexOfScalar(u8, name, '/') != null;
+    var directories = std.mem.splitScalar(u8, if (direct) "" else path, ':');
     while (directories.next()) |directory| {
-        const candidate = if (std.fs.path.isAbsolute(name)) try a.dupe(u8, name) else try std.fs.path.join(a, &.{ if (directory.len == 0) "." else directory, name });
+        const candidate = if (direct) try a.dupe(u8, name) else try std.fs.path.join(a, &.{ if (directory.len == 0) "." else directory, name });
         defer a.free(candidate);
         if (candidate.len >= path_limit) return error.DiscoveryPathLimit;
-        std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch |failure| {
+        dir.access(io, candidate, .{ .execute = true }) catch |failure| {
             if (failure == error.FileNotFound or failure == error.AccessDenied or failure == error.PermissionDenied or failure == error.NotDir) {
-                if (std.fs.path.isAbsolute(name)) return null;
+                if (direct) return null;
                 continue;
             }
             return failure;
         };
-        const stat = try std.Io.Dir.cwd().statFile(io, candidate, .{});
+        const stat = try dir.statFile(io, candidate, .{});
         if (stat.kind != .file) continue;
         // Canonicalise the directory, preserving executable symlink names such as sh.
-        const parent = try std.Io.Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(candidate) orelse ".", a);
+        const parent = try dir.realPathFileAlloc(io, std.fs.path.dirname(candidate) orelse ".", a);
         defer a.free(parent);
         return try std.fs.path.join(a, &.{ parent, std.fs.path.basename(candidate) });
     }

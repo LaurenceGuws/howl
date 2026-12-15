@@ -6,6 +6,7 @@ const W = api.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const options = @import("app_options");
+const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const compute = !@import("builtin").is_test and options.compute;
 const gpu = if (compute) @import("wattle_render_vulkan_frame") else struct {};
@@ -2318,15 +2319,27 @@ fn repeatAllowed(k: api.input.Key) bool {
     return k.pressed and !k.compose_consumed;
 }
 
-/// Selected Local executable entrypoint.
-pub fn main(initial: std.process.Init) !void {
-    var init = initial;
+/// Selected Local executable entrypoint. The default launch needs no grammar scratch.
+pub fn main(initial: std.process.Init) !u8 {
+    const args = initial.minimal.args.vector;
+    if (args.len == 1) return run(initial, .{});
+    return dispatchArguments(initial);
+}
+
+noinline fn dispatchArguments(init: std.process.Init) !u8 {
     const args = init.minimal.args.vector;
-    if (args.len == 2 and std.mem.eql(u8, std.mem.span(args[1]), "--version")) {
-        std.debug.print("Howl {s} (Zig Wattle app)\n", .{options.version});
-        return;
-    }
-    if (args.len != 1) return error.InvalidArguments;
+    if (args.len == 0 or args.len - 1 > cli.argument_capacity)
+        return cli.writeError(init, "too many arguments");
+    var argv: [cli.argument_capacity][]const u8 = undefined;
+    for (args[1..], 0..) |arg, index| argv[index] = std.mem.span(arg);
+    return switch (try cli.dispatch(init, argv[0 .. args.len - 1])) {
+        .exit => |code| code,
+        .launch => |request| run(init, request),
+    };
+}
+
+fn run(initial: std.process.Init, request: cli.Launch) !u8 {
+    var init = initial;
     const inherited = try workspace.profileEnvironment(allocator, init.environ_map, &.{});
     defer inherited.block.deinit(allocator);
     var threaded = std.Io.Threaded.init(allocator, .{ .environ = inherited });
@@ -2335,6 +2348,8 @@ pub fn main(initial: std.process.Init) !void {
     init.io = threaded.io();
     var configuration = try config.Config.load(allocator, init.io, init.environ_map);
     defer configuration.deinit();
+    const selection = cli.select(init.arena.allocator(), init.io, init.environ_map, &configuration, request) catch |failure|
+        return cli.writeError(init, @errorName(failure));
     var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
     defer fonts.deinit();
     const fd = try wake.open();
@@ -2357,7 +2372,7 @@ pub fn main(initial: std.process.Init) !void {
         while (surface.logical == null and !surface.closed) {
             if (try waitFor(display, fd, configure_deadline, null, null) == .timer) return error.ConfigureTimeout;
         }
-        if (surface.closed) return;
+        if (surface.closed) return 0;
     }
     const presentation = try Presentation.open(surface);
     defer presentation.deinit(surface);
@@ -2378,7 +2393,7 @@ pub fn main(initial: std.process.Init) !void {
     broker.paste_events = app.clipboard != null;
     if (app.clipboard != null or app.primary != null) app.broker = &broker;
     app.now = try api.wait.nowNs();
-    try workspace.createTab(&app, try workspace.startup(&app), null);
+    try workspace.createTab(&app, selection.profile, null, selection.origin);
     while (app.workspace.running and !surface.closed) {
         app.now = try api.wait.nowNs();
         try app.drain();
@@ -2412,9 +2427,11 @@ pub fn main(initial: std.process.Init) !void {
             if (try display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
         }
     }
+    return 0;
 }
 
 test {
+    std.testing.refAllDecls(cli);
     std.testing.refAllDecls(field_view);
     std.testing.refAllDecls(canvas);
     std.testing.refAllDecls(key);

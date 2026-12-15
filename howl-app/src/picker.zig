@@ -124,7 +124,7 @@ pub fn choosePalette(self: *Host, index: usize) !void {
     }
     const recipe = try menuProfile(self, index);
     // Keep the overlay and original input owner intact if construction cannot commit.
-    try workspace.createTab(self, recipe, null);
+    try workspace.createTab(self, recipe, null, .saved);
     try closePalette(self);
 }
 /// Resolve bounded visible row capacity.

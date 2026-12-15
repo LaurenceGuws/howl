@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) void {
     const font_module = font_translation.createModule();
     font_module.linkSystemLibrary("fontconfig", .{});
     root.addImport("fontconfig", font_module);
+    root.addImport("cli_mod", b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli"));
     const match_header = headers.add("discovery-match.h", "#include <fnmatch.h>\n");
     const match_translation = b.addTranslateC(.{ .root_source_file = match_header, .target = target, .optimize = optimize });
     root.addImport("discovery_match", match_translation.createModule());
@@ -113,6 +114,16 @@ pub fn build(b: *std.Build) void {
     identity.expectStdErrEqual("Howl " ++ version ++ " (Zig Wattle app)\n");
     identity.expectExitCode(0);
     test_step.dependOn(&identity.step);
+    const cli_fixture = b.addWriteFiles().add("howl/app.json",
+        \\{"schema":1,"terminal_font_pixels":15,"default_profile":"local","profiles":[{"id":"fixture","name":"Fixture","shell":"/bin/sh"}]}
+    );
+    const cli_test = b.addSystemCommand(&.{ "python3", "-B" });
+    cli_test.addFileArg(b.path("test_cli.py"));
+    cli_test.addArtifactArg(app);
+    cli_test.addFileArg(cli_fixture);
+    cli_test.addArg(version);
+    b.step("test:cli", "Prove offline command admission on the actual executable").dependOn(&cli_test.step);
+    test_step.dependOn(&cli_test.step);
 
     const tests = b.addTest(.{ .name = "howl-app", .root_module = root, .use_llvm = true, .use_lld = false });
     const check = b.step("check", "Compile the application and its proofs");

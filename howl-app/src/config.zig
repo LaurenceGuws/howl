@@ -106,10 +106,14 @@ pub const ValidationError = bindings.LoadError || std.Io.Dir.AccessError || erro
     InvalidFontPath,
 };
 
+/// Distinguishes saved-profile reconciliation from one-shot launch overrides.
+pub const RecipeOrigin = enum { saved, transient };
+
 /// A pane's owned Local launch recipe; saved-config replacement cannot invalidate it.
 pub const Recipe = struct {
     arena: std.heap.ArenaAllocator,
     value: Profile,
+    origin: RecipeOrigin = .saved,
 
     /// Validates and copies every recipe string and environment row before returning.
     pub fn copy(allocator: std.mem.Allocator, supplied: Profile) !Recipe {
@@ -257,14 +261,17 @@ pub const Config = struct {
     /// Resolves the selected saved or active cached recipe. An unavailable id
     /// cannot silently launch Local; scan and disable transitions clear it first.
     pub fn defaultProfile(self: *const Config) error{InvalidDefaultProfile}!Profile {
-        if (self.value.default_profile.len == 0) return self.profile(0);
+        return self.profileByID(if (self.value.default_profile.len == 0) "local" else self.value.default_profile);
+    }
+    /// Borrows the exact saved or enabled, non-stale discovered recipe.
+    pub fn profileByID(self: *const Config, selected: []const u8) error{InvalidDefaultProfile}!Profile {
         var index: u8 = 0;
         while (index < self.profileCount()) : (index += 1) {
             const recipe = try self.profile(index);
-            if (std.mem.eql(u8, recipe.id, self.value.default_profile)) return recipe;
+            if (std.mem.eql(u8, recipe.id, selected)) return recipe;
         }
         for (self.value.scanned_profiles) |entry| {
-            if (entry.enabled and !entry.stale and std.mem.eql(u8, entry.recipe.id, self.value.default_profile)) return entry.recipe;
+            if (entry.enabled and !entry.stale and std.mem.eql(u8, entry.recipe.id, selected)) return entry.recipe;
         }
         return error.InvalidDefaultProfile;
     }
@@ -282,7 +289,8 @@ fn id(value: []const u8) bool {
 fn fontSize(value: i32, inherited: bool) bool {
     return (inherited and value == 0) or (value >= 8 and value <= 48);
 }
-fn validateProfile(p: Profile) !void {
+/// Validate one recipe against the same persisted and transient launch bounds.
+pub fn validateProfile(p: Profile) !void {
     if (!id(p.id)) return error.InvalidProfileID;
     if (!text(p.name, 256, true)) return error.InvalidProfileName;
     if (p.arguments) |arguments| {

@@ -220,7 +220,7 @@ pub fn ForHost(comptime Host: type, comptime Pane: type) type {
                         } else self.drag = .{ .tab = chrome.Drag.begin(tabs.tab(index), x) };
                         return;
                     },
-                    .plus => try workspace.createTab(self, try workspace.startup(self), null),
+                    .plus => try workspace.createTab(self, try workspace.startup(self), null, .saved),
                     .profiles => try self.openPalette(true),
                     .settings => try settings_input.toggleSettings(self),
                     // Native caption controls are handled earlier by chromeEvent.

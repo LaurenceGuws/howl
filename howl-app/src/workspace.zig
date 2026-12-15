@@ -165,7 +165,7 @@ pub fn launch(self: *Host, recipe: config.Profile, font_size: u16) CreationError
 }
 
 /// Create one owned pane or retain its explicit creation failure.
-pub fn createPane(self: *Host, supplied: config.Profile, font_size: ?u16) !*Pane {
+pub fn createPane(self: *Host, supplied: config.Profile, font_size: ?u16, origin: config.RecipeOrigin) !*Pane {
     const result = try allocator.create(Pane);
     errdefer allocator.destroy(result);
     result.* = .{
@@ -173,6 +173,7 @@ pub fn createPane(self: *Host, supplied: config.Profile, font_size: ?u16) !*Pane
         .canvas = self.makeCanvas(),
         .font_size = font_size orelse profileFont(self, supplied),
     };
+    result.recipe.origin = origin;
     result.owner = launch(self, result.recipe.value, result.font_size) catch |failure| blk: {
         result.creation_failure = failure;
         break :blk null;
@@ -235,13 +236,14 @@ pub fn selectTab(self: *Host, index: u8) !void {
 }
 
 /// Admit a new tab and initial pane before changing active state.
-pub fn createTab(self: *Host, supplied: config.Profile, font_size: ?u16) !void {
+pub fn createTab(self: *Host, supplied: config.Profile, font_size: ?u16, origin: config.RecipeOrigin) !void {
     if (self.workspace.tab_count == tab_limit) return error.TabLimit;
     const value = try allocator.create(Tab);
     errdefer allocator.destroy(value);
     value.* = .{ .recipe = try config.Recipe.copy(allocator, supplied) };
     errdefer value.recipe.deinit();
-    value.panes[0] = try createPane(self, value.recipe.value, font_size);
+    value.recipe.origin = origin;
+    value.panes[0] = try createPane(self, value.recipe.value, font_size, origin);
     errdefer destroyPane(self, value.panes[0].?);
     try self.loseKeyboard();
     fields.clearRename(self);
@@ -274,7 +276,7 @@ pub fn closeTab(self: *Host) !void {
 pub fn split(self: *Host, axis: layout.Axis) !void {
     var candidate = self.tab().tree;
     const slot = try candidate.split(axis);
-    const value = try createPane(self, try startup(self), null);
+    const value = try createPane(self, try startup(self), null, .saved);
     errdefer destroyPane(self, value);
     try self.loseKeyboard();
     self.tab().panes[slot] = value;
@@ -328,7 +330,7 @@ pub fn recover(self: *Host) !void {
         try previous.submit(.retry_projection);
         return;
     }
-    const next = try createPane(self, try savedRecipe(self.configuration, previous.recipe.value), previous.font_size);
+    const next = try createPane(self, try savedRecipe(self.configuration, &previous.recipe), previous.font_size, previous.recipe.origin);
     next.font_overridden = previous.font_overridden;
     errdefer destroyPane(self, next);
     try self.loseKeyboard();
@@ -464,8 +466,8 @@ pub fn updateConfiguration(self: *Host, candidate: *config.Config, dir: std.Io.D
     var count: usize = 0;
     errdefer rollbackFonts(self, changes[0..count]);
     for (self.workspace.tabs[0..self.workspace.tab_count]) |maybe_tab| for (maybe_tab.?.panes) |maybe_pane| if (maybe_pane) |p| {
-        const old = try savedRecipe(self.configuration, p.recipe.value);
-        const new = try savedRecipe(candidate, p.recipe.value);
+        const old = try savedRecipe(self.configuration, &p.recipe);
+        const new = try savedRecipe(candidate, &p.recipe);
         const reset = old.font_pixels != new.font_pixels;
         const overridden = p.font_overridden and !reset;
         const size: u16 = if (overridden) p.font_size else @intCast(if (new.font_pixels != 0) new.font_pixels else candidate.value.terminal_font_pixels);
@@ -576,9 +578,9 @@ pub fn toastState(self: *Host, now: u64) ?status_toast.View {
 pub fn dispatchCommon(self: *Host, target: keybindings.Target) !bool {
     switch (target) {
         .action => |action| switch (action) {
-            .new_tab => try createTab(self, try startup(self), null),
-            .open_local => try createTab(self, try self.configuration.profile(0), null),
-            .duplicate_tab => try createTab(self, try savedRecipe(self.configuration, self.tab().recipe.value), null),
+            .new_tab => try createTab(self, try startup(self), null, .saved),
+            .open_local => try createTab(self, try self.configuration.profile(0), null, .saved),
+            .duplicate_tab => try createTab(self, try savedRecipe(self.configuration, &self.tab().recipe), null, self.tab().recipe.origin),
             .reset_tab_title => self.tab().title.clear(),
             .split_right => try split(self, .horizontal),
             .split_down => try split(self, .vertical),
@@ -648,12 +650,13 @@ pub fn profileEnvironment(gpa: std.mem.Allocator, parent: *const std.process.Env
 }
 
 /// Resolve the current saved recipe, otherwise retain the pane's owned recipe.
-pub fn savedRecipe(current: *const config.Config, owned: config.Profile) !config.Profile {
+pub fn savedRecipe(current: *const config.Config, owned: *const config.Recipe) !config.Profile {
+    if (owned.origin == .transient) return owned.value;
     for (0..current.profileCount()) |index| {
         const value = try current.profile(@intCast(index));
-        if (std.mem.eql(u8, value.id, owned.id)) return value;
+        if (std.mem.eql(u8, value.id, owned.value.id)) return value;
     }
-    return owned;
+    return owned.value;
 }
 
 /// Resolve a bounded physical surface extent from logical geometry.
@@ -717,4 +720,19 @@ test "startup environment snapshot survives activation removal and parent retire
     defer owned.block.deinit(a);
     try std.testing.expectEqualStrings("retained", std.process.Environ.getPosix(owned, "HOWL_BASE").?);
     try std.testing.expectEqualStrings("one-use", std.process.Environ.getPosix(owned, "XDG_ACTIVATION_TOKEN").?);
+}
+
+test "transient recipe never rebinds to a saved profile with the same ID" {
+    var current = config.Config.defaults(std.testing.allocator);
+    defer current.deinit();
+    var recipe = try config.Recipe.copy(std.testing.allocator, .{ .id = "local", .name = "Local shell", .shell = "/bin/sh", .arguments = &.{"--help"}, .cwd = "/" });
+    defer recipe.deinit();
+    recipe.origin = .transient;
+    const retained = try savedRecipe(&current, &recipe);
+    try std.testing.expectEqualStrings("/", retained.cwd);
+    try std.testing.expectEqualStrings("--help", retained.arguments.?[0]);
+    recipe.origin = .saved;
+    const saved = try savedRecipe(&current, &recipe);
+    try std.testing.expectEqualStrings("", saved.cwd);
+    try std.testing.expect(saved.arguments == null);
 }

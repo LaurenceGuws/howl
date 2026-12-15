@@ -1800,3 +1800,17 @@ Accept both through the same VT writer. Carry incomplete quartets across
 packets. A padded quartet may end a packet, never precede more data in
 that packet. Preserve the existing MIME order, size limits and atomic
 failure semantics.
+
+## Local application command admission (15 December 2026)
+
+Use the independent cli-mod grammar for direct launch, help, version,
+completion and optional discovery. Launch options are local to the
+executable root; the completion child never inherits them. Keep the no-argv
+launch path free of grammar scratch and preserve the existing version output
+on stderr for the installer. Resolve saved profile and one-shot working
+directory or literal executable/argv before graphical admission; do not
+persist one-shot overrides. Transient recipes retain their exact owned
+launch identity across retry and tab duplication. Use the same validated
+parser scope for completion and help rather than adding a consumer workaround
+for inherited options. Qualify the executable offline with no user config
+or display access. Installation remains separately admitted.

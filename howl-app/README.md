@@ -7,6 +7,33 @@ canonical terminal progress. The application has no
 client transport, Server/Session identity, endpoint, attachment, detach operation
 or internal C ABI. Application allocations use Zig's SMP allocator.
 
+## Launch from a shell
+
+```sh
+howl-app
+howl-app --help
+howl-app --profile local
+howl-app --cwd /path/to/project
+howl-app --cwd /path/to/project -- nvim README.md
+howl-app completion fish
+```
+
+Without arguments, Howl opens the saved default profile. `--profile ID`
+selects an available saved or enabled discovered profile for the first pane.
+`--cwd DIRECTORY` and the literal executable and arguments after `--` override
+that pane's launch recipe; they do not edit saved configuration. Relative
+executables resolve from the selected working directory and recipe PATH.
+A transient recipe remains intact for retry or tab duplication, while new
+tabs and splits use the saved default. The offline help, version, schema
+and shell adapter requests do not initialize fonts, Wayland or a PTY.
+Launch options cannot be combined with the completion command. Supported
+completion adapters are Bash, Fish, Zsh, Nushell and PowerShell; generating
+one writes a script to stdout, never rewriting a shell profile. Source or
+register the generated adapter according to its shell's completion setup.
+The application completes available profile IDs and directory paths.
+`zig build test:cli` in this package verifies the actual executable without
+a desktop or real user configuration (Python 3 required).
+
 Double-click a tab chip, or choose **Rename tab** in the command palette, to
 edit its name inline. Enter saves; Escape cancels. Empty input (or **Use automatic
 tab title**) restores the latest active-pane title. Overrides belong to the tab,
