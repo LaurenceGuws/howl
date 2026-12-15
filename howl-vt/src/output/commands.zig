@@ -183,18 +183,19 @@ pub fn validateExternal(value: ExternalResource) Error!void {
 
 /// Intersects two checked nonzero rectangles without clipping to a surface.
 pub fn intersectRects(left: Rect, right: Rect) Error!?Rect {
-    const a = try edges(left);
-    const b = try edges(right);
-    const x0 = @max(a.left, b.left);
-    const y0 = @max(a.top, b.top);
-    const x1 = @min(a.right, b.right);
-    const y1 = @min(a.bottom, b.bottom);
+    if (left.width == 0 or left.height == 0 or right.width == 0 or right.height == 0) return error.InvalidRectangle;
+    const x0 = @max(left.x, right.x);
+    const y0 = @max(left.y, right.y);
+    // Origins are i32 and extents are u16; wide edge sums cannot overflow.
+    const x1 = @min(@as(i64, left.x) + left.width, @as(i64, right.x) + right.width);
+    const y1 = @min(@as(i64, left.y) + left.height, @as(i64, right.y) + right.height);
     if (x0 >= x1 or y0 >= y1) return null;
+    // A nonempty intersection is no wider or taller than either input.
     return .{
-        .x = std.math.cast(i32, x0) orelse return error.ArithmeticOverflow,
-        .y = std.math.cast(i32, y0) orelse return error.ArithmeticOverflow,
-        .width = std.math.cast(u16, x1 - x0) orelse return error.ArithmeticOverflow,
-        .height = std.math.cast(u16, y1 - y0) orelse return error.ArithmeticOverflow,
+        .x = x0,
+        .y = y0,
+        .width = @intCast(x1 - x0),
+        .height = @intCast(y1 - y0),
     };
 }
 
@@ -249,4 +250,35 @@ test "pure output source bounds and negative rectangle intersections" {
     const overlap = (try intersectRects(.{ .x = -2, .y = -3, .width = 8, .height = 8 }, .{ .x = 0, .y = 0, .width = 10, .height = 10 })).?;
     try std.testing.expectEqualDeep(Rect{ .x = 0, .y = 0, .width = 6, .height = 5 }, overlap);
     try std.testing.expectEqual(@as(?Rect, null), try intersectRects(.{ .x = -3, .y = 0, .width = 2, .height = 2 }, .{ .x = 0, .y = 0, .width = 2, .height = 2 }));
+}
+
+test "rectangle intersection preserves full signed boundary and extent semantics" {
+    // Reference uses the generic wide checked edge and cast operations.
+    const reference = struct {
+        fn intersect(left: Rect, right: Rect) Error!?Rect {
+            const a = try edges(left);
+            const b = try edges(right);
+            const x0 = @max(a.left, b.left);
+            const y0 = @max(a.top, b.top);
+            const x1 = @min(a.right, b.right);
+            const y1 = @min(a.bottom, b.bottom);
+            if (x0 >= x1 or y0 >= y1) return null;
+            return .{
+                .x = std.math.cast(i32, x0) orelse return error.ArithmeticOverflow,
+                .y = std.math.cast(i32, y0) orelse return error.ArithmeticOverflow,
+                .width = std.math.cast(u16, x1 - x0) orelse return error.ArithmeticOverflow,
+                .height = std.math.cast(u16, y1 - y0) orelse return error.ArithmeticOverflow,
+            };
+        }
+    };
+    const origins = [_]i32{ std.math.minInt(i32), std.math.minInt(i32) + 1, -65535, -1, 0, 1, 65535, std.math.maxInt(i32) - 1, std.math.maxInt(i32) };
+    const extents = [_]u16{ 0, 1, 2, 13, 32768, 65535 };
+    for (origins) |x| for (origins) |y| for (extents) |w| for (extents) |h| {
+        const a: Rect = .{ .x = x, .y = y, .width = w, .height = h };
+        for (origins) |xx| for (extents) |ww| {
+            const b: Rect = .{ .x = xx, .y = y, .width = ww, .height = h };
+            try std.testing.expectEqualDeep(reference.intersect(a, b), intersectRects(a, b));
+            try std.testing.expectEqualDeep(reference.intersect(a, b), intersectRects(b, a));
+        };
+    };
 }
