@@ -4,10 +4,14 @@
     .fingerprint = 0xf47649779279c0da,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
+        .cli_mod = .{ .path = "../../cli-mod" },
         .howl_pty = .{ .path = "../howl-pty" },
         .howl_vt = .{ .path = "../howl-vt" },
-        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#accedb23074ea4c38ec9d506a5fc176acab1e551", .hash = "wattle-0.1.0-LJ0dhLosugGpyKnYLe3ANHOwVfs9Ds6JZ5oIVR8bDUaK" },
+        .wattle_ui = .{ .path = "../../wattle/wattle-ui" },
+        .wattle_text = .{ .path = "../../wattle/wattle-text" },
+        .wattle_unicode = .{ .path = "../../wattle/wattle-unicode" },
+        .wattle_window = .{ .path = "../../wattle/wattle-window" },
+        .wattle_platform = .{ .path = "../../wattle/wattle-platform" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "install.sh", "test_install.py", "test_cli.py", "README.md", ".zig-audit.json" },
 }

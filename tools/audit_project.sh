@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 status=0
+python3 -B tools/release-manifests.py . || status=1
 
 # Howl's public VT embedding root is intentionally curated. zig-audit owns generic
 # sharp-construct detection; this project audit owns only Howl-specific structure.
@@ -229,16 +230,6 @@ def package_version(directory):
     return match.group(1)
 
 require(package_version(".") == snapshot["version"], "build.zig.zon: workspace snapshot version mismatch")
-# Wattle owns Text and the checked editor. Root and independently packaged
-# app consume one immutable distribution identity; plain VT/PTY remain free of it.
-pins = []
-for manifest in ("build.zig.zon", "howl-app/build.zig.zon"):
-    value = re.search(r'\.wattle\s*=\s*\.\{\s*\.url\s*=\s*"([^"]+)"\s*,\s*\.hash\s*=\s*"([^"]+)"\s*,?\s*\}', Path(manifest).read_text())
-    require(value is not None, f"{manifest}: missing immutable Wattle Text dependency")
-    require(re.fullmatch(r"git\+https://github\.com/LaurenceGuws/wattle\.git#[0-9a-f]{40}", value[1]) is not None,
-            f"{manifest}: Wattle dependency is not an exact revision")
-    pins.append(value.groups())
-require(pins[0] == pins[1], "root and app Wattle dependency identities differ")
 # The canonical VT dependency set is exactly one pure child archive,
 # not the Wattle distribution. PTY still has no dependency.
 vt_manifest = Path("howl-vt/build.zig.zon").read_text()
@@ -249,7 +240,7 @@ unicode_pin = re.search(r'\.wattle_unicode\s*=\s*\.\{\s*\.url\s*=\s*"([^"]+)"\s*
 require(unicode_pin is not None and re.fullmatch(
     r"https://github\.com/LaurenceGuws/wattle/releases/download/wattle-unicode-v[0-9A-Za-z.+-]+/wattle-unicode-[0-9A-Za-z.+-]+\.tar\.gz", unicode_pin[1]) and
     unicode_pin[2].startswith("wattle_unicode-"), "plain VT Unicode dependency must identify a standalone child release")
-require(".wattle =" not in Path("howl-pty/build.zig.zon").read_text(), "PTY acquires Wattle dependency")
+require(re.search(r"\.wattle(?:_\w+)?\s*=", Path("howl-pty/build.zig.zon").read_text()) is None, "PTY acquires Wattle dependency")
 
 tracked = subprocess.check_output(["git", "ls-files", "*build.zig.zon"], text=True).splitlines()
 packages = {str(Path(path).parent): package_version(Path(path).parent)

@@ -1,6 +1,8 @@
 const std = @import("std");
 const vt_build = @import("howl_vt");
-const wattle_build = @import("wattle");
+const ui_build = @import("wattle_ui");
+const text_build = @import("wattle_text");
+const unicode_build = @import("wattle_unicode");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -12,19 +14,21 @@ pub fn build(b: *std.Build) void {
     const headers = b.addWriteFiles();
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const ui = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof or gpu_window) .all else .cpu), .@"vulkan-dmabuf" = gpu_window, .@"text-bundled" = bundled });
+    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-line-layout" = false, .backends = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof or gpu_window) .all else .cpu), .@"vulkan-dmabuf" = gpu_window, .@"text-bundled" = bundled });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
+    const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = bundled, .@"line-layout" = false });
     const scalar_editor = ui.module("wattle_ui_editor");
+    std.debug.assert(text.module("wattle_text") == ui.module("wattle_text"));
     std.debug.assert(!ui.builder.modules.contains("wattle_unicode"));
     std.debug.assert(!ui.builder.modules.contains("wattle_text_line"));
-    const editing = wattle_build.ui_build.addGraphemeEditing(b, ui.path("wattle-ui"), target, optimize, scalar_editor, unicode, test_step);
+    const editing = ui_build.addGraphemeEditing(b, ui.path("."), target, optimize, scalar_editor, unicode, test_step);
     std.debug.assert(editing.grapheme.import_table.get("wattle_unicode").? == unicode);
     std.debug.assert(editing.composition.import_table.get("wattle_unicode").? == unicode);
     std.debug.assert(editing.grapheme.import_table.get("wattle_ui_editor").? == scalar_editor);
     std.debug.assert(editing.composition.import_table.get("wattle_ui_editor").? == scalar_editor);
-    const direct_output = vt_build.addOutputModules(b, vt.path("."), target, optimize, vt.module("howl_vt"), ui.module("wattle_text"), vt.module("howl_vt_output_commands"), vt.module("howl_vt_output_limits"));
+    const direct_output = vt_build.addOutputModules(b, vt.path("."), target, optimize, vt.module("howl_vt"), text.module("wattle_text"), vt.module("howl_vt_output_commands"), vt.module("howl_vt_output_limits"));
     const root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -42,7 +46,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("discovery_match", match_translation.createModule());
     root.addImport("howl_pty", pty.module("howl_pty"));
     root.addImport("howl_vt", vt.module("howl_vt"));
-    root.addImport("wattle_text", ui.module("wattle_text"));
+    root.addImport("wattle_text", text.module("wattle_text"));
     root.addImport("wattle_ui_editor", scalar_editor);
     root.addImport("wattle_ui_grapheme_editor", editing.grapheme);
     root.addImport("wattle_ui_composition", editing.composition);
@@ -50,14 +54,14 @@ pub fn build(b: *std.Build) void {
     root.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     root.addImport("howl_vt_output_commands", vt.module("howl_vt_output_commands"));
     root.addImport("howl_vt_output_limits", vt.module("howl_vt_output_limits"));
-    root.addImport("test_fonts", ui.module("wattle_text_test_fonts"));
+    root.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     // Exercise the terminal owner without a window or renderer.
     const output_proof = b.createModule(.{ .root_source_file = b.path("src/terminal_output_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
     output_proof.addImport("howl_vt", vt.module("howl_vt"));
     output_proof.addImport("howl_pty", pty.module("howl_pty"));
     output_proof.addImport("howl_vt_output", direct_output.owner);
     output_proof.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
-    output_proof.addImport("test_fonts", ui.module("wattle_text_test_fonts"));
+    output_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = true, .use_lld = false });
     const worker_proof = b.createModule(.{ .root_source_file = b.path("src/terminal.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
@@ -75,24 +79,24 @@ pub fn build(b: *std.Build) void {
     const input_run = b.addRunArtifact(input_tests);
     b.step("test:input", "Prove shared key routing and shortcut ownership without a GUI library").dependOn(&input_run.step);
     test_step.dependOn(&input_run.step);
-    const window = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"window"}), .@"window-backends" = @as(enum { wattle }, .wattle), .@"window-dmabuf" = gpu_window, .@"window-input" = true });
+    const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle }, .wattle), .dmabuf = gpu_window, .input = true });
     // Settings accepts 4095 committed bytes and the app preedit limit is
     // 1024. The exact same VT Unicode and low-level Text identities
     // compose the bounded visual presentation for every renderer.
-    const properties = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"unicode"}), .@"unicode-bidi" = false, .@"unicode-scripts" = true });
-    const bidi = wattle_build.unicode_build.addBidiModule(b, ui.path("wattle-unicode"), target, optimize, 5120);
-    const line = wattle_build.text_build.addLineModuleCapacity(b, ui.path("wattle-text"), target, optimize, ui.module("wattle_text"), unicode, 5120);
-    const visual = wattle_build.text_build.addVisualModule(b, ui.path("wattle-text"), target, optimize, line, bidi, properties.module("wattle_unicode_script"));
-    const presentation = wattle_build.ui_build.addPresentationModule(b, ui.path("wattle-ui"), target, optimize, ui.module("wattle_render"), scalar_editor, ui.module("wattle_text"), visual);
+    const properties = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = false, .scripts = true });
+    const bidi = unicode_build.addBidiModule(b, properties.path("."), target, optimize, 5120);
+    const line = text_build.addLineModuleCapacity(b, text.path("."), target, optimize, text.module("wattle_text"), unicode, 5120);
+    const visual = text_build.addVisualModule(b, text.path("."), target, optimize, line, bidi, properties.module("wattle_unicode_script"));
+    const presentation = ui_build.addPresentationModule(b, ui.path("."), target, optimize, ui.module("wattle_render"), scalar_editor, text.module("wattle_text"), visual);
     std.debug.assert(presentation.import_table.get("wattle_unicode").? == unicode);
     std.debug.assert(presentation.import_table.get("wattle_ui_editor").? == scalar_editor);
     std.debug.assert(presentation.import_table.get("wattle_render").? == ui.module("wattle_render"));
     std.debug.assert(presentation.import_table.get("wattle_text").? == root.import_table.get("wattle_text").?);
-    test_step.dependOn(wattle_build.unicode_build.addBidiProof(b, bidi));
-    test_step.dependOn(wattle_build.text_build.addLineProof(b, ui.path("wattle-text"), target, optimize, line, ui.module("wattle_text"), ui.module("wattle_text_test_fonts")));
-    test_step.dependOn(wattle_build.text_build.addVisualProof(b, ui.path("wattle-text"), target, optimize, visual, ui.module("wattle_text_test_fonts")));
+    test_step.dependOn(unicode_build.addBidiProof(b, bidi));
+    test_step.dependOn(text_build.addLineProof(b, text.path("."), target, optimize, line, text.module("wattle_text"), text.module("wattle_text_test_fonts")));
+    test_step.dependOn(text_build.addVisualProof(b, text.path("."), target, optimize, visual, text.module("wattle_text_test_fonts")));
     root.addImport("wattle_window", window.module("wattle_window"));
-    const platform = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"platform"}) });
+    const platform = b.dependency("wattle_platform", .{ .target = target, .optimize = optimize });
     root.addImport("wattle_platform", platform.module("wattle_platform"));
     root.addImport("wattle_render", ui.module("wattle_render"));
     root.addImport("wattle_ui", presentation);

@@ -22,15 +22,17 @@ The Git revision fixes all source bytes in this one-repository snapshot. Package
 may advance independently; update the changed package and its snapshot entry.
 The audit also checks host-advertised versions against their owning packages.
 
-The root and app use `wattle-text` from the same pinned Wattle distribution.
-Wattle owns the package version and proofs. Neither VT nor PTY depends on
-the text engine or UI. VT uses the independently published pure Zig Wattle
-Unicode package for grapheme boundaries and owns terminal width and
-presentation policy. The root build runs the checks for all three packages.
+The root and app select the same Wattle Text child. Development uses sibling
+`wattle` and `cli-mod` checkouts; the release manifests pin immutable package
+sources without depending on those checkouts. VT uses its independently pinned
+Unicode package for grapheme boundaries and owns terminal width and presentation
+policy. Neither VT nor PTY acquires Text or UI.
 
-[`tools/package-release`](tools/package-release) archives `howl-pty` or `howl-vt`
-from an exact Git commit. Historical Text, Instance and Render artifacts
-remain available through their immutable Git releases.
+[`tools/package-release`](tools/package-release) archives `howl-pty`, `howl-vt`
+or `howl-workspace` from an exact Git commit. The workspace archive installs
+the root and app `build.release.zon` as their `build.zig.zon` files in the staging
+tree only. The shipped VT and PTY roots remain inside the workspace archive.
+Build releases from the archive, not the raw Git tag.
 
 ## Ownership model
 

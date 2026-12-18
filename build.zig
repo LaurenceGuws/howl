@@ -14,8 +14,8 @@ pub fn build(b: *std.Build) void {
     // configuration; public modules/artifacts are forwarded from their owners.
     for (b.available_deps) |entry| {
         const name = entry[0];
-        const child = if (std.mem.eql(u8, name, "wattle"))
-            b.dependency(name, .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-line-layout" = false })
+        const child = if (std.mem.eql(u8, name, "wattle_text"))
+            b.dependency(name, .{ .target = target, .optimize = optimize, .@"line-layout" = false })
         else if (std.mem.eql(u8, name, "howl_app"))
             b.dependency(name, .{ .target = target, .optimize = optimize, .renderer = app_renderer, .@"gpu-pane-proof" = gpu_pane_proof })
         else
@@ -26,12 +26,11 @@ pub fn build(b: *std.Build) void {
 
     // Native bundled text must honor the same path/memory font contract.
     // Its proof-only module never replaces a published native module identity.
-    const bundled_text = b.dependency("wattle", .{
+    const bundled_text = b.dependency("wattle_text", .{
         .target = b.graph.host,
         .optimize = optimize,
-        .packages = @as([]const []const u8, &.{"text"}),
-        .@"text-line-layout" = false,
-        .@"text-bundled" = true,
+        .@"line-layout" = false,
+        .bundled = true,
     });
     check.dependOn(childStep(bundled_text, "check"));
     tests.dependOn(childStep(bundled_text, "test"));
@@ -80,7 +79,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
 
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const text = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"text"}), .@"text-line-layout" = false });
+    const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .@"line-layout" = false });
     // The root qualifies optional VT/Text output without making plain VT depend
     // on fonts or an application. Every module is made by the VT-owned factory.
     addDirectOutputProofs(b, vt, text, target, optimize, check, tests);
