@@ -118,10 +118,8 @@ held cut, without demanding a new terminal publication. A rejected
 candidate cut releases its lease; backend resource or content-budget
 failure does not terminate the canonical worker. XRGB explicitly uses
 a black matte for translucent source backgrounds, not a transparent
-window promise. The actual Wattle CPU host uses this backend for
-ordinary text, Kitty images, selection and cursor presentation. The
-full GPU resource envelope and complete terminal performance rematch
-remain open.
+window promise. The CPU renderer paints text, Kitty images, selection
+and cursors into a Wattle Window shared-memory buffer.
 
 Cursor shapes follow application DECSCUSR requests: block, bar and underline.
 Appearance → “Cursor blink” selects Off (the conservative default), Application
@@ -355,9 +353,8 @@ zig build install -Dapp-renderer=compute -Doptimize=ReleaseFast
 ```
 
 Inside howl-app the option is `-Drenderer=compute`. CPU is the default.
-Compute selects Wattle's Vulkan
-recorder and direct Wayland DMA-BUF presentation for the process lifetime;
-no implicit renderer fallback or runtime switch. Terminal content,
+Compute uses Wattle Render to record Vulkan frames and Wattle Window
+to present them as DMA-BUFs. The renderer is fixed for the process lifetime. Terminal content,
 chrome, rounded controls, icons and the path-backed UI painter share
 the window GPU scene. With a sole visible pane, the host may retain one
 additional completed content target, repairing only the damage ranges
@@ -376,8 +373,7 @@ syncobj; the selected device must support timeline sync-file import/export.
 A sole local render node is selected automatically. With several devices,
 set `HOWL_RENDER_NODE` to an absolute render-node path; it must match
 compositor feedback. Deterministic pane preparation refusals stay pane-local.
-This is an explicitly
-bounded first path: 4096 maximum side, 510 ordinary textures plus two
+The GPU renderer enforces these bounds: 4096 maximum side, 510 ordinary textures plus two
 reserved target descriptors, 65536 commands, 2 Mi mapping coordinates,
 256 MiB explicit renderer allocation budget,
 4 MiB cold-upload arena, the canonical 16 MiB individual image bound
@@ -415,16 +411,14 @@ changes retire optional targets and explicitly resize the sole live
 output and its shared execution scratch, not reserve maximum-size
 scratch at launch. Window negotiates fractional density, owns the
 viewport and supplies the checked physical image extent. Non-unit density without viewport support refuses. Rendering every valid
-maximum-density scene within the fixed envelope, actual surface/device
-loss recovery, presentation latency and the complete performance
-rematch are not yet qualified.
+maximum-density scene within the fixed envelope and recovering from
+surface or device loss are not yet qualified.
 
-The Wattle executable uses Wattle’s direct Wayland transport, the selected renderer,
-the shared workspace lifecycle and actions, existing saved profiles,
-Fontconfig discovery, the actual VT/PTY worker, and eventfd readiness.
-The app build composes one Text, Editor and Render identity; the Wattle
-host selects bounded 5120-scalar visual layout over VT's existing
-Unicode owner. Labels and fields share the retained path-backed painter.
+Wattle Window supplies surface and input events. Howl owns workspace
+actions, saved profiles, Fontconfig discovery and the VT/PTY workers;
+workers wake the window loop through eventfd. The app composes one
+Text, Editor and Render identity and uses a bounded 5120-scalar visual
+layout over the VT Unicode module. Labels and fields share the retained path-backed painter.
 Rename and Find use the existing shared editor and worker search.
 The active field has retained visual geometry, grapheme-safe hit
 positions, source-preserving missing-glyph display, selection ink and

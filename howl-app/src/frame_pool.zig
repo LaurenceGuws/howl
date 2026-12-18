@@ -1,4 +1,5 @@
-//! Exact Vulkan export, Wayland import and compositor release ownership.
+//! Owns the window’s bounded pool of Vulkan images and Wattle buffer imports.
+//! A slot is reusable only after the compositor releases its exact write.
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("wattle_window");

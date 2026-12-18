@@ -6,6 +6,11 @@ const Terminal = @import("howl_vt").Terminal;
 
 const Digest = [32]u8;
 
+/// Foreign provider bookkeeping must not become a terminal clipboard format.
+pub fn isProviderMetadata(mime: []const u8) bool {
+    return std.mem.eql(u8, mime, "application/x-sdl3-source-id");
+}
+
 /// Repetition needs an explicit decision and a concrete observed offer.
 pub const Decision = enum { deny, once, timed };
 
@@ -841,7 +846,7 @@ pub const Broker = struct {
                     std.mem.trim(u8, read.mime_types, " \t\r\n\x0b\x0c").len != read.mime_types.len) return .unhandled;
                 var types = read.names();
                 while (types.next()) |name| {
-                    if (std.mem.eql(u8, name, "application/x-sdl3-source-id")) return .unhandled;
+                    if (isProviderMetadata(name)) return .unhandled;
                     var prior = std.mem.tokenizeScalar(u8, requested.bytes[0..requested.len], '\n');
                     while (prior.next()) |previous| if (std.mem.eql(u8, previous, name)) return .unhandled;
                     requested.append(name) catch return .unhandled;

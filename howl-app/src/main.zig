@@ -9,8 +9,8 @@ const options = @import("app_options");
 const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const compute = !@import("builtin").is_test and options.compute;
-const Direct = if (compute) @import("direct_present.zig") else void;
-const direct_poll_capacity = if (compute) Direct.capacity else 0;
+const FramePool = if (compute) @import("frame_pool.zig") else void;
+const release_poll_capacity = if (compute) FramePool.capacity else 0;
 const gpu = if (compute) @import("wattle_render_vulkan_frame") else struct {};
 const Renderer = if (compute) gpu.Renderer else render.Renderer;
 const DrawingCanvas = if (compute) gpu.Canvas else render.Canvas;
@@ -791,7 +791,7 @@ pub const App = struct {
     // zig-audit: acknowledge anytype
     // reason: Distinct owner errors retain their exact inferred error sets.
     pub fn report(self: *App, failure: anytype) void {
-        std.log.warn("Howl Wattle: {s}", .{@errorName(failure)});
+        std.log.warn("Howl: {s}", .{@errorName(failure)});
         self.setNotice(if (std.mem.eql(u8, @errorName(failure), "InvalidFontFaces")) "Font styles need matching terminal metrics" else @errorName(failure));
     }
 
@@ -2142,7 +2142,7 @@ pub const App = struct {
 // their exact export and release receipts.
 const Presentation = struct {
     renderer: *Renderer,
-    direct: Direct = if (compute) .{} else {},
+    frames: FramePool = if (compute) .{} else {},
 
     fn extent(surface: *W.Surface) !render.Extent {
         const dimensions = (try surface.dmabufLayout()).extent;
@@ -2177,14 +2177,14 @@ const Presentation = struct {
                 .rounded_geometry = true,
                 .composite = true,
                 .compute_tiles = true,
-                .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = Direct.capacity },
+                .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = FramePool.capacity },
             }),
         };
     }
 
     fn deinit(self: *Presentation, surface: *W.Surface) void {
         if (comptime compute) {
-            self.direct.deinit(surface, self.renderer) catch |failure| std.debug.panic("direct presentation retirement: {t}", .{failure});
+            self.frames.deinit(surface, self.renderer) catch |failure| std.debug.panic("frame pool retirement: {t}", .{failure});
         } else self.renderer.deinit();
     }
 
@@ -2201,7 +2201,7 @@ const Presentation = struct {
         try drawing.end();
     }
 
-    fn draw(self: *Presentation, app: *App, direct_slot: ?usize) !void {
+    fn draw(self: *Presentation, app: *App, frame_slot: ?usize) !void {
         if (comptime !compute) {
             if (try app.window.draw(app, App.paint) == .presented) app.presented();
             return;
@@ -2229,7 +2229,7 @@ const Presentation = struct {
             },
             else => return failure,
         };
-        try self.direct.present(direct_slot orelse return error.PresentationSlot, app.window, self.renderer);
+        try self.frames.present(frame_slot orelse return error.PresentationSlot, app.window, self.renderer);
         app.presented();
     }
 };
@@ -2244,7 +2244,7 @@ fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*
     var interest = try display.interest();
     var admitted = true;
     defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
-    var fds: [2 + 2 * selection_clipboard.interest_count + direct_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    var fds: [2 + 2 * selection_clipboard.interest_count + release_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = interest.poll;
     fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
     var due = deadline;
@@ -2311,10 +2311,10 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     // reason: Display retirement releases the only connection in the domain.
     defer domain.deinit() catch unreachable;
     const render_node: [:0]const u8 = if (comptime compute)
-        try Direct.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE"))
+        try FramePool.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE"))
     else
         "";
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) Direct.capacity else 2, .dmabuf = if (compute) .{ .render_node = render_node, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) FramePool.capacity else 2, .dmabuf = if (compute) .{ .render_node = render_node, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
     defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
     const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
     while (!display.ready()) {
@@ -2329,8 +2329,8 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         } else if (comptime compute) {
             // Configure refusal or renderer failure precedes every import.
             if (display.conn.failure() != null)
-                display.terminateDmaBuf() catch |failure| std.log.err("retire direct connection: {t}", .{failure});
-            surface.retireDmaBuf() catch |failure| std.log.err("retire empty direct role: {t}", .{failure});
+                display.terminateDmaBuf() catch |failure| std.log.err("retire DMA-BUF connection: {t}", .{failure});
+            surface.retireDmaBuf() catch |failure| std.log.err("retire empty DMA-BUF role: {t}", .{failure});
         }
         surface.destroy() catch |failure| std.log.err("retire surface: {t}", .{failure});
     }
@@ -2377,11 +2377,11 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         app.clipboardTurn();
         try Gestures.selectionTick(&app);
         var paint = app.canPaint() and surface.dirty;
-        var direct_slot: ?usize = null;
+        var frame_slot: ?usize = null;
         var buffer_blocked = false;
         if (compute and paint) {
-            direct_slot = try presenter.direct.acquire(surface, renderer, try Presentation.extent(surface));
-            paint = direct_slot != null;
+            frame_slot = try presenter.frames.acquire(surface, renderer, try Presentation.extent(surface));
+            paint = frame_slot != null;
             buffer_blocked = !paint;
         }
         if (paint) {
@@ -2398,10 +2398,10 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         }
         // Cursor requests need pointer focus, even while a frame is pending.
         if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
-        if (paint) try presenter.draw(&app, direct_slot);
+        if (paint) try presenter.draw(&app, frame_slot);
         try app.imeTurn();
-        var release_fds: [direct_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-        if (compute and buffer_blocked and try presenter.direct.interests(surface, &release_fds)) continue;
+        var release_fds: [release_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+        if (compute and buffer_blocked and try presenter.frames.interests(surface, &release_fds)) continue;
         const reason = try waitFor(display, fd, app.deadline(buffer_blocked), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null, &release_fds);
         app.now = try api.wait.nowNs();
         observe_exit = reason == .worker;

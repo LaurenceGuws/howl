@@ -67,8 +67,7 @@ def run_one(fixture, stop, binary, label, samples, render_node, out, scale, vali
             env["HOWL_RENDER_NODE"] = str(render_node)
         if validate:
             env.update(VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation",
-                       VK_LAYER_VALIDATE_SYNC="1", LD_DEBUG="files",
-                       LD_DEBUG_OUTPUT=str(out.resolve() / "loader"))
+                       VK_LAYER_VALIDATE_SYNC="1")
         with (out / "howl.log").open("wb") as log:
             child = subprocess.Popen(
                 [str(binary), "--", sys.executable, str(producer), str(request)],
@@ -118,7 +117,6 @@ def run_one(fixture, stop, binary, label, samples, render_node, out, scale, vali
               (min(i % width for i in matches), min(i // width for i in matches),
                max(i % width for i in matches), max(i // width for i in matches)), flush=True)
         grid = list(map(int, request.with_suffix(".grid").read_text().split()))
-        libwayland = "libwayland-client.so" in Path(f"/proc/{child.pid}/maps").read_text()
         request.write_text("-1")
         child.wait(timeout=5)
         if child.returncode != 0:
@@ -129,12 +127,8 @@ def run_one(fixture, stop, binary, label, samples, render_node, out, scale, vali
                 raise RuntimeError(f"{label}: Vulkan validation failed; inspect {out / 'howl.log'}")
             if f.call("window", "list", "--mapped"):
                 raise RuntimeError(f"{label}: mapped window remained after clean exit")
-            loader = (out / f"loader.{child.pid}").read_text()
-            for line in loader.splitlines():
-                if "libwayland-client.so" in line and ("needed by" in line or "dynamically loaded by" in line):
-                    print(line.strip(), flush=True)
         return dict(lane=label, scale=scale, visible_updates=samples, cpu_ms_per_update=cpu * 1000 / samples,
-                    grid=grid, libwayland_mapped=libwayland, median_visible_ms=statistics.median(latency), p95_visible_ms=p95(latency),
+                    grid=grid, median_visible_ms=statistics.median(latency), p95_visible_ms=p95(latency),
                     elapsed_s=elapsed)
     finally:
         if child:
@@ -153,7 +147,7 @@ def main():
     p.add_argument("--scale", type=float, choices=(1.0, 1.5, 1.75, 2.0), default=1.0)
     p.add_argument("--order", help="Explicit process order, e.g. ABBA")
     p.add_argument("--auto-node", action="store_true", help="Exercise the application’s automatic render-node selection")
-    p.add_argument("--validate", action="store_true", help="Validate GPU synchronization and trace library ownership; not timing data")
+    p.add_argument("--validate", action="store_true", help="Validate GPU synchronization and window cleanup; not timing data")
     args = p.parse_args()
     paths = {name: path.resolve(strict=True) for name, path in
              (("A", args.control), ("B", args.candidate)) if path is not None}

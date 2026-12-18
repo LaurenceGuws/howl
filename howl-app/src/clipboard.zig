@@ -87,8 +87,7 @@ fn kittyInventory(names: *const clip.Inventory) broker.InventoryResult {
         const name = names.name(index) orelse return .busy;
         // Count every source terminator, including a hidden transport name.
         extent += name.len + 1;
-        // A foreign SDL offer includes its internal transport identity.
-        if (std.mem.eql(u8, name, "application/x-sdl3-source-id")) continue;
+        if (broker.isProviderMetadata(name)) continue;
         result.append(name) catch return .busy;
     }
     if (extent != names.len) return .busy;
