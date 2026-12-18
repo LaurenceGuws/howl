@@ -1,0 +1,168 @@
+//! Exact Vulkan export, Wayland import and compositor release ownership.
+const std = @import("std");
+const linux = std.os.linux;
+const api = @import("wattle_window");
+const W = api.Window;
+const gpu = @import("wattle_render_vulkan_frame");
+const render = @import("wattle_render");
+const Self = @This();
+
+const Slot = struct {
+    size: render.Extent,
+    image: gpu.ExportId,
+    buffer: W.DmaBufId,
+};
+
+/// Up to four imports encompass both the displayed size and a resize generation.
+pub const capacity = 4;
+slots: [capacity]?Slot = @splat(null),
+
+/// Select the sole local DRM renderer, or use an explicit node on a
+/// multi-GPU host. Wattle still validates device identity against compositor feedback.
+pub fn renderNode(io: std.Io, arena: std.mem.Allocator, override: ?[]const u8) ![:0]const u8 {
+    if (override) |path| {
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidRenderNode;
+        return arena.dupeSentinel(u8, path, 0);
+    }
+    const root = "/dev/dri";
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    var selected: ?[:0]const u8 = null;
+    while (try entries.next(io)) |entry| {
+        const prefix = "renderD";
+        if (entry.kind != .character_device or !std.mem.startsWith(u8, entry.name, prefix)) continue;
+        const suffix = entry.name[prefix.len..];
+        if (suffix.len == 0 or std.mem.indexOfNone(u8, suffix, "0123456789") != null) continue;
+        if (selected != null) return error.ExplicitRenderNodeRequired;
+        selected = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, entry.name }, 0);
+    }
+    return selected orelse error.RenderNodeUnavailable;
+}
+
+fn close(fd: i32) void {
+    // zig-audit: acknowledge discard
+    // reason: An owned Linux fd is retired by close even on interruption.
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+fn source(image: gpu.ExportId) W.DmaBufSource {
+    return .{ .owner_identity = image.owner_identity, .slot = image.slot, .generation = image.generation };
+}
+
+fn release(value: ?W.DmaBufRelease) ?gpu.ExportRelease {
+    const r = value orelse return null;
+    const id = r.write.source;
+    return .{ .fd = r.fd, .write = .{ .image = .{ .owner_identity = id.owner_identity, .slot = id.slot, .generation = id.generation }, .serial = r.write.serial } };
+}
+
+/// The selected Vulkan device must match both compositor feedback sets.
+pub fn offer(surface: *W.Surface, renderer: *gpu.Renderer) !W.DmaBufOffer {
+    const id = try renderer.dmabufDevice();
+    return surface.dmabufOffer(.{ .render = id.render, .primary = id.primary });
+}
+
+fn import(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, size: render.Extent, offered: W.DmaBufOffer) !void {
+    var mods: [256]u64 = undefined;
+    const candidates = try surface.dmabufModifiers(offered, &mods);
+    const chosen = for (candidates) |modifier| {
+        if (try renderer.supportsExport(size, modifier)) break modifier;
+    } else return error.ModifierUnavailable;
+    const image = try renderer.createExport(size, chosen);
+    errdefer renderer.destroyExport(image, null) catch |err| std.debug.panic("unused export retirement: {t}", .{err});
+    const memory = try renderer.exportMemory(image);
+    defer close(memory.fd);
+    const buffer = try surface.importDmaBuf(offered, .{
+        .source = source(image),
+        .extent = .{ .width = size.width, .height = size.height },
+        .modifier = memory.info.modifier,
+        .stride = memory.info.stride,
+        .offset = memory.info.offset,
+        .fd_bytes = memory.info.fd_bytes,
+        .fd = memory.fd,
+    });
+    self.slots[index] = .{ .size = size, .image = image, .buffer = buffer };
+}
+
+fn retire(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, deadline: u64) !void {
+    const slot = self.slots[index].?;
+    const receipt = try surface.dmabufRelease(slot.buffer, deadline);
+    defer if (receipt) |r| close(r.fd);
+    try surface.destroyDmaBuf(slot.buffer);
+    try renderer.destroyExport(slot.image, release(receipt));
+    self.slots[index] = null;
+}
+
+/// Reuse only a ready same-size slot. Allocate on demand and await async
+/// import or a compositor fence in the ordinary event loop.
+pub fn acquire(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer, size: render.Extent) !?usize {
+    var free: ?usize = null;
+    var matching_pending = false;
+    for (&self.slots, 0..) |*entry, i| {
+        if (entry.*) |slot| {
+            const matching = std.meta.eql(slot.size, size);
+            switch (try surface.dmabufStatus(slot.buffer)) {
+                .creating => {
+                    if (matching) matching_pending = true;
+                    continue;
+                },
+                .failed => return error.ImportRefused,
+                .ready => {},
+            }
+            if (!try surface.dmabufReleaseReady(slot.buffer)) continue;
+            if (matching) return i;
+            try self.retire(i, surface, renderer, try api.wait.nowNs());
+        }
+        if (free == null) free = i;
+    }
+    if (!matching_pending) if (free) |i| {
+        const offered = offer(surface, renderer) catch |err| switch (err) {
+            error.FeedbackPending => return null,
+            else => return err,
+        };
+        try self.import(i, surface, renderer, size, offered);
+    };
+    return null;
+}
+
+/// Borrow exact release notifications only while paint is waiting for a slot.
+/// A release between acquire and registration requires immediate re-admission.
+pub fn interests(self: *const Self, surface: *W.Surface, fds: []linux.pollfd) !bool {
+    std.debug.assert(fds.len == capacity);
+    for (self.slots, fds) |entry, *fd| {
+        const slot = entry orelse continue;
+        const interest = (try surface.dmabufReleaseInterest(slot.buffer)) orelse continue;
+        if (try surface.dmabufObserveRelease(interest)) return true;
+        fd.* = .{ .fd = interest.fd, .events = linux.POLL.IN, .revents = 0 };
+    }
+    return false;
+}
+
+/// Submit the rendered image and correlate the exact acquire/release points.
+pub fn present(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer) !void {
+    const slot = self.slots[index].?;
+    const receipt = try surface.dmabufRelease(slot.buffer, try api.wait.nowNs());
+    defer if (receipt) |r| close(r.fd);
+    const offered = try offer(surface, renderer);
+    const write = try renderer.queueExport(slot.image, release(receipt));
+    var published = false;
+    errdefer if (!published) renderer.cancelExport(write) catch |err| std.debug.panic("unpublished export retirement: {t}", .{err});
+    const completion = try renderer.exportCompletion(write);
+    defer close(completion);
+    try surface.presentDmaBuf(offered, slot.buffer, .{ .source = source(write.image), .serial = write.serial }, completion);
+    published = true;
+    try renderer.publishExport(write);
+    switch (try surface.display.flushSome()) {
+        .idle, .transferred, .blocked, .interrupted => {},
+    }
+    try renderer.finishExport(write);
+}
+
+/// No export is freed until its exact committed writer has been released.
+pub fn deinit(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer) !void {
+    const deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
+    try surface.display.terminateDmaBuf();
+    for (self.slots, 0..) |entry, i| if (entry != null) try self.retire(i, surface, renderer, deadline);
+    try surface.retireDmaBuf();
+    try renderer.deinit();
+}

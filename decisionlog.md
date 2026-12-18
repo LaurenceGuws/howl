@@ -1828,3 +1828,23 @@ signal, held, saved-profile and directory-only recovery; display exact
 child exit status. This is App policy, not a PTY/VT semantic change.
 Consume cli-mod aa465aa's published literal policy addition unchanged;
 no consumer-specific parser workaround or new value policy is needed.
+
+## Direct Wayland presentation (18 December 2026)
+
+Howl uses Wattle Window for all Wayland roles. CPU keeps the SHM path;
+Vulkan compute publishes explicit DMA-BUF acquire/release points. Do not
+retain a second Howl presentation backend or switch renderers silently.
+An exact compositor release permits reuse or retirement of that image,
+not merely a new frame callback. Wattle continues to own the protocol and
+rendering mechanisms; Howl owns the bounded pool for its one window.
+
+Use the manifest-verified private compositor for paired comparisons.
+On Home's RTX 3060 at scale 1, one 142×34 PTY grid and the same Wattle
+renderer delivered 1,920 observed updates per backend in ABBAABBA order.
+Median process CPU per visible update was 0.387 ms for libwayland and
+0.349 ms for direct; median visible latency was about 16.04 ms for both.
+This is a headless CPU comparison, not a physical refresh-rate claim.
+`howl-app/bench_present.py` accepts the preserved control executable
+rather than keeping a second product build path. The NVIDIA driver may
+still load libwayland internally; Howl neither links it directly nor
+creates a Vulkan Wayland WSI surface. Installation stays separate.

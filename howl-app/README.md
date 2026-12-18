@@ -356,7 +356,7 @@ zig build install -Dapp-renderer=compute -Doptimize=ReleaseFast
 
 Inside howl-app the option is `-Drenderer=compute`. CPU is the default.
 Compute selects Wattle's Vulkan
-recorder and its libwayland WSI role for the process lifetime;
+recorder and direct Wayland DMA-BUF presentation for the process lifetime;
 no implicit renderer fallback or runtime switch. Terminal content,
 chrome, rounded controls, icons and the path-backed UI painter share
 the window GPU scene. With a sole visible pane, the host may retain one
@@ -369,16 +369,13 @@ an ineligible command or the end of a row flushes the run in painter
 order. Cropped ink, scaled glyphs and intrinsic colour images retain
 their individual sampling and clipping rules.
 No CPU-rasterized pane or header upload.
-Completed images present through the exact Wattle surface pin, foreign
-turn and callback token. Deterministic pane preparation resource
-refusals are pane-local. A transient WSI admission failure (out-of-date,
-timeout or allocation refusal) gets one recovery of its exact
-outstanding phase, followed by one retry only if no enqueue receipt
-was recovered. The same completed image, prepared callback and foreign
-turn remain owned throughout. An already-enqueued receipt is never
-resubmitted. Rejected enqueues, failed recovery, repeated refusal,
-surface/device loss and uncertain GPU execution remain terminal for
-this role, retiring exact GPU obligations before unpinning.
+Wattle imports the Vulkan exports and publishes an explicit acquire point
+with each frame. A buffer cannot be reused until the compositor releases
+that exact write. The compositor must expose DMA-BUF feedback and DRM
+syncobj; the selected device must support timeline sync-file import/export.
+A sole local render node is selected automatically. With several devices,
+set `HOWL_RENDER_NODE` to an absolute render-node path; it must match
+compositor feedback. Deterministic pane preparation refusals stay pane-local.
 This is an explicitly
 bounded first path: 4096 maximum side, 510 ordinary textures plus two
 reserved target descriptors, 65536 commands, 2 Mi mapping coordinates,
@@ -422,7 +419,7 @@ maximum-density scene within the fixed envelope, actual surface/device
 loss recovery, presentation latency and the complete performance
 rematch are not yet qualified.
 
-The Wattle executable uses libwayland, the selected renderer,
+The Wattle executable uses Wattle’s direct Wayland transport, the selected renderer,
 the shared workspace lifecycle and actions, existing saved profiles,
 Fontconfig discovery, the actual VT/PTY worker, and eventfd readiness.
 The app build composes one Text, Editor and Render identity; the Wattle

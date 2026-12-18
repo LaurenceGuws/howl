@@ -28,7 +28,7 @@ composition:
   - Session identity/lifetime never belongs to the terminal family
   - each host owns explicit terminal geometry, ordered service, consequences and the GPU/UI/window lifecycle; a host may compose multiple terminals on one surface
   - the app terminal worker owns no GUI event types; its host supplies an optional borrowed nonblocking eventfd and retains its lifetime until every selected worker joins
-  - Howl owns the workspace, gestures, fields and chrome. Wattle Window provides libwayland input and lifecycle. Wattle Render executes CPU or Vulkan compute drawing.
+  - Howl owns the workspace, gestures, fields and chrome. Wattle Window owns direct Wayland input and lifecycle. Wattle Render executes CPU or Vulkan compute drawing.
   - common app keyboard routing owns press identity, target, repeat, release and text association; backend adapters supply typed facts, persisted shortcut meanings remain app-owned, and retired holds cannot forward later repeats into a new owner
   - the Wattle adapter resolves a modifier transition against ordered mask facts or an explicit no-change sync fence; known physical-side counts remain distinct from aggregate modifiers. Provider edit batches require the current exact field, never a raw serial or a fabricated terminal deletion.
   - ordered Window keyboard retirement ends old shared routes before a new map or focus occurrence. Independent modifier components and inherited-key count inform synthetic release; never infer arbitrary depressed-key causes or generate inherited physical presses.

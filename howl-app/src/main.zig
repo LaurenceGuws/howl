@@ -9,6 +9,8 @@ const options = @import("app_options");
 const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const compute = !@import("builtin").is_test and options.compute;
+const Direct = if (compute) @import("direct_present.zig") else void;
+const direct_poll_capacity = if (compute) Direct.capacity else 0;
 const gpu = if (compute) @import("wattle_render_vulkan_frame") else struct {};
 const Renderer = if (compute) gpu.Renderer else render.Renderer;
 const DrawingCanvas = if (compute) gpu.Canvas else render.Canvas;
@@ -2097,12 +2099,12 @@ pub const App = struct {
         if (comptime compute) return !self.window.closed and self.window.logical != null and self.window.callback == null;
         return self.window.canDraw();
     }
-    fn deadline(self: *const App) u64 {
+    fn deadline(self: *const App, buffer_blocked: bool) u64 {
         var due = self.display.repeatDeadline() orelse std.math.maxInt(u64);
         if (self.display.activationDeadline()) |d| due = @min(due, d);
         // A dirty surface already requests the next available draw.
         // Do not spin on an expired paint clock behind a frame callback.
-        if (!self.window.dirty or self.canPaint()) {
+        if (!self.window.dirty or (self.canPaint() and !buffer_blocked)) {
             if (self.cursor_deadline) |d| due = @min(due, d * ms);
             if (self.notice_len != 0) due = @min(due, self.notice_until * ms);
             if (self.toast_done_until != 0) due = @min(due, self.toast_done_until * ms);
@@ -2136,13 +2138,14 @@ pub const App = struct {
 };
 
 // Select one renderer and one presentation role for the process lifetime.
-// Wattle owns the Vulkan device, swapchain and exact foreign surface pin.
+// Wattle owns the Vulkan device and Wayland surface; the app joins
+// their exact export and release receipts.
 const Presentation = struct {
     renderer: *Renderer,
-    lease: if (compute) W.Surface.WsiLease else void = if (compute) undefined else {},
+    direct: Direct = if (compute) .{} else {},
 
     fn extent(surface: *W.Surface) !render.Extent {
-        const dimensions = (try surface.wsiLayout()).extent;
+        const dimensions = (try surface.dmabufLayout()).extent;
         if (dimensions.width > 4096 or dimensions.height > 4096) return error.InvalidExtent;
         return .{ .width = dimensions.width, .height = dimensions.height };
     }
@@ -2154,64 +2157,34 @@ const Presentation = struct {
             .max_total_texture_bytes = 256 * 1024 * 1024,
         } }) };
         const size = try extent(surface);
-        const lease = try surface.acquireWsi();
-        errdefer surface.releaseWsi(lease) catch |failure| std.debug.panic("WSI pin retirement: {t}", .{failure});
-        const turn = try surface.beginWsiTurn(lease);
-        const constructed = Renderer.init(allocator, .{
-            .extent = size,
-            .max_targets = 2,
-            .sample_targets = true,
-            .max_textures = 510,
-            // Two descriptors are reserved for the window and optional
-            // active pane target. A texture is one image, not the entire retained VT inventory.
-            // Canonical images are bounded at 16 MiB; the admitted terminal
-            // and UI atlases are smaller. Keep the aggregate device budget.
-            .max_texture_bytes = VT.maximum_image_bytes,
-            .max_commands = 65536,
-            .mapping_coordinates = 2 * 1024 * 1024,
-            .max_allocation_bytes = 256 * 1024 * 1024,
-            .cold_upload_bytes = 4 * 1024 * 1024,
-            .overlap_upload_bytes = canvas.background_upload_bytes,
-            .rounded_geometry = true,
-            .composite = true,
-            .compute_tiles = true,
-            .wayland = .{
-                // zig-audit: acknowledge ptr_cast
-                // reason: Exact pinned wl_display ABI object.
-                .display = @ptrCast(lease.handles.display),
-                // zig-audit: acknowledge ptr_cast
-                // reason: Exact pinned wl_surface ABI object.
-                .surface = @ptrCast(lease.handles.surface),
-                .limits = .{ .max_images = 4, .max_live_payload_bytes = 256 * 1024 * 1024 },
-            },
-        });
-        const progress = surface.endWsiTurn(lease, turn);
-        const renderer = try constructed;
-        errdefer retireGpu(surface, lease, renderer);
-        switch (try progress) {
-            .idle, .transferred, .blocked, .interrupted => {},
-        }
-        return .{ .renderer = renderer, .lease = lease };
+        const device = try surface.display.dmabufNode();
+        return .{
+            .renderer = try Renderer.init(allocator, .{
+                .extent = size,
+                .max_targets = 2,
+                .sample_targets = true,
+                .max_textures = 510,
+                // Two descriptors are reserved for the window and optional
+                // active pane target. A texture is one image, not the entire retained VT inventory.
+                // Canonical images are bounded at 16 MiB; the admitted terminal
+                // and UI atlases are smaller. Keep the aggregate device budget.
+                .max_texture_bytes = VT.maximum_image_bytes,
+                .max_commands = 65536,
+                .mapping_coordinates = 2 * 1024 * 1024,
+                .max_allocation_bytes = 256 * 1024 * 1024,
+                .cold_upload_bytes = 4 * 1024 * 1024,
+                .overlap_upload_bytes = canvas.background_upload_bytes,
+                .rounded_geometry = true,
+                .composite = true,
+                .compute_tiles = true,
+                .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = Direct.capacity },
+            }),
+        };
     }
 
-    fn retireGpu(surface: *W.Surface, lease: W.Surface.WsiLease, renderer: *Renderer) void {
-        const turn = surface.beginWsiRetirement(lease) catch |failure| std.debug.panic("WSI retirement admission: {t}", .{failure});
-        // Never unpin live foreign resources after a failed GPU retirement.
-        renderer.deinit() catch |failure| std.debug.panic("GPU retirement: {t}", .{failure});
-        if (surface.endWsiTurn(lease, turn)) |progress| {
-            switch (progress) {
-                .idle, .transferred, .blocked, .interrupted => {},
-            }
-        } else |failure| switch (failure) {
-            error.ConnectionFailed, error.LibwaylandError => std.log.warn("WSI retirement transport: {t}", .{failure}),
-            else => std.debug.panic("WSI retirement: {t}", .{failure}),
-        }
-    }
-
-    fn deinit(self: Presentation, surface: *W.Surface) void {
+    fn deinit(self: *Presentation, surface: *W.Surface) void {
         if (comptime compute) {
-            retireGpu(surface, self.lease, self.renderer);
-            surface.releaseWsi(self.lease) catch |failure| std.debug.panic("WSI pin retirement: {t}", .{failure});
+            self.direct.deinit(surface, self.renderer) catch |failure| std.debug.panic("direct presentation retirement: {t}", .{failure});
         } else self.renderer.deinit();
     }
 
@@ -2228,26 +2201,11 @@ const Presentation = struct {
         try drawing.end();
     }
 
-    // Preserve one prepared callback and foreign turn across a bounded
-    // retry. An already-enqueued present is recovered, never resubmitted.
-    // Only explicitly known Vulkan failures enter the recovery lane.
-    fn presentCompleted(self: Presentation) !gpu.PresentOutcome {
-        return self.renderer.presentWsi() catch |failure| switch (failure) {
-            error.SwapchainOutOfDate, error.GpuTimeout, error.HostMemoryExhausted, error.DeviceMemoryExhausted => blk: {
-                std.log.warn("WSI recover: {t}", .{failure});
-                if (try self.renderer.recoverWsi()) |receipt| break :blk receipt;
-                break :blk try self.renderer.presentWsi();
-            },
-            else => return failure,
-        };
-    }
-
-    fn draw(self: Presentation, app: *App) !void {
+    fn draw(self: *Presentation, app: *App, direct_slot: ?usize) !void {
         if (comptime !compute) {
             if (try app.window.draw(app, App.paint) == .presented) app.presented();
             return;
         }
-        const size = try extent(app.window);
         const retained_pane = app.retentionPane();
         try app.retainOnly(retained_pane);
         if (retained_pane) |pane| try pane.canvas.prepareRetention();
@@ -2271,47 +2229,28 @@ const Presentation = struct {
             },
             else => return failure,
         };
-        // Only a completed image may acquire the Window frame token.
-        // Exact recoverable refusals retry inside this same foreign turn;
-        // other failures are terminal and teardown retains the pin.
-        const frame = try app.window.prepareWsi(self.lease, .{ .width = size.width, .height = size.height });
-        const turn = try app.window.beginWsiTurn(self.lease);
-        const outcome = self.presentCompleted();
-        const progress = app.window.endWsiTurn(self.lease, turn);
-        switch (try progress) {
-            .idle, .transferred, .blocked, .interrupted => {},
-        }
-        switch (try outcome) {
-            .accepted => |receipt| if (!std.meta.eql(receipt.extent, size)) return error.PresentationExtent,
-            .rejected => |receipt| {
-                std.log.err("WSI present rejected: {t}", .{receipt.reason});
-                return error.PresentationRejected;
-            },
-        }
-        try app.window.presentedWsi(self.lease, frame);
+        try self.direct.present(direct_slot orelse return error.PresentationSlot, app.window, self.renderer);
         app.presented();
     }
 };
 
 const Wake = enum { transport, worker, timer, interrupted };
 // One exact connection interest plus the worker eventfd and live pipe jobs.
-fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard, primary: ?*selection_clipboard.Primary) !Wake {
+fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard, primary: ?*selection_clipboard.Primary, extra: []const linux.pollfd) !Wake {
     if (try display.conn.dispatchPending() != 0) return .transport;
     switch (try display.flushSome()) {
         .idle, .transferred, .blocked, .interrupted => {},
     }
-    var interest = display.interest() catch |failure| switch (failure) {
-        error.PendingEvents => return .transport,
-        else => return failure,
-    };
+    var interest = try display.interest();
     var admitted = true;
     defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
-    var fds: [2 + 2 * selection_clipboard.interest_count]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    var fds: [2 + 2 * selection_clipboard.interest_count + direct_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = interest.poll;
     fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
     var due = deadline;
     if (clipboard) |value| try value.interests(fds[2..][0..selection_clipboard.interest_count], &due);
     if (primary) |value| try value.interests(fds[2 + selection_clipboard.interest_count ..][0..selection_clipboard.interest_count], &due);
+    @memcpy(fds[2 + 2 * selection_clipboard.interest_count ..][0..extra.len], extra);
     var result = try api.wait.until(&fds, due);
     if (result == .timeout) result = try api.wait.readyNow(&fds);
     switch (result) {
@@ -2371,25 +2310,40 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     // zig-audit: acknowledge catch_unreachable
     // reason: Display retirement releases the only connection in the domain.
     defer domain.deinit() catch unreachable;
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = 2, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
+    const render_node: [:0]const u8 = if (comptime compute)
+        try Direct.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE"))
+    else
+        "";
+    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) Direct.capacity else 2, .dmabuf = if (compute) .{ .render_node = render_node, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
     defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
     const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
     while (!display.ready()) {
-        if (try waitFor(display, fd, startup_deadline, null, null) == .timer) return error.DisplayTimeout;
+        if (try waitFor(display, fd, startup_deadline, null, null, &.{}) == .timer) return error.DisplayTimeout;
     }
-    const create = if (compute) W.Surface.createWsi else W.Surface.create;
+    const create = if (compute) W.Surface.createDmaBuf else W.Surface.create;
     const surface = try create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
-    defer surface.destroy() catch |failure| std.log.err("retire surface: {s}", .{@errorName(failure)});
+    var presentation: ?Presentation = null;
+    defer {
+        if (presentation) |*owner| {
+            owner.deinit(surface);
+        } else if (comptime compute) {
+            // Configure refusal or renderer failure precedes every import.
+            if (display.conn.failure() != null)
+                display.terminateDmaBuf() catch |failure| std.log.err("retire direct connection: {t}", .{failure});
+            surface.retireDmaBuf() catch |failure| std.log.err("retire empty direct role: {t}", .{failure});
+        }
+        surface.destroy() catch |failure| std.log.err("retire surface: {t}", .{failure});
+    }
     if (comptime compute) {
         const configure_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
         while (surface.logical == null and !surface.closed) {
-            if (try waitFor(display, fd, configure_deadline, null, null) == .timer) return error.ConfigureTimeout;
+            if (try waitFor(display, fd, configure_deadline, null, null, &.{}) == .timer) return error.ConfigureTimeout;
         }
         if (surface.closed) return 0;
     }
-    const presentation = try Presentation.open(surface);
-    defer presentation.deinit(surface);
-    const renderer = presentation.renderer;
+    presentation = try Presentation.open(surface);
+    const presenter = &presentation.?;
+    const renderer = presenter.renderer;
     var broker = clipboard_broker.Broker.initFocusedWrites(init.io);
     broker.payload_reads = true;
     defer broker.deinit();
@@ -2422,7 +2376,14 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try Gestures.selectionTick(&app);
-        const paint = app.canPaint() and surface.dirty;
+        var paint = app.canPaint() and surface.dirty;
+        var direct_slot: ?usize = null;
+        var buffer_blocked = false;
+        if (compute and paint) {
+            direct_slot = try presenter.direct.acquire(surface, renderer, try Presentation.extent(surface));
+            paint = direct_slot != null;
+            buffer_blocked = !paint;
+        }
         if (paint) {
             if (comptime compute) {
                 const size = try Presentation.extent(surface);
@@ -2437,9 +2398,11 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         }
         // Cursor requests need pointer focus, even while a frame is pending.
         if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
-        if (paint) try presentation.draw(&app);
+        if (paint) try presenter.draw(&app, direct_slot);
         try app.imeTurn();
-        const reason = try waitFor(display, fd, app.deadline(), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null);
+        var release_fds: [direct_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+        if (compute and buffer_blocked and try presenter.direct.interests(surface, &release_fds)) continue;
+        const reason = try waitFor(display, fd, app.deadline(buffer_blocked), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null, &release_fds);
         app.now = try api.wait.nowNs();
         observe_exit = reason == .worker;
         if (observe_exit or reason == .timer) surface.invalidate();

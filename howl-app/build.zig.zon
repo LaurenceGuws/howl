@@ -7,7 +7,7 @@
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
         .howl_pty = .{ .path = "../howl-pty" },
         .howl_vt = .{ .path = "../howl-vt" },
-        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#0d6945b7e992016ac577a6ff08c25cac9a01e0b2", .hash = "wattle-0.1.0-LJ0dhG1arwGoMqIW9F5kbHa6bkoihetNTRegPMOjyqty" },
+        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#dca1796092db6ef68ce3a279af9655b260c1dbff", .hash = "wattle-0.1.0-LJ0dhAcmugGOHt-jATXp6s3pr1KfjBk4fI2ZHGafRTix" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "install.sh", "test_install.py", "test_cli.py", "README.md", ".zig-audit.json" },
 }

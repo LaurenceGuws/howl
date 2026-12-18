@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     const headers = b.addWriteFiles();
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const ui = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof or gpu_window) .all else .cpu), .@"vulkan-wsi" = gpu_window, .@"text-bundled" = bundled });
+    const ui = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"ui"}), .@"text-line-layout" = false, .@"renderer-backends" = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof or gpu_window) .all else .cpu), .@"vulkan-dmabuf" = gpu_window, .@"text-bundled" = bundled });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
@@ -75,7 +75,7 @@ pub fn build(b: *std.Build) void {
     const input_run = b.addRunArtifact(input_tests);
     b.step("test:input", "Prove shared key routing and shortcut ownership without a GUI library").dependOn(&input_run.step);
     test_step.dependOn(&input_run.step);
-    const window = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"window"}), .@"window-backends" = .libwayland, .@"window-input" = true });
+    const window = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"window"}), .@"window-backends" = @as(enum { wattle }, .wattle), .@"window-dmabuf" = gpu_window, .@"window-input" = true });
     // Settings accepts 4095 committed bytes and the app preedit limit is
     // 1024. The exact same VT Unicode and low-level Text identities
     // compose the bounded visual presentation for every renderer.
@@ -91,7 +91,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(wattle_build.unicode_build.addBidiProof(b, bidi));
     test_step.dependOn(wattle_build.text_build.addLineProof(b, ui.path("wattle-text"), target, optimize, line, ui.module("wattle_text"), ui.module("wattle_text_test_fonts")));
     test_step.dependOn(wattle_build.text_build.addVisualProof(b, ui.path("wattle-text"), target, optimize, visual, ui.module("wattle_text_test_fonts")));
-    root.addImport("wattle_window", window.module("wattle_window_libwayland"));
+    root.addImport("wattle_window", window.module("wattle_window"));
     const platform = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{"platform"}) });
     root.addImport("wattle_platform", platform.module("wattle_platform"));
     root.addImport("wattle_render", ui.module("wattle_render"));
