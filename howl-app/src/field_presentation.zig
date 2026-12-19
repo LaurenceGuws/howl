@@ -3,7 +3,6 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
-const text = @import("wattle_text");
 const visual = @import("wattle_text_visual");
 const shared = @import("wattle_ui_editor");
 const compose = @import("wattle_ui_composition");
@@ -42,16 +41,8 @@ pub const Preedit = struct {
     }
 };
 
-/// Explicit layout refusal may paint a diagnostic; infrastructure errors
-/// are not hidden by switching to a different renderer or text engine.
-// zig-audit: acknowledge anyerror
-// reason: Classifies the complete presentation error union without swallowing infrastructure failures.
-pub fn isPresentationRefusal(failure: anyerror) bool {
-    return switch (failure) {
-        error.LineLimit, error.DisplayLimit, error.MissingGlyph, error.UnsupportedFormatting, error.UnknownScript, error.ConflictingScripts, error.AmbiguousScript, error.UnattachedControl, error.SplitGraphemeLevel, error.NonContiguousItem, error.BracketLimit, error.SubstitutionBoundary, error.UnsupportedGeometry, error.UnavailableCaret, error.UnavailableBoundary, error.InsufficientGlyphs, error.InsufficientRuns, error.InsufficientCarets, error.InsufficientStops => true,
-        else => false,
-    };
-}
+/// Preserve Howl's explicit diagnostics for field-layout refusals.
+pub const isPresentationRefusal = ui.field_line.isLayoutRefusal;
 
 /// Display offsets and one exact retained visual caret.
 pub const Content = struct {
@@ -74,68 +65,21 @@ fn rgb(c: Color) render.Rgb {
 /// serially; all borrows retire before the selected painter changes.
 pub const Workspace = struct {
     allocator: std.mem.Allocator,
-    bytes: [max_field_bytes]u8 = undefined,
-    glyphs: [visual.max_glyphs]text.Glyph = undefined,
-    runs: [visual.max_runs]visual.Run = undefined,
-    stops: [visual.max_stops]visual.Stop = undefined,
-    boundaries: [visual.max_boundaries]visual.Boundary = undefined,
-    storage: visual.Storage = undefined,
-    scratch: visual.Scratch = .{},
+    line: ui.field_line.Cache(max_field_bytes) = undefined,
     composed: [max_field_bytes]u8 = undefined,
-    substituted: [max_field_bytes]u8 = undefined,
-    edges: [visual.max_boundaries]ui.display.Edge = undefined,
-    cache_source: [max_field_bytes]u8 = undefined,
-    cache_len: usize = 0,
-    projection: ?ui.display.Projection = null,
-    value: ?visual.Line = null,
 
     /// Allocate only when a real field is needed; no font or renderer owner.
     pub fn create(allocator: std.mem.Allocator) !*Workspace {
         const self = try allocator.create(Workspace);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator };
-        self.storage = try visual.Storage.init(&self.bytes, &self.glyphs, &self.runs, &self.stops, &self.boundaries);
+        try self.line.init();
         return self;
     }
 
     /// Retire caller retention before the borrowed painter is destroyed.
     pub fn destroy(self: *Workspace) void {
         self.allocator.destroy(self);
-    }
-
-    /// Prepare the exact display value, preserving a source/display map
-    /// for missing graphemes. Unsupported controls remain explicit errors.
-    // zig-audit: acknowledge anytype
-    // reason: The compile-time selected painter owns its exact renderer and canvas.
-    pub fn prepare(self: *Workspace, painter: anytype, source: []const u8) !visual.Line {
-        const options: visual.Options = .{ .missing_carets = .interpolate };
-        if (self.value) |prior| {
-            if (std.mem.eql(u8, source, self.cache_source[0..self.cache_len])) {
-                if (try painter.matchesVisual(prior, if (self.projection) |p| p.bytes else source, options)) return prior;
-            }
-        }
-        self.value = null;
-        self.projection = null;
-        if (source.len > self.cache_source.len) return error.LineLimit;
-        const value = painter.prepareVisual(&self.storage, &self.scratch, source, options) catch |failure| switch (failure) {
-            error.MissingGlyph => blk: {
-                const p = try painter.projectMissing(source, &self.substituted, &self.edges);
-                self.projection = p;
-                break :blk try painter.prepareVisual(&self.storage, &self.scratch, p.bytes, options);
-            },
-            else => return failure,
-        };
-        if (!try value.complete()) return error.UnavailableCaret;
-        @memcpy(self.cache_source[0..source.len], source);
-        self.cache_len = source.len;
-        self.value = value;
-        return value;
-    }
-
-    fn offset(self: *const Workspace, source: usize) !u32 {
-        if (source > self.cache_len) return error.InvalidRange;
-        if (self.projection) |p| return p.displayOffset(@intCast(source));
-        return @intCast(source);
     }
 
     /// Compose at exact scalar offsets. Presentation-only grapheme rounding
@@ -148,28 +92,28 @@ pub const Workspace = struct {
             if (p.len != 0) {
                 const cursor: ?shared.Range = if (p.cursor) |range| .{ .start = @min(range[0], range[1]), .end = @max(range[0], range[1]) } else null;
                 const projected = try compose.project(source, edit.editor, .{ .bytes = p.bytes[0..p.len], .cursor = cursor }, &self.composed);
-                const line = try self.prepare(painter, projected.bytes);
+                const line = try self.line.prepare(painter, projected.bytes);
                 const at = if (projected.cursor) |range| if (p.cursor.?[1] < p.cursor.?[0]) range.start else range.end else projected.highlight.end;
                 return .{
                     .line = line,
-                    .caret = try line.caret(try self.offset(at), .downstream),
-                    .selection = if (projected.cursor) |range| if (range.start != range.end) .{ try self.offset(range.start), try self.offset(range.end) } else null else null,
-                    .underline = .{ try self.offset(projected.highlight.start), try self.offset(projected.highlight.end) },
+                    .caret = try line.caret(try self.line.displayOffset(at), .downstream),
+                    .selection = if (projected.cursor) |range| if (range.start != range.end) .{ try self.line.displayOffset(range.start), try self.line.displayOffset(range.end) } else null else null,
+                    .underline = .{ try self.line.displayOffset(projected.highlight.start), try self.line.displayOffset(projected.highlight.end) },
                     .show_caret = projected.cursor != null,
                 };
             }
         }
-        const line = try self.prepare(painter, source);
+        const line = try self.line.prepare(painter, source);
         const at = if (selected) |range|
             try roundedBoundary(source, edit.editor.cursor, if (edit.editor.cursor == range.start) .previous else .next)
         else
             try roundedBoundary(source, edit.editor.cursor, .next);
         return .{
             .line = line,
-            .caret = try line.caret(try self.offset(at), if (edit.affinity == .upstream) .upstream else .downstream),
+            .caret = try line.caret(try self.line.displayOffset(at), if (edit.affinity == .upstream) .upstream else .downstream),
             .selection = if (selected) |range| .{
-                try self.offset(try roundedBoundary(source, range.start, .previous)),
-                try self.offset(try roundedBoundary(source, range.end, .next)),
+                try self.line.displayOffset(try roundedBoundary(source, range.start, .previous)),
+                try self.line.displayOffset(try roundedBoundary(source, range.end, .next)),
             } else null,
         };
     }
@@ -179,11 +123,10 @@ pub const Workspace = struct {
     // zig-audit: acknowledge anytype
     // reason: The compile-time selected painter owns its exact renderer and canvas.
     pub fn hit(self: *Workspace, painter: anytype, source: []const u8, physical_x: f32) !visual.Stop {
-        if (!std.math.isFinite(physical_x)) return error.InvalidGeometry;
-        const line = try self.prepare(painter, source);
-        var point = try line.hitTest(@intFromFloat(std.math.clamp(@as(f64, physical_x) * 64, -2147483648, 2147483647)));
-        if (self.projection) |p| point.byte = try p.sourceOffset(point.byte);
-        return point;
+        // zig-audit: acknowledge discard
+        // reason: The checked current line stays in the shared cache for hit testing.
+        _ = try self.line.prepare(painter, source);
+        return self.line.hit(physical_x);
     }
 
     /// Draw one clipped physical field using the selected painter's
@@ -201,11 +144,7 @@ pub const Workspace = struct {
         const caret_x = painter.logicalPosition(value.caret.x);
         const caret_width = @min(width, @max(1, scale));
         const available = @max(0, width - caret_width);
-        const maximum = @max(0, advance - available);
-        var next = std.math.clamp(edit.scroll * scale, 0, maximum);
-        if (caret_x < next) next = caret_x;
-        if (caret_x > next + available) next = caret_x - available;
-        next = std.math.clamp(next, 0, maximum);
+        const next = ui.field_line.reveal(advance, caret_x, available, edit.scroll * scale);
         const origin = -next;
         const y = @min(height - 1, @round(3 * scale));
         const caret_height = @min(height - y, @max(1, @round(18 * scale)));
@@ -293,7 +232,7 @@ test "actual retained field handles joined composition, hidden caret and source 
         }
     }
     try std.testing.expectEqual(@as(usize, 1), edit.editor.cursor);
-    const mapped = try w.prepare(painter, "a漢e\xcc\x81");
+    const mapped = try w.line.prepare(painter, "a漢e\xcc\x81");
     const pos = painter.logicalPosition((try mapped.caret(2, .downstream)).x);
     try std.testing.expectEqual(@as(u32, 4), (try w.hit(painter, "a漢e\xcc\x81", pos)).byte);
 }
@@ -328,6 +267,6 @@ test "actual painter admits full 5119 byte composed settings field without trunc
     try std.testing.expectEqual(@as(f64, 328), anchor.x);
     try std.testing.expect(edit.scroll > 1000);
     try std.testing.expectEqual(@as(usize, source.len), edit.editor.cursor);
-    const changed = try w.prepare(painter, &source);
+    const changed = try w.line.prepare(painter, &source);
     try std.testing.expectEqual(@as(usize, 4096), (try changed.logicalBoundaries()).len);
 }
