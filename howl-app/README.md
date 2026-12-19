@@ -707,16 +707,16 @@ launch the app, or alter other terminals. It replaces only:
 
 - `~/.local/bin/howl-app`
 - `$XDG_DATA_HOME/applications/io.github.laurenceguws.howl.desktop`
-- `$XDG_DATA_HOME/icons/hicolor/{32x32,512x512}/apps/io.github.laurenceguws.howl.png`
+- `$XDG_DATA_HOME/icons/hicolor/512x512/apps/io.github.laurenceguws.howl.png`
 
 XDG_DATA_HOME defaults to `~/.local/share`. The launcher records absolute paths,
-so the graphical session does not need `~/.local/bin` on PATH. The launcher resolves the Howl icon by theme name. The 32px desktop mark is
-a separate asset; the original 512px artwork remains available. Reopen your application picker and select **Howl**.
+so the graphical session does not need `~/.local/bin` on PATH. It uses the packaged
+512px Howl icon. Reopen your application picker and select **Howl**.
 
 Each file is replaced by rename; running terminals keep their executable.
 This is not a transactional multi-file upgrade or rollback manager. Keep your
 previous built binary if you need to reinstall it. To uninstall, remove the
-four installed files above. Relocating the installed files requires rerunning
+three installed files above. Relocating the installed files requires rerunning
 the installer.
 
 Installation paths must be absolute and cannot contain line breaks or percent signs
