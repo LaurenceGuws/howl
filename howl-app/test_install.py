@@ -28,6 +28,10 @@ with tempfile.TemporaryDirectory(prefix="howl-install-", dir=sys.argv[1]) as dir
 
     run(str(installer), str(binary))
     desktop = data / "applications/io.github.laurenceguws.howl.desktop"
+    assert "Icon=io.github.laurenceguws.howl" in desktop.read_text().splitlines()
+    for size, asset in ((32, "howl-32.png"), (512, "howl.png")):
+        icon = data / f"icons/hicolor/{size}x{size}/apps/io.github.laurenceguws.howl.png"
+        assert icon.read_bytes() == (installer.parent / "assets" / asset).read_bytes()
     run("desktop-file-validate", str(desktop))
     run("gio", "launch", str(desktop))
     for _ in range(40):
@@ -48,6 +52,13 @@ with tempfile.TemporaryDirectory(prefix="howl-install-", dir=sys.argv[1]) as dir
     assert installed.read_bytes() == previous
     assert desktop.read_bytes() == before
     assert not list(installed.parent.glob("howl-app.new.*"))
+    small = data / "icons/hicolor/32x32/apps/io.github.laurenceguws.howl.png"
+    small.unlink()
+    small.symlink_to(binary)
+    run(str(installer), str(binary), success=False)
+    assert small.is_symlink() and installed.read_bytes() == previous
+    assert desktop.read_bytes() == before
+
     target = home / ".local/bin/howl-app"
     target.unlink()
     target.symlink_to(binary)

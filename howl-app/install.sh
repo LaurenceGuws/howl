@@ -5,8 +5,8 @@ set -eu
 usage() {
     printf '%s\n' 'Usage: ./install.sh [BUILT_BINARY]' \
         'Default binary: ./zig-out/bin/howl-app (relative to this script)' \
-        'Installs ~/.local/bin/howl-app and the XDG user icon/desktop entry.' \
-        'Replaces those three files only. Does not build or install dependencies.'
+        'Installs ~/.local/bin/howl-app and the XDG user icons and desktop entry.' \
+        'Replaces those four files only. Does not build or install dependencies.'
 }
 case "${1-}" in -h|--help) usage; exit 0 ;; esac
 [ "$#" -le 1 ] || { usage >&2; exit 2; }
@@ -16,7 +16,8 @@ binary=${1:-"$root/zig-out/bin/howl-app"}
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 bin="$HOME/.local/bin"
 id=io.github.laurenceguws.howl
-icon="$data/icons/hicolor/512x512/apps/$id.png"
+icon_large="$data/icons/hicolor/512x512/apps/$id.png"
+icon_small="$data/icons/hicolor/32x32/apps/$id.png"
 desktop="$data/applications/$id.desktop"
 
 # XDG paths must be absolute; line breaks cannot be represented by this installer.
@@ -27,9 +28,10 @@ for path in "$HOME" "$data"; do
 '*|*"$(printf '\r')"*) echo 'Paths cannot contain line breaks.' >&2; exit 1 ;; esac
 done
 [ -f "$binary" ] && [ -x "$binary" ] || { echo "Built executable not found: $binary" >&2; exit 1; }
-[ -r "$root/assets/$id.desktop.in" ] && [ -r "$root/assets/howl.png" ] ||
+[ -r "$root/assets/$id.desktop.in" ] && [ -r "$root/assets/howl.png" ] &&
+    [ -r "$root/assets/howl-32.png" ] ||
     { echo 'Installer assets missing.' >&2; exit 1; }
-for path in "$bin/howl-app" "$icon" "$desktop"; do
+for path in "$bin/howl-app" "$icon_large" "$icon_small" "$desktop"; do
     [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } ||
         { echo "Refusing non-regular destination: $path" >&2; exit 1; }
 done
@@ -51,10 +53,9 @@ exec_string() {
 }
 replacement() { printf '%s' "$1" | sed 's/[\\&|]/\\&/g'; }
 exec_value=$(replacement "\"$(exec_string "$bin/howl-app")\"")
-icon_value=$(replacement "$(desktop_string "$icon")")
 home_value=$(replacement "$(desktop_string "$HOME")")
 
-mkdir -p "$bin" "$(dirname "$icon")" "$(dirname "$desktop")"
+mkdir -p "$bin" "$(dirname "$icon_large")" "$(dirname "$icon_small")" "$(dirname "$desktop")"
 pending=
 trap '[ -z "$pending" ] || rm -f -- "$pending"' 0
 trap 'exit 130' INT
@@ -71,9 +72,10 @@ publish() {
 }
 publish "$binary" "$bin/howl-app" 755
 verify_version "$bin/howl-app"
-publish "$root/assets/howl.png" "$icon" 644
+publish "$root/assets/howl.png" "$icon_large" 644
+publish "$root/assets/howl-32.png" "$icon_small" 644
 pending=$(mktemp "$(dirname "$desktop")/.howl-new.XXXXXX.desktop")
-sed -e "s|@EXEC@|$exec_value|g" -e "s|@ICON@|$icon_value|g" \
+sed -e "s|@EXEC@|$exec_value|g" \
     -e "s|@HOME@|$home_value|g" "$root/assets/$id.desktop.in" > "$pending"
 chmod 644 "$pending"
 if command -v desktop-file-validate >/dev/null 2>&1; then
