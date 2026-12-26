@@ -18,21 +18,6 @@ pub const ColsMax: u16 = 220;
 const BurstCount = u32;
 const ScenarioOpCount = u32;
 
-const OpKind = enum {
-    write_burst,
-    resize,
-    zoom_jitter,
-};
-
-/// Copied workload and final-content evidence from a scenario.
-pub const RunSummary = struct {
-    structural_hash: u64,
-    logical_hash: u64,
-    history_count: u32,
-    rows: u16,
-    cols: u16,
-};
-
 /// One bounded generated screen/history operation.
 pub const ChurnStep = union(enum) {
     resize: struct { rows: u16, cols: u16 },
@@ -66,34 +51,6 @@ pub const InvariantError = error{
     RowBelowMinimum,
     ColBelowMinimum,
 };
-
-/// Runs a bounded seeded scrollback scenario and returns copied evidence.
-pub fn runScenario(allocator: std.mem.Allocator, seed: u64, op_count: ScenarioOpCount) !RunSummary {
-    var prng = std.Random.DefaultPrng.init(seed);
-    const rand = prng.random();
-
-    var vt = try Terminal.initWithHistory(allocator, 24, 80, 4096);
-    defer vt.deinit();
-
-    var i: ScenarioOpCount = 0;
-    while (i < op_count) : (i += 1) {
-        const op = pickOp(rand);
-        switch (op) {
-            .write_burst => try applyWriteBurst(&vt, rand),
-            .resize => try applyResize(&vt, rand),
-            .zoom_jitter => try applyZoomJitter(&vt, rand),
-        }
-        try ensureCoreInvariants(&vt);
-    }
-
-    return .{
-        .structural_hash = hashStructural(&vt),
-        .logical_hash = hashLogicalContent(&vt),
-        .history_count = vt.semanticView(0).history_count,
-        .rows = vt.semanticView(0).rows,
-        .cols = vt.semanticView(0).cols,
-    };
-}
 
 /// Proves canonical content survives bounded seeded geometry/history churn.
 pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options: PreservationOptions) !void {
@@ -177,13 +134,6 @@ pub fn defaultPreservationOptions(events_max: ?ScenarioOpCount) PreservationOpti
     return options;
 }
 
-fn pickOp(rand: std.Random) OpKind {
-    const roll = rand.uintLessThan(u8, 100);
-    if (roll < 45) return .write_burst;
-    if (roll < 80) return .resize;
-    return .zoom_jitter;
-}
-
 fn applyWriteBurst(vt: *Terminal, rand: std.Random) !void {
     const lines = rand.uintLessThan(u8, 8) + 1;
     var line_idx: u8 = 0;
@@ -205,33 +155,11 @@ fn feedChecked(vt: *Terminal, bytes: []const u8) !void {
     std.debug.assert(!summary.historyLost() or summary.stateChanged());
 }
 
-fn applyResize(vt: *Terminal, rand: std.Random) !void {
-    const rows = RowsMin + rand.uintLessThan(u16, RowsMax - RowsMin + 1);
-    const cols = ColsMin + rand.uintLessThan(u16, ColsMax - ColsMin + 1);
-    try vt.resize(rows, cols);
-}
-
 fn applyResizeStep(vt: *Terminal, rand: std.Random) !ChurnStep {
     const rows = RowsMin + rand.uintLessThan(u16, RowsMax - RowsMin + 1);
     const cols = ColsMin + rand.uintLessThan(u16, ColsMax - ColsMin + 1);
     try vt.resize(rows, cols);
     return .{ .resize = .{ .rows = rows, .cols = cols } };
-}
-
-fn applyZoomJitter(vt: *Terminal, rand: std.Random) !void {
-    const view = vt.semanticView(0);
-    const cur_rows = view.rows;
-    const cur_cols = view.cols;
-    const steps = rand.uintLessThan(u8, 5) + 2;
-    var i: u8 = 0;
-    while (i < steps) : (i += 1) {
-        const delta_rows: i16 = @as(i16, @intCast(rand.uintLessThan(u8, 7))) - 3;
-        const delta_cols: i16 = @as(i16, @intCast(rand.uintLessThan(u8, 19))) - 9;
-        const next_rows = clampDimI16(cur_rows, delta_rows, RowsMin, RowsMax);
-        const next_cols = clampDimI16(cur_cols, delta_cols, ColsMin, ColsMax);
-        try vt.resize(next_rows, next_cols);
-    }
-    try vt.resize(cur_rows, cur_cols);
 }
 
 fn applyZoomJitterStep(vt: *Terminal, rand: std.Random) !ChurnStep {
@@ -269,55 +197,6 @@ fn ensureCoreInvariants(vt: *const Terminal) InvariantError!void {
     const view = vt.semanticView(0);
     if (view.rows < RowsMin) return error.RowBelowMinimum;
     if (view.cols < ColsMin) return error.ColBelowMinimum;
-}
-
-fn hashStructural(vt: *const Terminal) u64 {
-    var h = std.hash.Wyhash.init(0);
-    const view = vt.semanticView(0);
-    h.update(std.mem.asBytes(&view.rows));
-    h.update(std.mem.asBytes(&view.cols));
-    const history_count = view.history_count;
-    h.update(std.mem.asBytes(&history_count));
-    return h.final();
-}
-
-fn hashLogicalContent(vt: *const Terminal) u64 {
-    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
-    const view = vt.semanticView(0);
-    const history = view.history_count;
-
-    var hr: u32 = 0;
-    while (hr < history) : (hr += 1) {
-        const history_view = vt.semanticView(hr + 1);
-        var col: u16 = 0;
-        while (col < history_view.cols) : (col += 1) {
-            const cp = history_view.cellAt(0, col);
-            h.update(std.mem.asBytes(&cp));
-        }
-    }
-
-    var row: u16 = 0;
-    while (row < view.rows) : (row += 1) {
-        var col: u16 = 0;
-        const len = visibleContentLen(&view, row, view.cols);
-        while (col < len) : (col += 1) {
-            const cp = view.cellAt(row, col);
-            h.update(std.mem.asBytes(&cp));
-        }
-    }
-
-    return h.final();
-}
-
-fn visibleContentLen(s: *const Terminal.SemanticView, row: u16, cols: u16) u16 {
-    var col = cols;
-    while (col > 0) {
-        const idx = col - 1;
-        if (s.cellAt(row, idx) != 0) return col;
-        col -= 1;
-    }
-    if (s.rowWrapped(row) and cols > 0) return cols;
-    return 0;
 }
 
 fn canonicalLogicalHash(allocator: std.mem.Allocator, vt: *const Terminal) !u64 {
