@@ -63,14 +63,14 @@ pub fn build(b: *std.Build) void {
     output_proof.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     output_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = true, .use_lld = false });
-    // Input imports the terminal worker. Keep one complete no-window proof.
+    // Compile the independent no-window proof in check; run it on explicit
+    // request. The application test root already runs these same test bodies.
     const input_proof = b.createModule(.{ .root_source_file = b.path("src/input.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
         input_proof.addImport(name, root.import_table.get(name).?);
     const input_tests = b.addTest(.{ .name = "howl-input", .root_module = input_proof, .use_llvm = true, .use_lld = false });
     const input_run = b.addRunArtifact(input_tests);
     b.step("test:input", "Prove terminal worker and shared input ownership without a GUI library").dependOn(&input_run.step);
-    test_step.dependOn(&input_run.step);
     const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle }, .wattle), .dmabuf = gpu_window, .input = true });
     // Settings accepts 4095 committed bytes and the app preedit limit is
     // 1024. The exact same VT Unicode and low-level Text identities
