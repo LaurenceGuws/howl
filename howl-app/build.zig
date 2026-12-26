@@ -63,21 +63,13 @@ pub fn build(b: *std.Build) void {
     output_proof.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     output_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
     const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = true, .use_lld = false });
-    const worker_proof = b.createModule(.{ .root_source_file = b.path("src/terminal.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
-        worker_proof.addImport(name, root.import_table.get(name).?);
-    const worker_tests = b.addTest(.{ .name = "howl-worker", .root_module = worker_proof, .use_llvm = true, .use_lld = false });
-    const worker_run = b.addRunArtifact(worker_tests);
-    b.step("test:worker", "Prove the exact terminal worker without a GUI library").dependOn(&worker_run.step);
-    test_step.dependOn(&worker_run.step);
-    // The exact common keyboard and shortcut owner requires no
-    // desktop binding. Its transitive worker proofs use the same modules.
+    // Input imports the terminal worker. Keep one complete no-window proof.
     const input_proof = b.createModule(.{ .root_source_file = b.path("src/input.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
         input_proof.addImport(name, root.import_table.get(name).?);
     const input_tests = b.addTest(.{ .name = "howl-input", .root_module = input_proof, .use_llvm = true, .use_lld = false });
     const input_run = b.addRunArtifact(input_tests);
-    b.step("test:input", "Prove shared key routing and shortcut ownership without a GUI library").dependOn(&input_run.step);
+    b.step("test:input", "Prove terminal worker and shared input ownership without a GUI library").dependOn(&input_run.step);
     test_step.dependOn(&input_run.step);
     const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle }, .wattle), .dmabuf = gpu_window, .input = true });
     // Settings accepts 4095 committed bytes and the app preedit limit is
@@ -131,7 +123,7 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .name = "howl-app", .root_module = root, .use_llvm = true, .use_lld = false });
     const check = b.step("check", "Compile the application and its proofs");
-    inline for (.{ app, tests, output_tests, worker_tests, input_tests }) |artifact| check.dependOn(&artifact.step);
+    inline for (.{ app, tests, output_tests, input_tests }) |artifact| check.dependOn(&artifact.step);
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));
