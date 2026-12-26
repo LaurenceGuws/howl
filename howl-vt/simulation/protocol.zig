@@ -254,10 +254,17 @@ pub fn runDeterminism(gpa: std.mem.Allocator, seed: u64, options: DeterminismOpt
     while (case_index < options.iterations) : (case_index += 1) {
         var bytes = std.ArrayList(u8).empty;
         defer bytes.deinit(gpa);
+        var phase: enum { build, parser, terminal } = .build;
+        errdefer std.debug.print(
+            "protocol simulation failed seed={d} phase={t} case={d} bytes={d} options={any}\nreplay: zig build sim -- protocol {d} --events-max {d}\n",
+            .{ seed, phase, case_index, bytes.items.len, options, seed, options.ops_per_case },
+        );
 
         try buildCase(gpa, &bytes, rand, options.ops_per_case);
-        try assertParserDeterminism(gpa, seed, case_index, bytes.items, rand, options.max_chunk_len);
-        try assertTerminalDeterminism(gpa, seed, case_index, bytes.items, rand, options.max_chunk_len);
+        phase = .parser;
+        try assertParserDeterminism(gpa, bytes.items, rand, options.max_chunk_len);
+        phase = .terminal;
+        try assertTerminalDeterminism(gpa, bytes.items, rand, options.max_chunk_len);
     }
 }
 
@@ -267,6 +274,7 @@ fn buildCase(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), rand: std.
     var op_index: OpCount = 0;
     while (op_index < ops_per_case) : (op_index += 1) {
         const op: OpKind = rand.enumValue(OpKind);
+        errdefer std.debug.print("protocol case generation failed op={d} kind={t}\n", .{ op_index, op });
         switch (op) {
             .prose => try appendAssetText(allocator, bytes, rand, 1 + rand.uintLessThan(TextLen, 48)),
             .csi => try appendCsi(allocator, bytes, rand),
@@ -281,7 +289,7 @@ fn buildCase(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), rand: std.
     }
 }
 
-fn assertParserDeterminism(gpa: std.mem.Allocator, seed: u64, case_index: IterationCount, bytes: []const u8, rand: std.Random, max_chunk_len: ChunkLen) !void {
+fn assertParserDeterminism(gpa: std.mem.Allocator, bytes: []const u8, rand: std.Random, max_chunk_len: ChunkLen) !void {
     var whole = try runParser(gpa, bytes, .whole_slice, rand, max_chunk_len);
     defer whole.deinit();
     var bytewise = try runParser(gpa, bytes, .bytewise, rand, max_chunk_len);
@@ -292,10 +300,10 @@ fn assertParserDeterminism(gpa: std.mem.Allocator, seed: u64, case_index: Iterat
     if (!eventsEqual(whole.events.items, bytewise.events.items) or
         !eventsEqual(whole.events.items, chunked.events.items))
     {
-        std.log.err("protocol parser mismatch seed={} case={} bytes={}", .{
-            seed,
-            case_index,
-            bytes.len,
+        std.log.err("protocol parser mismatch whole_events={d} bytewise_events={d} chunked_events={d}", .{
+            whole.events.items.len,
+            bytewise.events.items.len,
+            chunked.events.items.len,
         });
         return error.ParserDeterminismMismatch;
     }
@@ -327,16 +335,13 @@ fn eventsEqual(a: []const Event, b: []const Event) bool {
     return true;
 }
 
-fn assertTerminalDeterminism(gpa: std.mem.Allocator, seed: u64, case_index: IterationCount, bytes: []const u8, rand: std.Random, max_chunk_len: ChunkLen) !void {
+fn assertTerminalDeterminism(gpa: std.mem.Allocator, bytes: []const u8, rand: std.Random, max_chunk_len: ChunkLen) !void {
     const whole = try runTerminal(gpa, bytes, .whole_slice, rand, max_chunk_len);
     const bytewise = try runTerminal(gpa, bytes, .bytewise, rand, max_chunk_len);
     const chunked = try runTerminal(gpa, bytes, .chunked, rand, max_chunk_len);
 
     if (!std.meta.eql(whole, bytewise) or !std.meta.eql(whole, chunked)) {
-        std.log.err("protocol terminal mismatch seed={} case={} bytes={} whole_hash={} bytewise_hash={} chunked_hash={}", .{
-            seed,
-            case_index,
-            bytes.len,
+        std.log.err("protocol terminal mismatch whole_hash={} bytewise_hash={} chunked_hash={}", .{
             whole.hash,
             bytewise.hash,
             chunked.hash,
@@ -346,6 +351,7 @@ fn assertTerminalDeterminism(gpa: std.mem.Allocator, seed: u64, case_index: Iter
 }
 
 fn runParser(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: std.Random, max_chunk_len: ChunkLen) !Harness {
+    errdefer std.debug.print("protocol parser replay failed feed_mode={t}\n", .{mode});
     var harness = Harness.init(gpa);
     errdefer harness.deinit();
 
@@ -359,6 +365,7 @@ fn runParser(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: st
 }
 
 fn runTerminal(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: std.Random, max_chunk_len: ChunkLen) !VtDigest {
+    errdefer std.debug.print("protocol terminal replay failed feed_mode={t}\n", .{mode});
     var terminal = try Terminal.initWithHistory(gpa, 24, 80, 256);
     defer terminal.deinit();
 
