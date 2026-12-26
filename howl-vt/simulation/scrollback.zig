@@ -97,6 +97,12 @@ pub fn runScenario(allocator: std.mem.Allocator, seed: u64, op_count: ScenarioOp
 
 /// Proves canonical content survives bounded seeded geometry/history churn.
 pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options: PreservationOptions) !void {
+    var phase: enum { initialization, warmup, baseline, churn, restore } = .initialization;
+    var event: u32 = 0;
+    errdefer std.debug.print(
+        "scrollback simulation failed seed={d} phase={t} event={d} options={any}\nreplay: zig build sim -- scrollback {d} --events-max {d}\n",
+        .{ seed, phase, event, options, seed, options.churn_ops },
+    );
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
 
@@ -108,21 +114,27 @@ pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options
     );
     defer vt.deinit();
 
+    phase = .warmup;
     var line_idx: BurstCount = 0;
     while (line_idx < options.warmup_bursts) : (line_idx += 1) {
+        event = line_idx;
         try applyWriteBurst(&vt, rand);
     }
 
-    const before = canonicalLogicalHash(&vt);
+    phase = .baseline;
+    event = options.warmup_bursts;
+    const before = try canonicalLogicalHash(allocator, &vt);
 
+    phase = .churn;
     var churn_idx: ScenarioOpCount = 0;
     while (churn_idx < options.churn_ops) : (churn_idx += 1) {
+        event = churn_idx;
         const pre_state = summarizeCoreState(&vt);
         const step = if (rand.boolean())
             try applyResizeStep(&vt, rand)
         else
             try applyZoomJitterStep(&vt, rand);
-        const actual = canonicalLogicalHash(&vt);
+        const actual = try canonicalLogicalHash(allocator, &vt);
         if (actual != before) {
             logBreakpoint(churn_idx, pre_state, step, before, actual, summarizeCoreState(&vt));
             return error.CanonicalContentMismatch;
@@ -131,6 +143,8 @@ pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options
         try ensureCoreInvariants(&vt);
     }
 
+    phase = .restore;
+    event = options.churn_ops;
     const restore_pre_state = summarizeCoreState(&vt);
     try vt.resize(options.initial_rows, options.initial_cols);
     const restore_step: ChurnStep = .{ .resize = .{
@@ -139,7 +153,7 @@ pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options
     } };
     try ensureCoreInvariants(&vt);
 
-    const after = canonicalLogicalHash(&vt);
+    const after = try canonicalLogicalHash(allocator, &vt);
     if (after != before) {
         logBreakpoint(options.churn_ops, restore_pre_state, restore_step, before, after, summarizeCoreState(&vt));
         return error.CanonicalContentMismatch;
@@ -306,12 +320,13 @@ fn visibleContentLen(s: *const Terminal.SemanticView, row: u16, cols: u16) u16 {
     return 0;
 }
 
-fn canonicalLogicalHash(vt: *const Terminal) u64 {
+fn canonicalLogicalHash(allocator: std.mem.Allocator, vt: *const Terminal) !u64 {
     var h = std.hash.Wyhash.init(0xd1b54a32d192ed03);
-    var output = vt.copyLogicalOutput(std.heap.page_allocator, 0, std.math.maxInt(u16), 1024 * 1024) catch return 0;
+    var output = try vt.copyLogicalOutput(allocator, 0, std.math.maxInt(u16), 1024 * 1024);
     switch (output) {
         .output => |*value| {
             defer value.deinit();
+            if (value.more or value.open_line_omitted) return error.IncompleteCanonicalOutput;
             h.update(value.text);
             h.update(value.open_line);
             h.update(std.mem.asBytes(&value.open_line_omitted));
@@ -321,9 +336,26 @@ fn canonicalLogicalHash(vt: *const Terminal) u64 {
                 h.update(std.mem.asBytes(&loss.reason));
             }
         },
-        else => return 0,
+        .cursor_stale => return error.CanonicalCursorStale,
+        .cursor_ahead => return error.CanonicalCursorAhead,
+        .line_too_long => return error.CanonicalLineTooLong,
+        .open_line_too_long => return error.CanonicalOpenLineTooLong,
     }
     return h.final();
+}
+
+/// Verifies the smoke oracle cannot turn an unavailable copy into a digest.
+pub fn verifyCanonicalCopyRefusal(allocator: std.mem.Allocator) !void {
+    var vt = try Terminal.initWithHistory(allocator, 24, 80, 4096);
+    defer vt.deinit();
+    try feedChecked(&vt, "oracle witness\n");
+    var bytes: [0]u8 = .{};
+    var unavailable = std.heap.FixedBufferAllocator.init(&bytes);
+    if (canonicalLogicalHash(unavailable.allocator(), &vt)) |_| {
+        return error.OracleAcceptedCopyFailure;
+    } else |failure| {
+        if (failure != error.OutOfMemory) return failure;
+    }
 }
 
 fn summarizeCoreState(vt: *const Terminal) CoreStateSummary {

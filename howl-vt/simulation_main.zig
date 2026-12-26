@@ -40,6 +40,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn mainSmoke(gpa: std.mem.Allocator) !void {
+    try scrollback.verifyCanonicalCopyRefusal(gpa);
     const seeds = [_]u64{
         0x1111111111111111,
         0x2222222222222222,
