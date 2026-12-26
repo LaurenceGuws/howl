@@ -207,7 +207,7 @@ pub fn build(b: *std.Build) void {
     simulation_module.addImport("vt_clipboard_grammar", clipboard_grammar);
     simulation_module.addImport("wattle_unicode", unicode_module);
     const simulation = b.addExecutable(.{
-        .name = "howl-vt-simulate",
+        .name = "howl-vt-sim",
         .root_module = simulation_module,
         .use_llvm = false,
         .use_lld = false,
@@ -215,7 +215,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&simulation.step);
     const run_simulation = b.addRunArtifact(simulation);
     run_simulation.addPassthruArgs();
-    b.step("simulate", "Run VT protocol and scrollback simulations").dependOn(&run_simulation.step);
+    b.step("sim", "Run VT protocol and scrollback simulations").dependOn(&run_simulation.step);
     test_step.dependOn(&run_simulation.step);
 
     const benchmark_module = b.createModule(.{

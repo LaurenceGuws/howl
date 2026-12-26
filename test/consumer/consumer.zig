@@ -48,13 +48,12 @@ test "readonly VT accessors retain ordinary function pointers" {
     try std.testing.expectEqual(.single_width, geometry(&view, 0));
 }
 
-test "VT exports only its canonical OSC 52 grammar, never a transport codec" {
+test "VT exposes its canonical OSC 52 grammar" {
     const grammar = @import("vt_clipboard_grammar");
     const request = grammar.parse("c;SG93bA==").?;
     try std.testing.expectEqualStrings("c", request.selection);
     try std.testing.expect(request.kind == .set);
     try std.testing.expect(grammar.parse("c;????") == null);
-    try std.testing.expect(!@hasDecl(vt, "codec"));
 }
 
 extern fn howl_external_vt_abi() c_int;

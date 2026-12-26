@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) void {
     // The root qualifies optional VT/Text output without making plain VT depend
     // on fonts or an application. Every module is made by the VT-owned factory.
     addDirectOutputProofs(b, vt, text, target, optimize, check, tests);
-    b.step("simulate", "Run VT simulations").dependOn(childStep(vt, "simulate"));
+    b.step("sim", "Run VT simulations").dependOn(childStep(vt, "sim"));
     b.step("fuzz:terminal", "Run VT fuzz proofs").dependOn(childStep(vt, "fuzz"));
     b.step("benchmark:vt", "Run the VT benchmark").dependOn(childStep(vt, "benchmark"));
     b.default_step = check;
