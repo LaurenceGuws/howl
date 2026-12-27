@@ -30,8 +30,8 @@ pub const ChurnStep = union(enum) {
     },
 };
 
-/// Copied canonical geometry and content facts for divergence diagnostics.
-pub const CoreStateSummary = struct {
+/// Copied grid geometry and history count for divergence diagnostics.
+pub const GeometrySummary = struct {
     rows: u16,
     cols: u16,
     history_count: u32,
@@ -80,21 +80,21 @@ pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options
     var churn_idx: ScenarioOpCount = 0;
     while (churn_idx < options.churn_ops) : (churn_idx += 1) {
         event = churn_idx;
-        const pre_state = summarizeCoreState(&vt);
+        const pre_state = summarizeGeometry(&vt);
         const step = if (rand.boolean())
             try applyResizeStep(&vt, rand)
         else
             try applyZoomJitterStep(&vt, rand);
         const actual = try canonicalLogicalHash(allocator, &vt);
         if (actual != before) {
-            logBreakpoint(churn_idx, pre_state, step, before, actual, summarizeCoreState(&vt));
+            logBreakpoint(churn_idx, pre_state, step, before, actual, summarizeGeometry(&vt));
             return error.CanonicalContentMismatch;
         }
     }
 
     phase = .restore;
     event = options.churn_ops;
-    const restore_pre_state = summarizeCoreState(&vt);
+    const restore_pre_state = summarizeGeometry(&vt);
     try resizeChecked(&vt, options.initial_rows, options.initial_cols);
     const restore_step: ChurnStep = .{ .resize = .{
         .rows = options.initial_rows,
@@ -103,7 +103,7 @@ pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options
 
     const after = try canonicalLogicalHash(allocator, &vt);
     if (after != before) {
-        logBreakpoint(options.churn_ops, restore_pre_state, restore_step, before, after, summarizeCoreState(&vt));
+        logBreakpoint(options.churn_ops, restore_pre_state, restore_step, before, after, summarizeGeometry(&vt));
         return error.CanonicalContentMismatch;
     }
 }
@@ -233,7 +233,7 @@ pub fn verifyCanonicalCopyRefusal(allocator: std.mem.Allocator) !void {
     }
 }
 
-fn summarizeCoreState(vt: *const Terminal) CoreStateSummary {
+fn summarizeGeometry(vt: *const Terminal) GeometrySummary {
     const view = vt.semanticView(0);
     return .{
         .rows = view.rows,
@@ -242,7 +242,7 @@ fn summarizeCoreState(vt: *const Terminal) CoreStateSummary {
     };
 }
 
-fn logBreakpoint(index: ScenarioOpCount, before: CoreStateSummary, step: ChurnStep, expected: u64, actual: u64, after: CoreStateSummary) void {
+fn logBreakpoint(index: ScenarioOpCount, before: GeometrySummary, step: ChurnStep, expected: u64, actual: u64, after: GeometrySummary) void {
     std.debug.print(
         "scrollback simulation breakpoint at step {d}\nstate before: rows={d} cols={d} history={d}\n",
         .{

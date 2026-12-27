@@ -129,7 +129,7 @@ pub const Status = struct {
     history_pending: u8 = 0,
 };
 
-/// Typed ownership boundary. The UI cannot obtain the app-owned canonical Core.
+/// Typed ownership boundary. The UI cannot obtain the app-owned canonical PtyVt.
 /// This is ordinary Zig composition; no C ABI, exported symbols or catalogue.
 // zig-audit: acknowledge opaque_type
 // reason: The terminal worker's canonical PTY/VT and queue ownership must be inaccessible to the graphical consumer.
@@ -369,7 +369,7 @@ const HistoryViewport = struct {
 const State = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    core: *pty_vt.Core,
+    pty_vt: *pty_vt.PtyVt,
     projection: *projection.Projection,
     history_capacity: u16,
     wake_fd: posix.fd_t,
@@ -383,7 +383,7 @@ const State = struct {
     count: usize = 0,
     input_bytes: usize = 0,
     // Accepted GUI intents that could no longer enter the canonical PTY outbox.
-    // Core.undelivered_bytes accounts for committed output, including lazy packets.
+    // PtyVt.undelivered_bytes accounts for committed output, including lazy packets.
     write_closed_intents: usize = 0,
     write_closed_payload_bytes: usize = 0,
     stopping: bool = false,
@@ -428,7 +428,7 @@ const State = struct {
     status_retry_at: ?u64 = null,
 
     fn observe(self: *const State) *const vt.Terminal.Observation {
-        return self.core.terminal.observation();
+        return self.pty_vt.terminal.observation();
     }
 
     fn create(
@@ -453,25 +453,25 @@ const State = struct {
         };
         defer if (presentation.text == .private) vt_output.releasePresentationStore(store);
         const cell = vt_output.presentationStoreCellSize(store);
-        const core = try allocator.create(pty_vt.Core);
-        errdefer allocator.destroy(core);
-        try core.initInto(allocator, environ, launch, .{ .width = cell.width, .height = cell.height });
-        errdefer core.deinit();
+        const pty_vt_state = try allocator.create(pty_vt.PtyVt);
+        errdefer allocator.destroy(pty_vt_state);
+        try pty_vt_state.initInto(allocator, environ, launch, .{ .width = cell.width, .height = cell.height });
+        errdefer pty_vt_state.deinit();
         // Register the real per-pane consumer before PTY read admission,
         // otherwise an early OSC 7501 query would be falsely ignored.
-        core.terminal.setProgramStatusConsumer(true);
-        if (broker) |host| core.terminal.setPasteEventConsumer(host.paste_events and host.payload_reads);
-        const visibility_changed = try core.terminal.setVisibility(if (initially_visible) .potentially_visible else .not_visible);
+        pty_vt_state.terminal.setProgramStatusConsumer(true);
+        if (broker) |host| pty_vt_state.terminal.setPasteEventConsumer(host.paste_events and host.payload_reads);
+        const visibility_changed = try pty_vt_state.terminal.setVisibility(if (initially_visible) .potentially_visible else .not_visible);
         std.debug.assert(visibility_changed == !initially_visible);
-        const output_owner = try projection.Projection.create(allocator, &core.terminal, store, sharedConfig(presentation, launch.history_rows));
+        const output_owner = try projection.Projection.create(allocator, &pty_vt_state.terminal, store, sharedConfig(presentation, launch.history_rows));
         errdefer output_owner.destroy();
         const fd = try host_wake.open();
         errdefer host_wake.close(fd);
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .core = core,
-            .occurrence_identity = core.terminal.observation().occurrenceIdentity(),
+            .pty_vt = pty_vt_state,
+            .occurrence_identity = pty_vt_state.terminal.observation().occurrenceIdentity(),
             .broker = broker,
             .projection = output_owner,
             .history_capacity = launch.history_rows,
@@ -500,8 +500,8 @@ const State = struct {
         if (self.clipboard) |set| self.allocator.free(set.bytes);
         if (self.primary) |set| self.allocator.free(set.bytes);
         self.projection.destroy();
-        self.core.deinit();
-        self.allocator.destroy(self.core);
+        self.pty_vt.deinit();
+        self.allocator.destroy(self.pty_vt);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -620,7 +620,7 @@ const State = struct {
             .current;
         self.frame_mutex.lockUncancelable(self.io);
         defer self.frame_mutex.unlock(self.io);
-        const result = self.projection.reconfigure(self.core, store, sharedConfig(request.config, self.history_capacity), target);
+        const result = self.projection.reconfigure(self.pty_vt, store, sharedConfig(request.config, self.history_capacity), target);
         if (result) |geometry| {
             // The sole producer invalidates only notification authority, never an accepted lease.
             // Reconfiguration completes before the GUI can start its next transfer; only a later
@@ -948,7 +948,7 @@ const State = struct {
                     else => return failure,
                 },
                 .visibility => |value| {
-                    const changed = self.core.terminal.setVisibility(value) catch |failure| switch (failure) {
+                    const changed = self.pty_vt.terminal.setVisibility(value) catch |failure| switch (failure) {
                         error.ReplyLimit => {
                             self.rejectBlockedControls();
                             return .backpressured;
@@ -993,20 +993,20 @@ const State = struct {
             },
             .input, .selection_paste => {
                 if (task == .input) {
-                    try self.core.input(task.input);
+                    try self.pty_vt.input(task.input);
                 } else {
                     const paste = task.selection_paste;
-                    const mode = self.core.terminal.pasteEventGeneration();
+                    const mode = self.pty_vt.terminal.pasteEventGeneration();
                     if (paste.event) |event| {
                         const broker = self.broker orelse return;
                         const now: u64 = @intCast(std.Io.Clock.awake.now(self.io).toNanoseconds());
                         if (event.mode != mode or event.owner != self.occurrence_identity or !broker.pasteDelivery(event, now, .check)) return;
-                        try self.core.input(.{ .bytes = paste.bytes });
+                        try self.pty_vt.input(.{ .bytes = paste.bytes });
                         // Concurrent replacement leaves the already committed listing powerless.
                         if (!broker.pasteDelivery(event, now, .commit)) return;
                     } else {
                         if (mode != null) return;
-                        try self.core.input(.{ .paste = paste.bytes });
+                        try self.pty_vt.input(.{ .paste = paste.bytes });
                     }
                 }
                 // Explicit user input acknowledges unseen completed/failed
@@ -1025,7 +1025,7 @@ const State = struct {
             .resize => |size| {
                 if (size.rows != live.rows or size.columns != live.cols) {
                     if (size.columns != live.cols) self.viewport.reset();
-                    try self.core.resize(size.rows, size.columns);
+                    try self.pty_vt.resize(size.rows, size.columns);
                     self.output_gate.pending = true;
                 }
             },
@@ -1054,7 +1054,7 @@ const State = struct {
         if (self.clipboard_retired) return;
         const broker = self.broker orelse return;
         broker.revokeOwner(self.occurrence_identity);
-        self.core.terminal.abandonKittyClipboardWrite();
+        self.pty_vt.terminal.abandonKittyClipboardWrite();
         broker.retireOwner(self.occurrence_identity);
         self.clipboard_retired = true;
         self.clipboard_notice = null;
@@ -1074,13 +1074,13 @@ const State = struct {
     }
 
     fn service(self: *State, readable: bool, writable: bool, now: u64) !pty_vt.Service {
-        const result = try self.core.service(readable, writable, now);
+        const result = try self.pty_vt.service(readable, writable, now);
         if (result.stream_closed or result.child_exit != null) self.retireClipboard();
         var host: consequences.Applied = .{};
         defer host.deinit(self.allocator);
-        const waiting_for_stream = self.core.clipboardStreamActive() and self.core.terminal.hasPendingKittyClipboard();
+        const waiting_for_stream = self.pty_vt.clipboardStreamActive() and self.pty_vt.terminal.hasPendingKittyClipboard();
         if (!waiting_for_stream and (self.status_retry_at == null or now >= self.status_retry_at.?)) {
-            host = try consequences.drainSelected(&self.core.terminal, self.allocator, self.color_preference, &self.program_status_index, if (self.clipboard_retired) null else self.broker, now, self.core.clipboardOutbox());
+            host = try consequences.drainSelected(&self.pty_vt.terminal, self.allocator, self.color_preference, &self.program_status_index, if (self.clipboard_retired) null else self.broker, now, self.pty_vt.clipboardOutbox());
             self.status_retry_at = if (host.status_blocked) now +| status_retry_ns else null;
         }
         self.consequence_worked = host.worked;
@@ -1143,7 +1143,7 @@ const State = struct {
         self.status.closed = result.stream_closed;
         self.status.child_exit = result.child_exit;
         self.status.interaction = observation.interactionState();
-        self.status.paste_event_generation = self.core.terminal.pasteEventGeneration();
+        self.status.paste_event_generation = self.pty_vt.terminal.pasteEventGeneration();
         self.status.cursor_row = live.cursor_row;
         self.status.cursor_col = live.cursor_col;
         self.status.history_offset = self.viewport.offset;
@@ -1215,10 +1215,10 @@ const State = struct {
         // Canonical defaults replacement is the authority for an effective
         // host configuration change. A dark-to-dark palette update is still
         // an update, whereas affirming the same baseline is not.
-        const before = self.core.terminal.semanticSequence();
-        self.core.terminal.setColorDefaults(defaults);
+        const before = self.pty_vt.terminal.semanticSequence();
+        self.pty_vt.terminal.setColorDefaults(defaults);
         self.color_preference = desktop.colorPreference(defaults.background);
-        if (self.core.terminal.semanticSequence() != before) {
+        if (self.pty_vt.terminal.semanticSequence() != before) {
             self.preference_pending = true;
             self.output_gate.pending = true;
         }
@@ -1246,19 +1246,19 @@ const State = struct {
         while (!self.stopRequested()) {
             // Blocked scalar work still targets the current screen and cursor.
             // Defer queued mutations until it has been applied.
-            const scalar_was_blocked = self.core.inputBlocked();
+            const scalar_was_blocked = self.pty_vt.inputBlocked();
             var queue_turn: QueueTurn = .empty;
             if (!scalar_was_blocked) {
                 queue_turn = try self.applyQueued();
                 if (self.takeCursor()) |style| {
-                    self.core.terminal.setDefaultCursorStyle(style);
+                    self.pty_vt.terminal.setDefaultCursorStyle(style);
                     self.output_gate.pending = true;
                 }
                 if (self.takeColors()) |defaults| {
                     self.applyColorDefaults(defaults);
                 }
-                if (self.preference_pending and !self.core.terminal.hasPendingColorPreferenceQuery()) {
-                    const sent: ?bool = self.core.terminal.reportColorSchemePreference(self.color_preference) catch |failure| switch (failure) {
+                if (self.preference_pending and !self.pty_vt.terminal.hasPendingColorPreferenceQuery()) {
+                    const sent: ?bool = self.pty_vt.terminal.reportColorSchemePreference(self.color_preference) catch |failure| switch (failure) {
                         error.ReplyLimit => null,
                         else => return failure,
                     };
@@ -1267,16 +1267,16 @@ const State = struct {
             } else {
                 self.rejectBlockedControls();
             }
-            const room_before = self.core.writeRoom();
-            const replies_before = self.core.terminal.replyBytes().len;
+            const room_before = self.pty_vt.writeRoom();
+            const replies_before = self.pty_vt.terminal.replyBytes().len;
             const now: u64 = @intCast(std.Io.Clock.awake.now(self.io).toNanoseconds());
             const result = try self.service(readable, writable, now);
             const retry_after_write_progress = queue_turn == .backpressured and
-                (self.core.writeRoom() > room_before or self.core.terminal.replyBytes().len < replies_before);
+                (self.pty_vt.writeRoom() > room_before or self.pty_vt.terminal.replyBytes().len < replies_before);
             // Queued work received while blocked must not wait for another wake.
-            const retry_after_scalar_recovery = scalar_was_blocked and !self.core.inputBlocked();
+            const retry_after_scalar_recovery = scalar_was_blocked and !self.pty_vt.inputBlocked();
             const retry_preference = self.preference_pending and
-                (self.core.terminal.replyBytes().len < replies_before or self.consequence_worked);
+                (self.pty_vt.terminal.replyBytes().len < replies_before or self.consequence_worked);
             var timeout: i32 = if (result.stream_closed and result.child_exit == null) 50 else -1;
             for ([_]?i32{
                 self.output_gate.waitMs(now),
@@ -1297,15 +1297,15 @@ const State = struct {
             // Runnable queue work and newly available outbox room both need a
             // fresh PTY readiness snapshot. A zero-timeout poll retries now
             // without pinning readable=false through sustained input traffic.
-            if (queue_turn == .more or retry_after_write_progress or retry_after_scalar_recovery or retry_preference or self.core.bufferedOutputRunnable() or self.search.status.phase == .scanning or self.consequence_worked) timeout = 0;
-            const can_read = self.core.readAdmissible();
-            const can_write = result.write_pending or self.core.writePending();
+            if (queue_turn == .more or retry_after_write_progress or retry_after_scalar_recovery or retry_preference or self.pty_vt.bufferedOutputRunnable() or self.search.status.phase == .scanning or self.consequence_worked) timeout = 0;
+            const can_read = self.pty_vt.readAdmissible();
+            const can_write = result.write_pending or self.pty_vt.writePending();
             // A blocked clipboard head does not admit more child bytes,
             // but a PTY hangup must still revoke its pending host authority.
             const watch_clipboard = self.broker != null and !self.clipboard_retired;
             var fds = [_]posix.pollfd{
                 .{
-                    .fd = if (!can_read and !can_write and !watch_clipboard) -1 else try self.core.descriptor(),
+                    .fd = if (!can_read and !can_write and !watch_clipboard) -1 else try self.pty_vt.descriptor(),
                     .events = (if (can_read) @as(i16, posix.POLL.IN | posix.POLL.HUP) else 0) | (if (can_write) @as(i16, posix.POLL.OUT) else 0),
                     .revents = 0,
                 },
@@ -1315,9 +1315,9 @@ const State = struct {
             // reason: Readiness is consumed from each exact revents mask below; the aggregate ready count adds no authority.
             _ = try posix.poll(&fds, timeout);
             if (fds[1].revents & posix.POLL.IN != 0) self.drainWake();
-            if (fds[0].revents & posix.POLL.HUP != 0) self.core.markWriteClosed();
+            if (fds[0].revents & posix.POLL.HUP != 0) self.pty_vt.markWriteClosed();
             if (watch_clipboard and fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) self.retireClipboard();
-            readable = fds[0].revents & (posix.POLL.IN | posix.POLL.HUP) != 0 or self.core.bufferedOutputRunnable();
+            readable = fds[0].revents & (posix.POLL.IN | posix.POLL.HUP) != 0 or self.pty_vt.bufferedOutputRunnable();
             writable = fds[0].revents & posix.POLL.OUT != 0;
         }
     }
@@ -1425,7 +1425,7 @@ test "OSC 52 sets become coalesced copied desktop facts without pacing canonical
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("Two", text);
     try std.testing.expect(owner.takeClipboardSets().clipboard == null);
-    try std.testing.expectEqual(@as(u16, 0), owner.state().core.terminal.consequenceCount());
+    try std.testing.expectEqual(@as(u16, 0), owner.state().pty_vt.terminal.consequenceCount());
     try std.testing.expectEqual(@as(?Failure, null), owner.snapshot().failure);
 }
 
@@ -1481,19 +1481,19 @@ test "projection credit wakes only a waiting worker in either grant order" {
 test "projection retry clears only worker output blockage and restores a credit" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const core = try std.testing.allocator.create(pty_vt.Core);
-    defer std.testing.allocator.destroy(core);
-    core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 20, 8);
-    defer core.terminal.deinit();
+    const pty_vt_state = try std.testing.allocator.create(pty_vt.PtyVt);
+    defer std.testing.allocator.destroy(pty_vt_state);
+    pty_vt_state.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 4, 20, 8);
+    defer pty_vt_state.terminal.deinit();
     const fd = try host_wake.open();
     defer host_wake.close(fd);
-    const before = core.terminal.observation().semanticSequence();
+    const before = pty_vt_state.terminal.observation().semanticSequence();
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = fd,
@@ -1510,32 +1510,32 @@ test "projection retry clears only worker output blockage and restores a credit"
     try std.testing.expect(state.output_gate.pending);
     try std.testing.expect(state.credit.load(.acquire) == .available);
     try std.testing.expect(!state.new_frame.load(.acquire));
-    try std.testing.expectEqual(before, core.terminal.observation().semanticSequence());
+    try std.testing.expectEqual(before, pty_vt_state.terminal.observation().semanticSequence());
 }
 
 test "selected terminal text survives ordinary output but not admitted CSI line edits" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    var core: pty_vt.Core = .{
+    var pty_vt_state: pty_vt.PtyVt = .{
         .allocator = std.testing.allocator,
         .transport = undefined,
         .terminal = undefined,
     };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 8, 0);
-    defer core.terminal.deinit();
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 4, 8, 0);
+    defer pty_vt_state.terminal.deinit();
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = &core,
+        .pty_vt = &pty_vt_state,
         .projection = undefined,
         .history_capacity = 0,
         .wake_fd = -1,
         .notification = null,
     };
     defer state.program_status_index.deinit();
-    try std.testing.expect((try core.terminal.feed("alpha")).stateChanged());
-    const context = selection.Context.fromView(core.terminal.semanticView(0));
+    try std.testing.expect((try pty_vt_state.terminal.feed("alpha")).stateChanged());
+    const context = selection.Context.fromView(pty_vt_state.terminal.semanticView(0));
     try state.applySelection(.{
         .serial = 1,
         .kind = .word,
@@ -1543,20 +1543,20 @@ test "selected terminal text survives ordinary output but not admitted CSI line 
         .point = .{ .row = 0, .col = 2 },
     });
     try std.testing.expect(state.selected != null);
-    const generation = core.terminal.observation().structuralEditGeneration();
+    const generation = pty_vt_state.terminal.observation().structuralEditGeneration();
     try std.testing.expectEqual(generation, state.selection_structural_edit_generation);
 
     // The row above the active DEC margins is unaffected. Ordinary output and
     // a rejected CSI L cannot invalidate a selected word on that row.
-    try std.testing.expect((try core.terminal.feed("\x1b[2;4r\x1b[1;1H\x1b[L\x1b[2;1Hz")).stateChanged());
-    state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[2;4r\x1b[1;1H\x1b[L\x1b[2;1Hz")).stateChanged());
+    state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
     try std.testing.expect(state.selected != null);
-    try std.testing.expectEqual(generation, core.terminal.observation().structuralEditGeneration());
+    try std.testing.expectEqual(generation, pty_vt_state.terminal.observation().structuralEditGeneration());
 
     // The command is admitted on row two, even though the selected text on
     // row one is unchanged. Kitty clears all selection on structural IL/DL.
-    try std.testing.expect((try core.terminal.feed("\x1b[2;1H\x1b[L")).stateChanged());
-    state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[2;1H\x1b[L")).stateChanged());
+    state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
     try std.testing.expect(state.selected == null);
     try std.testing.expect(state.selection_failure == null);
     try std.testing.expect(state.output_gate.pending);
@@ -1567,15 +1567,15 @@ test "selected terminal text survives ordinary output but not admitted CSI line 
     try state.applySelection(.{
         .serial = 2,
         .kind = .word,
-        .context = selection.Context.fromView(core.terminal.semanticView(0)),
+        .context = selection.Context.fromView(pty_vt_state.terminal.semanticView(0)),
         .point = .{ .row = 0, .col = 2 },
     });
     state.output_gate.pending = false;
-    state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+    state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
     try std.testing.expect(state.selected != null);
     try std.testing.expect(!state.output_gate.pending);
-    try std.testing.expect((try core.terminal.feed("\x1b[2;1H\x1b[M")).stateChanged());
-    state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[2;1H\x1b[M")).stateChanged());
+    state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
     try std.testing.expect(state.selected == null);
     try std.testing.expect(state.selection_failure == null);
 }
@@ -1583,45 +1583,45 @@ test "selected terminal text survives ordinary output but not admitted CSI line 
 test "selected terminal text invalidates only when selected rows are rewritten" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    var core: pty_vt.Core = .{
+    var pty_vt_state: pty_vt.PtyVt = .{
         .allocator = std.testing.allocator,
         .transport = undefined,
         .terminal = undefined,
     };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 12, 4);
-    defer core.terminal.deinit();
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 4, 12, 4);
+    defer pty_vt_state.terminal.deinit();
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = &core,
+        .pty_vt = &pty_vt_state,
         .projection = undefined,
         .history_capacity = 4,
         .wake_fd = -1,
         .notification = null,
     };
     defer state.program_status_index.deinit();
-    try std.testing.expect((try core.terminal.feed("alpha\x1b[2;1Hbeta")).stateChanged());
+    try std.testing.expect((try pty_vt_state.terminal.feed("alpha\x1b[2;1Hbeta")).stateChanged());
     try state.applySelection(.{
         .serial = 1,
         .kind = .word,
-        .context = selection.Context.fromView(core.terminal.semanticView(0)),
+        .context = selection.Context.fromView(pty_vt_state.terminal.semanticView(0)),
         .point = .{ .row = 0, .col = 2 },
     });
     try std.testing.expect(state.selected != null);
 
     // An ordinary write and erase on another row must not discard the
     // selected word, even though the terminal content generation changes.
-    try std.testing.expect((try core.terminal.feed("\x1b[2;1Hzeta\x1b[2K")).stateChanged());
-    state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[2;1Hzeta\x1b[2K")).stateChanged());
+    state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
     try std.testing.expect(state.selected != null);
     try std.testing.expect(state.selection_failure == null);
 
     // Kitty clears a selection on a row intersected by CSI EL, including
     // DEC private EL. VT row identities already tell us exactly which row
     // changed, without a second erase-event journal or a GUI owner in VT.
-    try std.testing.expect((try core.terminal.feed("\x1b[1;1H\x1b[?2K")).stateChanged());
-    state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[1;1H\x1b[?2K")).stateChanged());
+    state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
     try std.testing.expect(state.selected == null);
     try std.testing.expect(state.selection_failure == null);
     try std.testing.expect(state.output_gate.pending);
@@ -1631,41 +1631,41 @@ test "selection domain refusal is stable before and after row reconciliation" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     for ([_]enum { resize, bank, eviction }{ .resize, .bank, .eviction }) |change| {
-        var core: pty_vt.Core = .{
+        var pty_vt_state: pty_vt.PtyVt = .{
             .allocator = std.testing.allocator,
             .transport = undefined,
             .terminal = undefined,
         };
-        try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 2, 8, 1);
-        defer core.terminal.deinit();
+        try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 2, 8, 1);
+        defer pty_vt_state.terminal.deinit();
         var state: State = .{
             .allocator = std.testing.allocator,
             .program_status_index = host_status.Index.init(std.testing.allocator),
             .io = threaded.io(),
-            .core = &core,
+            .pty_vt = &pty_vt_state,
             .projection = undefined,
             .history_capacity = 1,
             .wake_fd = -1,
             .notification = null,
         };
         defer state.program_status_index.deinit();
-        try std.testing.expect((try core.terminal.feed("alpha")).stateChanged());
+        try std.testing.expect((try pty_vt_state.terminal.feed("alpha")).stateChanged());
         try state.applySelection(.{
             .serial = 1,
             .kind = .word,
-            .context = selection.Context.fromView(core.terminal.semanticView(0)),
+            .context = selection.Context.fromView(pty_vt_state.terminal.semanticView(0)),
             .point = .{ .row = 0, .col = 2 },
         });
         const selected = state.selected.?;
         switch (change) {
-            .resize => try core.terminal.resize(2, 7),
-            .bank => try std.testing.expect((try core.terminal.feed("\x1b[?1049h")).stateChanged()),
-            .eviction => try std.testing.expect((try core.terminal.feed("\r\nb\r\nc\r\nd")).stateChanged()),
+            .resize => try pty_vt_state.terminal.resize(2, 7),
+            .bank => try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?1049h")).stateChanged()),
+            .eviction => try std.testing.expect((try pty_vt_state.terminal.feed("\r\nb\r\nc\r\nd")).stateChanged()),
         }
         const expected: SelectionError = if (change == .eviction) error.SelectionEvicted else error.SelectionContextChanged;
-        try std.testing.expectError(expected, selected.copy(core.terminal.observation(), std.testing.allocator, 128));
+        try std.testing.expectError(expected, selected.copy(pty_vt_state.terminal.observation(), std.testing.allocator, 128));
         state.output_gate.pending = false;
-        state.reconcileSelection(core.terminal.observation(), core.terminal.semanticView(0));
+        state.reconcileSelection(pty_vt_state.terminal.observation(), pty_vt_state.terminal.semanticView(0));
         try std.testing.expect(state.selected == null);
         try std.testing.expectEqual(@as(?SelectionError, expected), state.selection_failure);
         try std.testing.expect(state.output_gate.pending);
@@ -1701,14 +1701,14 @@ test "oversized paste fails at admission and leaves the terminal worker alive" {
 test "full PTY outbox retains accepted input in FIFO order until capacity returns" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const core = try std.testing.allocator.create(pty_vt.Core);
-    defer std.testing.allocator.destroy(core);
-    core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 20, 8);
-    defer core.terminal.deinit();
+    const pty_vt_state = try std.testing.allocator.create(pty_vt.PtyVt);
+    defer std.testing.allocator.destroy(pty_vt_state);
+    pty_vt_state.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 4, 20, 8);
+    defer pty_vt_state.terminal.deinit();
     const filler: [pty_vt.input_event_limit]u8 = @splat('x');
-    try core.input(.{ .bytes = &filler });
-    const room_before = core.writeRoom();
+    try pty_vt_state.input(.{ .bytes = &filler });
+    const room_before = pty_vt_state.writeRoom();
     try std.testing.expectEqual(@as(usize, 12), room_before);
 
     const wake_fd = try host_wake.open();
@@ -1717,7 +1717,7 @@ test "full PTY outbox retains accepted input in FIFO order until capacity return
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
@@ -1733,7 +1733,7 @@ test "full PTY outbox retains accepted input in FIFO order until capacity return
     try state.admit(.{ .copy = &copy_request });
     try std.testing.expectEqual(State.QueueTurn.backpressured, try state.applyQueued());
     try std.testing.expectEqual(@as(usize, 2), state.count);
-    try std.testing.expectEqual(room_before, core.writeRoom());
+    try std.testing.expectEqual(room_before, pty_vt_state.writeRoom());
     try std.testing.expect(configuration.complete);
     try std.testing.expectEqual(@as(?ConfigureError, error.InputBackpressured), configuration.failure);
     try std.testing.expect(copy_request.complete);
@@ -1741,27 +1741,27 @@ test "full PTY outbox retains accepted input in FIFO order until capacity return
     try std.testing.expectEqual(@as(usize, "FIRST_123456789SECOND\n".len), state.input_bytes);
 
     // The PTY accepted the previous bytes, so the same bounded queue can advance.
-    core.writes = .{};
+    pty_vt_state.writes = .{};
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
     try std.testing.expectEqual(@as(usize, 0), state.count);
-    try std.testing.expectEqualStrings("FIRST_123456789SECOND\n", core.writes.bytes[0..core.writes.count]);
+    try std.testing.expectEqualStrings("FIRST_123456789SECOND\n", pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
 }
 
 test "borrowed-control rejection compacts a wrapped queue without retiring later input" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const core = try std.testing.allocator.create(pty_vt.Core);
-    defer std.testing.allocator.destroy(core);
-    core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 20, 8);
-    defer core.terminal.deinit();
+    const pty_vt_state = try std.testing.allocator.create(pty_vt.PtyVt);
+    defer std.testing.allocator.destroy(pty_vt_state);
+    pty_vt_state.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 4, 20, 8);
+    defer pty_vt_state.terminal.deinit();
     const wake_fd = try host_wake.open();
     defer host_wake.close(wake_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
@@ -1784,19 +1784,19 @@ test "borrowed-control rejection compacts a wrapped queue without retiring later
     try std.testing.expectEqual(@as(usize, 2), state.count);
     try std.testing.expectEqual(@as(usize, 2), state.input_bytes);
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
-    try std.testing.expectEqualStrings("AB", core.writes.bytes[0..core.writes.count]);
+    try std.testing.expectEqualStrings("AB", pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
     try std.testing.expectEqual(@as(usize, 0), state.input_bytes);
 }
 
 test "late accepted input after PTY write closure retires without killing read-side service" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const core = try std.testing.allocator.create(pty_vt.Core);
-    defer std.testing.allocator.destroy(core);
-    core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 4, 20, 8);
-    defer core.terminal.deinit();
-    core.write_closed = true;
+    const pty_vt_state = try std.testing.allocator.create(pty_vt.PtyVt);
+    defer std.testing.allocator.destroy(pty_vt_state);
+    pty_vt_state.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 4, 20, 8);
+    defer pty_vt_state.terminal.deinit();
+    pty_vt_state.write_closed = true;
 
     const wake_fd = try host_wake.open();
     defer host_wake.close(wake_fd);
@@ -1804,7 +1804,7 @@ test "late accepted input after PTY write closure retires without killing read-s
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
@@ -1819,8 +1819,8 @@ test "late accepted input after PTY write closure retires without killing read-s
     try std.testing.expectEqual(@as(usize, 0), state.input_bytes);
     try std.testing.expectEqual(@as(usize, 2), state.write_closed_intents);
     try std.testing.expectEqual(@as(usize, "LATE\nSECOND".len), state.write_closed_payload_bytes);
-    try std.testing.expectEqual(@as(usize, 0), core.undelivered_bytes);
-    try std.testing.expect(core.readAdmissible());
+    try std.testing.expectEqual(@as(usize, 0), pty_vt_state.undelivered_bytes);
+    try std.testing.expect(pty_vt_state.readAdmissible());
     try std.testing.expectEqual(@as(?Failure, null), state.status.failure);
 
     // Continuous late-input admission cannot monopolize a worker turn.
@@ -1828,7 +1828,7 @@ test "late accepted input after PTY write closure retires without killing read-s
     for (0..queue_turn_limit * 2) |_| try state.submit(.{ .input = .{ .bytes = "x" } });
     try std.testing.expectEqual(State.QueueTurn.more, try state.applyQueued());
     try std.testing.expectEqual(@as(usize, queue_turn_limit), state.count);
-    try std.testing.expect(core.readAdmissible());
+    try std.testing.expect(pty_vt_state.readAdmissible());
     try std.testing.expectEqual(State.QueueTurn.more, try state.applyQueued());
     try std.testing.expectEqual(@as(usize, 0), state.count);
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
@@ -3101,22 +3101,22 @@ test "Rex host service preserves all five states across monotonic time without h
     const allocator = std.testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
-    const core = try allocator.create(pty_vt.Core);
-    defer allocator.destroy(core);
-    try core.initInto(allocator, std.testing.environ, .{
+    const pty_vt_state = try allocator.create(pty_vt.PtyVt);
+    defer allocator.destroy(pty_vt_state);
+    try pty_vt_state.initInto(allocator, std.testing.environ, .{
         .shell = "/bin/sh",
         .command = "read line",
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
     }, .{ .width = 8, .height = 16 });
-    defer core.deinit();
-    core.terminal.setProgramStatusConsumer(true);
+    defer pty_vt_state.deinit();
+    pty_vt_state.terminal.setProgramStatusConsumer(true);
     var state: State = .{
         .allocator = allocator,
         .program_status_index = host_status.Index.init(allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = -1,
@@ -3124,7 +3124,7 @@ test "Rex host service preserves all five states across monotonic time without h
         .visible = .init(false),
     };
     defer state.program_status_index.deinit();
-    try std.testing.expect((try core.terminal.feed(
+    try std.testing.expect((try pty_vt_state.terminal.feed(
         "\x1b]7501;state=idle:id=idle\x07" ++
             "\x1b]7501;state=working:id=working:progress=0\x07" ++
             "\x1b]7501;state=done:id=done\x07" ++
@@ -3138,14 +3138,14 @@ test "Rex host service preserves all five states across monotonic time without h
         try std.testing.expectEqual(@as(usize, 5), state.program_status_index.len);
         try std.testing.expectEqual(@as(u64, 5), state.program_status_index.sequence);
         try std.testing.expect(state.status.program_status.state.? == .blocked);
-        try std.testing.expectEqual(@as(u16, 0), core.terminal.consequenceCount());
-        try std.testing.expectEqualStrings("", core.terminal.replyBytes());
+        try std.testing.expectEqual(@as(u16, 0), pty_vt_state.terminal.consequenceCount());
+        try std.testing.expectEqualStrings("", pty_vt_state.terminal.replyBytes());
     }
     // Each state remained independently addressable, not only the visible summary.
     for ([_][]const u8{ "blocked", "error", "done", "working", "idle" }, [_]?vt.Terminal.ProgramStatus.State{ .@"error", .done, .working, .idle, null }) |id, expected| {
         var body: [80]u8 = undefined;
         const wire = try std.fmt.bufPrint(&body, "\x1b]7501;state=clear:id={s}\x07", .{id});
-        try std.testing.expect((try core.terminal.feed(wire)).stateChanged());
+        try std.testing.expect((try pty_vt_state.terminal.feed(wire)).stateChanged());
         const serviced = try state.service(false, false, times[times.len - 1]);
         try std.testing.expect(serviced.child_exit == null);
         try std.testing.expectEqual(expected, state.status.program_status.state);
@@ -3406,7 +3406,7 @@ test "visibility FIFO rejects overflow explicitly and resumes the latest rejecte
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = undefined,
+        .pty_vt = undefined,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = wake_fd,
@@ -3442,7 +3442,7 @@ test "history admission and applied viewport retire atomically for host input ow
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = undefined,
+        .pty_vt = undefined,
         .projection = undefined,
         .history_capacity = 8,
         .wake_fd = fd,
@@ -3475,21 +3475,21 @@ test "history admission and applied viewport retire atomically for host input ow
 test "visibility FIFO retains a transition under reply pressure before later input" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const core = try std.testing.allocator.create(pty_vt.Core);
-    defer std.testing.allocator.destroy(core);
-    core.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, std.testing.allocator, 2, 8, 0);
-    defer core.terminal.deinit();
-    try std.testing.expect((try core.terminal.feed("\x1b[?2033h")).stateChanged());
-    try core.terminal.consumeReplyBytes(core.terminal.replyBytes().len);
-    for (0..16384) |_| try std.testing.expect((try core.terminal.feed("\x1b[5n")).stateChanged());
+    const pty_vt_state = try std.testing.allocator.create(pty_vt.PtyVt);
+    defer std.testing.allocator.destroy(pty_vt_state);
+    pty_vt_state.* = .{ .allocator = std.testing.allocator, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, std.testing.allocator, 2, 8, 0);
+    defer pty_vt_state.terminal.deinit();
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?2033h")).stateChanged());
+    try pty_vt_state.terminal.consumeReplyBytes(pty_vt_state.terminal.replyBytes().len);
+    for (0..16384) |_| try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[5n")).stateChanged());
     const wake_fd = try host_wake.open();
     defer host_wake.close(wake_fd);
     var state: State = .{
         .allocator = std.testing.allocator,
         .program_status_index = host_status.Index.init(std.testing.allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 0,
         .wake_fd = wake_fd,
@@ -3499,14 +3499,14 @@ test "visibility FIFO retains a transition under reply pressure before later inp
     defer state.cancelPending();
     try state.setVisible(false);
     try state.submit(.{ .input = .{ .bytes = "next" } });
-    const sequence = core.terminal.semanticSequence();
+    const sequence = pty_vt_state.terminal.semanticSequence();
     try std.testing.expectEqual(State.QueueTurn.backpressured, try state.applyQueued());
     try std.testing.expectEqual(@as(usize, 2), state.count);
-    try std.testing.expectEqual(sequence, core.terminal.semanticSequence());
-    try std.testing.expectEqual(@as(usize, 65536), core.terminal.replyBytes().len);
-    try core.terminal.consumeReplyBytes(core.terminal.replyBytes().len);
+    try std.testing.expectEqual(sequence, pty_vt_state.terminal.semanticSequence());
+    try std.testing.expectEqual(@as(usize, 65536), pty_vt_state.terminal.replyBytes().len);
+    try pty_vt_state.terminal.consumeReplyBytes(pty_vt_state.terminal.replyBytes().len);
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
-    try std.testing.expectEqualStrings("\x1b[?999;2nnext", core.writes.bytes[0..core.writes.count]);
+    try std.testing.expectEqualStrings("\x1b[?999;2nnext", pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
 }
 
 test "Contour reports configured palette changes even within the same color preference" {
@@ -3576,17 +3576,17 @@ test "Contour holds immutable text palette and cursor while servicing queries th
     });
     defer vt_output.releasePresentationStore(store);
     const cell = vt_output.presentationStoreCellSize(store);
-    const core = try allocator.create(pty_vt.Core);
-    defer allocator.destroy(core);
-    try core.initInto(allocator, std.testing.environ, .{
+    const pty_vt_state = try allocator.create(pty_vt.PtyVt);
+    defer allocator.destroy(pty_vt_state);
+    try pty_vt_state.initInto(allocator, std.testing.environ, .{
         .shell = "/bin/sh",
         .command = "sleep 30",
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
     }, .{ .width = cell.width, .height = cell.height });
-    defer core.deinit();
-    const output_owner = try projection.Projection.create(allocator, &core.terminal, store, sharedConfig(presentation, 8));
+    defer pty_vt_state.deinit();
+    const output_owner = try projection.Projection.create(allocator, &pty_vt_state.terminal, store, sharedConfig(presentation, 8));
     defer output_owner.destroy();
     const fd = try host_wake.open();
     defer host_wake.close(fd);
@@ -3594,7 +3594,7 @@ test "Contour holds immutable text palette and cursor while servicing queries th
         .allocator = allocator,
         .program_status_index = host_status.Index.init(allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = output_owner,
         .history_capacity = 8,
         .wake_fd = fd,
@@ -3602,14 +3602,14 @@ test "Contour holds immutable text palette and cursor while servicing queries th
     };
     defer state.program_status_index.deinit();
     const Check = struct {
-        fn inject(owner: *pty_vt.Core, bytes: []const u8) void {
+        fn inject(owner: *pty_vt.PtyVt, bytes: []const u8) void {
             std.debug.assert(owner.read_start == owner.read_end);
             @memcpy(owner.reads[0..bytes.len], bytes);
             owner.read_start = 0;
             owner.read_end = bytes.len;
         }
     };
-    Check.inject(core, "A\x1b[?2026$p");
+    Check.inject(pty_vt_state, "A\x1b[?2026$p");
     const initial = try state.service(false, false, 100);
     try std.testing.expect(!initial.synchronized_output.ended);
     var held = (try state.replaceFrame(null, null)) orelse return error.NotReady;
@@ -3621,17 +3621,17 @@ test "Contour holds immutable text palette and cursor while servicing queries th
     const before_cursor = held.snapshot.cursor;
     const before_glyphs = held.snapshot.glyphs[0].len;
     try std.testing.expect(before_glyphs != 0 and before_cursor != null);
-    try std.testing.expectEqualStrings("\x1b[?2026;2$y", core.writes.bytes[0..core.writes.count]);
+    try std.testing.expectEqualStrings("\x1b[?2026;2$y", pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
 
     state.requestFrame();
-    Check.inject(core, "\x1b[?2026hB\x1b]11;#112233\x07\x1b[?25l\x1b[?2026$p\x1b[6n");
+    Check.inject(pty_vt_state, "\x1b[?2026hB\x1b]11;#112233\x07\x1b[?25l\x1b[?2026$p\x1b[6n");
     const during = try state.service(false, false, 200);
     try std.testing.expect(!during.synchronized_output.ended);
-    try std.testing.expect(core.terminal.synchronizedOutput());
-    try std.testing.expectEqual(@as(u21, 'B'), core.terminal.semanticView(0).cellAt(0, 1));
-    try std.testing.expectEqual(@as(u8, 0x11), core.terminal.presentation().background.r);
-    try std.testing.expect(!core.terminal.semanticView(0).cursor_visible);
-    try std.testing.expectEqualStrings("\x1b[?2026;2$y\x1b[?2026;1$y\x1b[1;3R", core.writes.bytes[0..core.writes.count]);
+    try std.testing.expect(pty_vt_state.terminal.synchronizedOutput());
+    try std.testing.expectEqual(@as(u21, 'B'), pty_vt_state.terminal.semanticView(0).cellAt(0, 1));
+    try std.testing.expectEqual(@as(u8, 0x11), pty_vt_state.terminal.presentation().background.r);
+    try std.testing.expect(!pty_vt_state.terminal.semanticView(0).cursor_visible);
+    try std.testing.expectEqualStrings("\x1b[?2026;2$y\x1b[?2026;1$y\x1b[1;3R", pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
     try std.testing.expect(state.status.revision > before);
     try std.testing.expect(try state.replaceFrame(&held, null) == null);
     try std.testing.expectEqual(before, held.snapshot.terminal_revision);
@@ -3640,11 +3640,11 @@ test "Contour holds immutable text palette and cursor while servicing queries th
     try std.testing.expectEqual(before_glyphs, held.snapshot.glyphs[0].len);
 
     const release = "\x1b[?2026l";
-    Check.inject(core, release ++ "\x1b[?2026hC\x1b[?2026l");
+    Check.inject(pty_vt_state, release ++ "\x1b[?2026hC\x1b[?2026l");
     const first = try state.service(false, false, 300);
     try std.testing.expect(first.synchronized_output.ended and !first.synchronized_output.trailing_effect);
-    try std.testing.expectEqual(release.len, core.read_start);
-    try std.testing.expectEqual(@as(u21, 0), core.terminal.semanticView(0).cellAt(0, 2));
+    try std.testing.expectEqual(release.len, pty_vt_state.read_start);
+    try std.testing.expectEqual(@as(u21, 0), pty_vt_state.terminal.semanticView(0).cellAt(0, 2));
     held = (try state.replaceFrame(&held, null)) orelse return error.NotReady;
     try std.testing.expectEqual(state.status.revision, held.snapshot.terminal_revision);
     try std.testing.expectEqual(@as(u8, 0x11), held.snapshot.background.solid.color.r);
@@ -3655,33 +3655,33 @@ test "Contour holds immutable text palette and cursor while servicing queries th
     state.requestFrame();
     const second = try state.service(false, false, 400);
     try std.testing.expect(second.synchronized_output.ended and !second.synchronized_output.trailing_effect);
-    try std.testing.expectEqual(@as(usize, 0), core.read_end);
-    try std.testing.expectEqual(@as(u21, 'C'), core.terminal.semanticView(0).cellAt(0, 2));
+    try std.testing.expectEqual(@as(usize, 0), pty_vt_state.read_end);
+    try std.testing.expectEqual(@as(u21, 'C'), pty_vt_state.terminal.semanticView(0).cellAt(0, 2));
     held = (try state.replaceFrame(&held, null)) orelse return error.NotReady;
     try std.testing.expect(held.snapshot.terminal_revision > first_revision);
     try std.testing.expectEqual(state.status.revision, held.snapshot.terminal_revision);
-    try std.testing.expect(!core.terminal.synchronizedOutput());
+    try std.testing.expect(!pty_vt_state.terminal.synchronizedOutput());
 }
 
 test "legacy and DEC synchronized begins refresh the bounded host deadline without screen mutation" {
     const allocator = std.testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
-    const core = try allocator.create(pty_vt.Core);
-    defer allocator.destroy(core);
-    try core.initInto(allocator, std.testing.environ, .{
+    const pty_vt_state = try allocator.create(pty_vt.PtyVt);
+    defer allocator.destroy(pty_vt_state);
+    try pty_vt_state.initInto(allocator, std.testing.environ, .{
         .shell = "/bin/sh",
         .command = "sleep 30",
         .rows = 2,
         .columns = 8,
         .history_rows = 0,
     }, .{ .width = 8, .height = 16 });
-    defer core.deinit();
+    defer pty_vt_state.deinit();
     var state: State = .{
         .allocator = allocator,
         .program_status_index = host_status.Index.init(allocator),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 0,
         .wake_fd = -1,
@@ -3691,7 +3691,7 @@ test "legacy and DEC synchronized begins refresh the bounded host deadline witho
     defer state.program_status_index.deinit();
     const Check = struct {
         fn step(owner: *State, bytes: []const u8, now: u64) !pty_vt.Service {
-            const c_owner = owner.core;
+            const c_owner = owner.pty_vt;
             std.debug.assert(c_owner.read_start == c_owner.read_end);
             @memcpy(c_owner.reads[0..bytes.len], bytes);
             c_owner.read_start = 0;
@@ -3702,12 +3702,12 @@ test "legacy and DEC synchronized begins refresh the bounded host deadline witho
     const start = 100 * std.time.ns_per_ms;
     const first = try Check.step(&state, "\x1bP=1s\x1b\\", start);
     try std.testing.expect(!first.synchronized_output.ended);
-    try std.testing.expect(core.terminal.synchronizedOutput());
-    const revision = core.terminal.semanticSequence();
+    try std.testing.expect(pty_vt_state.terminal.synchronizedOutput());
+    const revision = pty_vt_state.terminal.semanticSequence();
     const repeat_at = start + 900 * std.time.ns_per_ms;
     const repeated = try Check.step(&state, "\x1b[?2026h", repeat_at);
     try std.testing.expect(!repeated.synchronized_output.ended);
-    try std.testing.expectEqual(revision, core.terminal.semanticSequence());
+    try std.testing.expectEqual(revision, pty_vt_state.terminal.semanticSequence());
     try std.testing.expectEqual(@as(?i32, 1000), state.output_gate.waitMs(repeat_at));
     const old_deadline = try Check.step(&state, "", start + std.time.ns_per_s);
     try std.testing.expect(!old_deadline.synchronized_output.ended);
@@ -3716,15 +3716,15 @@ test "legacy and DEC synchronized begins refresh the bounded host deadline witho
     const elapsed = try Check.step(&state, "", final_deadline);
     try std.testing.expect(!elapsed.synchronized_output.ended);
     try std.testing.expect(state.output_gate.released(true));
-    try std.testing.expect(core.terminal.synchronizedOutput());
-    try std.testing.expectEqual(revision, core.terminal.semanticSequence());
+    try std.testing.expect(pty_vt_state.terminal.synchronizedOutput());
+    try std.testing.expectEqual(revision, pty_vt_state.terminal.semanticSequence());
     const rearm = try Check.step(&state, "\x90=1sreserved\x9c", final_deadline + 1);
     try std.testing.expect(!rearm.synchronized_output.ended);
     try std.testing.expect(!state.output_gate.released(true));
-    try std.testing.expectEqual(revision, core.terminal.semanticSequence());
+    try std.testing.expectEqual(revision, pty_vt_state.terminal.semanticSequence());
     const ended = try Check.step(&state, "\x1bP=2s\x1b\\", final_deadline + 2);
     try std.testing.expect(ended.synchronized_output.ended);
-    try std.testing.expect(!core.terminal.synchronizedOutput());
+    try std.testing.expect(!pty_vt_state.terminal.synchronizedOutput());
     try std.testing.expect(state.output_gate.released(false));
     try std.testing.expectEqual(@as(?i32, null), state.output_gate.waitMs(final_deadline + 2));
 }
@@ -3856,13 +3856,13 @@ test "Kitty paste event retries atomically behind replies and excludes bracketed
     defer broker.deinit();
     broker.paste_events = true;
     broker.payload_reads = true;
-    const core = try a.create(pty_vt.Core);
-    defer a.destroy(core);
-    core.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
-    try vt.Terminal.initWithHistoryInto(&core.terminal, a, 2, 8, 0);
-    defer core.terminal.deinit();
-    core.terminal.setPasteEventConsumer(true);
-    const owner = core.terminal.observation().occurrenceIdentity();
+    const pty_vt_state = try a.create(pty_vt.PtyVt);
+    defer a.destroy(pty_vt_state);
+    pty_vt_state.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
+    try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, a, 2, 8, 0);
+    defer pty_vt_state.terminal.deinit();
+    pty_vt_state.terminal.setPasteEventConsumer(true);
+    const owner = pty_vt_state.terminal.observation().occurrenceIdentity();
     broker.setFocus(owner, 0);
     const wake_fd = try host_wake.open();
     defer host_wake.close(wake_fd);
@@ -3870,7 +3870,7 @@ test "Kitty paste event retries atomically behind replies and excludes bracketed
         .allocator = a,
         .program_status_index = host_status.Index.init(a),
         .io = threaded.io(),
-        .core = core,
+        .pty_vt = pty_vt_state,
         .broker = &broker,
         .occurrence_identity = owner,
         .projection = undefined,
@@ -3881,35 +3881,35 @@ test "Kitty paste event retries atomically behind replies and excludes bracketed
     defer state.program_status_index.deinit();
     defer state.cancelPending();
 
-    try std.testing.expect((try core.terminal.feed("\x1b[?2004;5522h\x1b[5n")).stateChanged());
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?2004;5522h\x1b[5n")).stateChanged());
     const secret = "0123456789abcdef0123456789abcdef";
     const bytes = try vt.Terminal.encodeKittyPaste(a, .clipboard, &.{"text/plain"}, secret);
     defer a.free(bytes);
     const now: u64 = @intCast(std.Io.Clock.awake.now(state.io).toNanoseconds());
-    const mode = core.terminal.pasteEventGeneration().?;
+    const mode = pty_vt_state.terminal.pasteEventGeneration().?;
     const event = broker.reservePaste(owner, mode, .clipboard, secret, now).?;
-    core.writes.count = core.writes.bytes.len - bytes.len;
+    pty_vt_state.writes.count = pty_vt_state.writes.bytes.len - bytes.len;
     try state.submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
     try state.submit(.{ .selection_paste = .{ .bytes = "late plain text" } });
     try state.submit(.{ .input = .{ .bytes = "next" } });
     try std.testing.expectEqual(State.QueueTurn.backpressured, try state.applyQueued());
     try std.testing.expect(broker.pasteDelivery(event, now, .check));
-    try std.testing.expectEqual(bytes.len, core.writeRoom());
-    try std.testing.expectEqualStrings("\x1b[0n", core.terminal.replyBytes());
-    core.writes = .{};
+    try std.testing.expectEqual(bytes.len, pty_vt_state.writeRoom());
+    try std.testing.expectEqualStrings("\x1b[0n", pty_vt_state.terminal.replyBytes());
+    pty_vt_state.writes = .{};
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
     try std.testing.expect(!broker.pasteDelivery(event, now, .check));
     const expected = try std.mem.concat(a, u8, &.{ "\x1b[0n", bytes, "next" });
     defer a.free(expected);
-    try std.testing.expectEqualStrings(expected, core.writes.bytes[0..core.writes.count]);
+    try std.testing.expectEqualStrings(expected, pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
 
-    core.writes = .{};
+    pty_vt_state.writes = .{};
     const stale = broker.reservePaste(owner, mode, .clipboard, secret, now).?;
     try state.submit(.{ .selection_paste = .{ .bytes = bytes, .event = stale } });
-    try std.testing.expect((try core.terminal.feed("\x1b[?5522l")).stateChanged());
+    try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?5522l")).stateChanged());
     try state.submit(.{ .selection_paste = .{ .bytes = "plain" } });
     try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
-    try std.testing.expectEqualStrings("\x1b[200~plain\x1b[201~", core.writes.bytes[0..core.writes.count]);
+    try std.testing.expectEqualStrings("\x1b[200~plain\x1b[201~", pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
 }
 
 test "Kitty queued paste rechecks selection and mode authority before ordered admission" {
@@ -3926,13 +3926,13 @@ test "Kitty queued paste rechecks selection and mode authority before ordered ad
         defer broker.deinit();
         broker.paste_events = true;
         broker.payload_reads = true;
-        const core = try a.create(pty_vt.Core);
-        defer a.destroy(core);
-        core.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
-        try vt.Terminal.initWithHistoryInto(&core.terminal, a, 2, 8, 0);
-        defer core.terminal.deinit();
-        core.terminal.setPasteEventConsumer(true);
-        const owner = core.terminal.observation().occurrenceIdentity();
+        const pty_vt_state = try a.create(pty_vt.PtyVt);
+        defer a.destroy(pty_vt_state);
+        pty_vt_state.* = .{ .allocator = a, .transport = undefined, .terminal = undefined };
+        try vt.Terminal.initWithHistoryInto(&pty_vt_state.terminal, a, 2, 8, 0);
+        defer pty_vt_state.terminal.deinit();
+        pty_vt_state.terminal.setPasteEventConsumer(true);
+        const owner = pty_vt_state.terminal.observation().occurrenceIdentity();
         const selections = clipboard_broker.Broker.Selections{ .primary = .ready };
         try std.testing.expect(broker.updateFocus(owner, selections, 0));
         const wake_fd = try host_wake.open();
@@ -3941,7 +3941,7 @@ test "Kitty queued paste rechecks selection and mode authority before ordered ad
             .allocator = a,
             .program_status_index = host_status.Index.init(a),
             .io = threaded.io(),
-            .core = core,
+            .pty_vt = pty_vt_state,
             .broker = &broker,
             .occurrence_identity = owner,
             .projection = undefined,
@@ -3951,21 +3951,21 @@ test "Kitty queued paste rechecks selection and mode authority before ordered ad
         };
         defer state.program_status_index.deinit();
         defer state.cancelPending();
-        try std.testing.expect((try core.terminal.feed("\x1b[?2004;5522h\x1b[?5522s\x1b[5n")).stateChanged());
-        const mode = core.terminal.pasteEventGeneration().?;
+        try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?2004;5522h\x1b[?5522s\x1b[5n")).stateChanged());
+        const mode = pty_vt_state.terminal.pasteEventGeneration().?;
         const now: u64 = @intCast(std.Io.Clock.awake.now(state.io).toNanoseconds());
         const bytes = try vt.Terminal.encodeKittyPaste(a, location, &.{"a"}, secret);
         defer a.free(bytes);
         const event = broker.reservePaste(owner, mode, location, secret, now).?;
-        @memset(&core.writes.bytes, 'P');
-        core.writes.count = core.writes.bytes.len - bytes.len;
+        @memset(&pty_vt_state.writes.bytes, 'P');
+        pty_vt_state.writes.count = pty_vt_state.writes.bytes.len - bytes.len;
         try state.submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
         try std.testing.expectEqual(State.QueueTurn.backpressured, try state.applyQueued());
         try std.testing.expect(broker.pasteDelivery(event, now, .check));
         try std.testing.expect(!broker.pastes.get(location).?.delivered);
-        try std.testing.expectEqualStrings("\x1b[0n", core.terminal.replyBytes());
-        try std.testing.expectEqual(core.writes.bytes.len - bytes.len, core.writes.count);
-        for (core.writes.bytes[0..core.writes.count]) |byte| try std.testing.expectEqual(@as(u8, 'P'), byte);
+        try std.testing.expectEqualStrings("\x1b[0n", pty_vt_state.terminal.replyBytes());
+        try std.testing.expectEqual(pty_vt_state.writes.bytes.len - bytes.len, pty_vt_state.writes.count);
+        for (pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]) |byte| try std.testing.expectEqual(@as(u8, 'P'), byte);
         const other = if (location == .clipboard) vt.Terminal.KittyLocation.primary else .clipboard;
         const new_bytes = try vt.Terminal.encodeKittyPaste(a, location, &.{"a"}, newer_secret);
         defer a.free(new_bytes);
@@ -3980,11 +3980,11 @@ test "Kitty queued paste rechecks selection and mode authority before ordered ad
                 const changed = broker.supersede(other);
                 try std.testing.expect(changed == (other == .clipboard));
             },
-            .cycle => try std.testing.expect((try core.terminal.feed("\x1b[?5522l\x1b[?5522h")).stateChanged()),
-            .restore => try std.testing.expect((try core.terminal.feed("\x1b[?5522l\x1b[?5522r")).stateChanged()),
+            .cycle => try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?5522l\x1b[?5522h")).stateChanged()),
+            .restore => try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?5522l\x1b[?5522r")).stateChanged()),
             .reset => {
-                core.terminal.hardReset();
-                try std.testing.expect((try core.terminal.feed("\x1b[?2004;5522h")).stateChanged());
+                pty_vt_state.terminal.hardReset();
+                try std.testing.expect((try pty_vt_state.terminal.feed("\x1b[?2004;5522h")).stateChanged());
             },
             .refocus => {
                 try std.testing.expect(broker.updateFocus(null, selections, now));
@@ -3996,36 +3996,36 @@ test "Kitty queued paste rechecks selection and mode authority before ordered ad
             },
         }
         try state.submit(.{ .input = .{ .bytes = "tail" } });
-        core.writes = .{};
+        pty_vt_state.writes = .{};
         try std.testing.expectEqual(State.QueueTurn.empty, try state.applyQueued());
         const delivered = change == .keep or change == .other or change == .newer;
         const listing = if (change == .newer) new_bytes else bytes;
         const expected = try std.mem.concat(a, u8, &.{ "\x1b[0n", if (delivered) listing else "", "tail" });
         defer a.free(expected);
-        try std.testing.expectEqualStrings(expected, core.writes.bytes[0..core.writes.count]);
+        try std.testing.expectEqualStrings(expected, pty_vt_state.writes.bytes[0..pty_vt_state.writes.count]);
         if (delivered) try std.testing.expect(broker.pastes.get(location).?.delivered);
         // A retired or invalidated notification cannot authorize its read. A
         // delivered notification authorizes exactly one read, even on failure.
         const loc = if (location == .primary) ":loc=primary" else "";
         const request = try std.fmt.allocPrint(a, "\x1b]5522;type=read{s}:id=r:name=YQ==:pw={s};YQ==\x07", .{ loc, if (change == .newer) newer64 else secret64 });
         defer a.free(request);
-        try std.testing.expect((try core.terminal.feed(request)).stateChanged());
-        try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&core.terminal, now));
+        try std.testing.expect((try pty_vt_state.terminal.feed(request)).stateChanged());
+        try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&pty_vt_state.terminal, now));
         if (delivered) {
             try std.testing.expect(broker.prompt(now) == null);
             const ticket = broker.noticeFor(owner).?.read;
             const admission = broker.takeRead(ticket, now).?;
             try std.testing.expectEqualDeep(selected_event.digest, admission.authority.paste);
             try std.testing.expect(broker.recordRead(ticket, null, now));
-            try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&core.terminal, now));
-            try core.terminal.consumeReplyBytes(core.terminal.replyBytes().len);
-            try std.testing.expect((try core.terminal.feed(request)).stateChanged());
-            try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&core.terminal, now));
+            try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&pty_vt_state.terminal, now));
+            try pty_vt_state.terminal.consumeReplyBytes(pty_vt_state.terminal.replyBytes().len);
+            try std.testing.expect((try pty_vt_state.terminal.feed(request)).stateChanged());
+            try std.testing.expectEqual(clipboard_broker.Service.waiting, try broker.service(&pty_vt_state.terminal, now));
         }
         try std.testing.expect(broker.noticeFor(owner).? == .prompt);
         const prompt = broker.prompt(now).?.ticket;
         try std.testing.expect(broker.decide(prompt, .deny, now));
-        try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&core.terminal, now));
-        try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=r\x1b\\", core.terminal.replyBytes());
+        try std.testing.expectEqual(clipboard_broker.Service.progressed, try broker.service(&pty_vt_state.terminal, now));
+        try std.testing.expectEqualStrings("\x1b]5522;type=read:status=EPERM:id=r\x1b\\", pty_vt_state.terminal.replyBytes());
     };
 }

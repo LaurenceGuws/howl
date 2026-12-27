@@ -389,26 +389,26 @@ test "terminal consequence replies pass through PTY before subsequent input" {
     const allocator = std.testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
-    const core = try allocator.create(pty_vt.Core);
-    defer allocator.destroy(core);
-    try core.initInto(allocator, std.testing.environ, .{
+    const pty_vt_state = try allocator.create(pty_vt.PtyVt);
+    defer allocator.destroy(pty_vt_state);
+    try pty_vt_state.initInto(allocator, std.testing.environ, .{
         .shell = "/bin/sh",
         .command = "stty raw -echo; printf '\\033]52;c;?\\007\\033]22;?\\007\\033[?996n\\033[19t\\033]0;WAITING\\007'; actual=$(dd bs=1 count=45 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'); if [ \"$actual\" = '1b5d35323b633b1b5c1b5d32323b64656661756c741b5c1b5b3f3939373b316e1b5b393b343b3230744c415445' ]; then printf '\\033]0;REPLIED\\007'; else printf '\\033]0;WRONG\\007'; fi; sleep 2",
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
     }, .{ .width = 8, .height = 16 });
-    defer core.deinit();
+    defer pty_vt_state.deinit();
     var success = false;
     var sent_later_input = false;
     for (0..5000) |_| {
         const now: u64 = @intCast(std.Io.Clock.awake.now(threaded.io()).toNanoseconds());
-        const result = try core.service(true, true, now);
-        var desktop = try drain(&core.terminal, allocator, .dark, &statuses);
+        const result = try pty_vt_state.service(true, true, now);
+        var desktop = try drain(&pty_vt_state.terminal, allocator, .dark, &statuses);
         desktop.deinit(allocator);
-        if (core.terminal.title()) |title| {
+        if (pty_vt_state.terminal.title()) |title| {
             if (std.mem.eql(u8, title, "WAITING") and !sent_later_input) {
-                try core.input(.{ .bytes = "LATE" });
+                try pty_vt_state.input(.{ .bytes = "LATE" });
                 sent_later_input = true;
             }
             if (std.mem.eql(u8, title, "REPLIED")) {
@@ -422,7 +422,7 @@ test "terminal consequence replies pass through PTY before subsequent input" {
     }
     try std.testing.expect(success);
     try std.testing.expect(sent_later_input);
-    try std.testing.expectEqual(@as(u16, 0), core.terminal.consequenceCount());
+    try std.testing.expectEqual(@as(u16, 0), pty_vt_state.terminal.consequenceCount());
 }
 
 test "clipboard allocation pressure retains the exact FIFO head until successful direct retry" {

@@ -38,7 +38,7 @@ pub const Geometry = struct {
     cell_size: vt.Terminal.CellPixelSize,
 };
 
-/// Lifetime owner sits beside the canonical PTY/VT Core, never in the GUI.
+/// Lifetime owner sits beside the canonical PTY/VT PtyVt, never in the GUI.
 /// The caller must keep `canonical` address-stable until this owner is retired.
 pub const Projection = struct {
     allocator: std.mem.Allocator,
@@ -79,19 +79,19 @@ pub const Projection = struct {
     /// Retain the old Text/output owner until all fallible work succeeds.
     /// Font staging can wait on a shared Text claim, matching the current app contract.
     /// The caller serializes this with canonical service and output preparation.
-    pub fn reconfigure(self: *Projection, core: *pty_vt.Core, store: *output.PresentationStore, config: state.SharedConfig, target: Target) ConfigureError!Geometry {
-        return self.reconfigureWith(core, core, store, config, target);
+    pub fn reconfigure(self: *Projection, pty_vt_state: *pty_vt.PtyVt, store: *output.PresentationStore, config: state.SharedConfig, target: Target) ConfigureError!Geometry {
+        return self.reconfigureWith(pty_vt_state, pty_vt_state, store, config, target);
     }
 
     // zig-audit: acknowledge anytype
-    // reason: The actual app Core and a scripted resize failure prove the same atomic stage/commit path.
-    fn reconfigureWith(self: *Projection, core: *pty_vt.Core, resizer: anytype, store: *output.PresentationStore, config: state.SharedConfig, target: Target) ConfigureError!Geometry {
-        if (self.canonical != &core.terminal) return error.InvalidOwner;
-        if (core.inputBlocked()) return error.InputPending;
+    // reason: The actual app PtyVt and a scripted resize failure prove the same atomic stage/commit path.
+    fn reconfigureWith(self: *Projection, pty_vt_state: *pty_vt.PtyVt, resizer: anytype, store: *output.PresentationStore, config: state.SharedConfig, target: Target) ConfigureError!Geometry {
+        if (self.canonical != &pty_vt_state.terminal) return error.InvalidOwner;
+        if (pty_vt_state.inputBlocked()) return error.InputPending;
         const next_generation = std.math.add(u64, self.presentation_generation, 1) catch return error.GenerationOverflow;
         const resolved = output.presentationStoreCellSize(store);
         const cell: vt.Terminal.CellPixelSize = .{ .width = resolved.width, .height = resolved.height };
-        const current = core.terminal.semanticView(0);
+        const current = pty_vt_state.terminal.semanticView(0);
         const rows, const columns = switch (target) {
             .current => .{ current.rows, current.cols },
             .grid => |grid| .{ grid.rows, grid.columns },
@@ -106,7 +106,7 @@ pub const Projection = struct {
         var replacement = try self.direct.stageWorkingShared(store, config, rows, columns);
         defer self.direct.discardWorking(&replacement);
 
-        const previous_cell = core.terminal.cellPixelSize().?;
+        const previous_cell = pty_vt_state.terminal.cellPixelSize().?;
         if (current.rows != rows or current.cols != columns or
             previous_cell.width != cell.width or previous_cell.height != cell.height)
             try resizer.resizeGeometry(rows, columns, cell);
@@ -284,21 +284,21 @@ test "app-owned shared font reconfigure rolls back stage and PTY failure before 
     const next_cell = output.presentationStoreCellSize(next);
     try std.testing.expect(next_cell.width > initial_cell.width);
 
-    const core = try allocator.create(pty_vt.Core);
-    defer allocator.destroy(core);
-    try core.initInto(allocator, std.testing.environ, .{
+    const pty_vt_state = try allocator.create(pty_vt.PtyVt);
+    defer allocator.destroy(pty_vt_state);
+    try pty_vt_state.initInto(allocator, std.testing.environ, .{
         .shell = "/bin/sh",
         .command = "sleep 30",
         .rows = 2,
         .columns = 4,
         .history_rows = 8,
     }, .{ .width = initial_cell.width, .height = initial_cell.height });
-    defer core.deinit();
-    const projection = try Projection.create(allocator, &core.terminal, first, .{ .history_capacity = 8 });
+    defer pty_vt_state.deinit();
+    const projection = try Projection.create(allocator, &pty_vt_state.terminal, first, .{ .history_capacity = 8 });
     defer projection.destroy();
     try std.testing.expectEqual(@as(u32, 2), output.presentationStoreReferences(first));
     try std.testing.expectEqual(@as(u32, 1), output.presentationStoreReferences(next));
-    try std.testing.expect((try core.terminal.feed("OLD")).stateChanged());
+    try std.testing.expect((try pty_vt_state.terminal.feed("OLD")).stateChanged());
     try projection.prepare(0);
     const held = try projection.hold();
     var pinned: ?Frame = held;
@@ -307,12 +307,12 @@ test "app-owned shared font reconfigure rolls back stage and PTY failure before 
     defer if (pinned) |frame| projection.release(frame) catch unreachable;
     const glyphs = try allocator.dupe(output.commands.Command, held.snapshot.glyphs[0]);
     defer allocator.free(glyphs);
-    const revision = core.terminal.semanticSequence();
+    const revision = pty_vt_state.terminal.semanticSequence();
 
     const invalid: state.SharedConfig = .{ .history_capacity = 8, .command_limit = std.math.maxInt(usize) };
-    try std.testing.expectError(error.InvalidCommandLimit, projection.reconfigure(core, next, invalid, .current));
+    try std.testing.expectError(error.InvalidCommandLimit, projection.reconfigure(pty_vt_state, next, invalid, .current));
     try std.testing.expectEqual(@as(u32, 1), output.presentationStoreReferences(next));
-    try std.testing.expectEqual(revision, core.terminal.semanticSequence());
+    try std.testing.expectEqual(revision, pty_vt_state.terminal.semanticSequence());
     try std.testing.expectEqual(@as(u64, 1), projection.presentation_generation);
 
     const Failure = struct {
@@ -324,30 +324,30 @@ test "app-owned shared font reconfigure rolls back stage and PTY failure before 
     };
     var failure: Failure = .{};
     const config: state.SharedConfig = .{ .history_capacity = 8 };
-    try std.testing.expectError(error.ResizeFailed, projection.reconfigureWith(core, &failure, next, config, .{ .grid = .{ .rows = 3, .columns = 5 } }));
+    try std.testing.expectError(error.ResizeFailed, projection.reconfigureWith(pty_vt_state, &failure, next, config, .{ .grid = .{ .rows = 3, .columns = 5 } }));
     try std.testing.expectEqual(@as(usize, 1), failure.calls);
     try std.testing.expectEqual(@as(u32, 1), output.presentationStoreReferences(next));
     try std.testing.expectEqual(@as(u32, 2), output.presentationStoreReferences(first));
-    try std.testing.expectEqual(revision, core.terminal.semanticSequence());
-    try std.testing.expectEqual(@as(u16, 2), core.terminal.semanticView(0).rows);
-    try std.testing.expectEqual(@as(u32, initial_cell.width), core.terminal.cellPixelSize().?.width);
+    try std.testing.expectEqual(revision, pty_vt_state.terminal.semanticSequence());
+    try std.testing.expectEqual(@as(u16, 2), pty_vt_state.terminal.semanticView(0).rows);
+    try std.testing.expectEqual(@as(u32, initial_cell.width), pty_vt_state.terminal.cellPixelSize().?.width);
     try std.testing.expect(projection.direct.leased);
     try std.testing.expectEqualDeep(glyphs, held.snapshot.glyphs[0]);
 
     projection.presentation_generation = std.math.maxInt(u64);
-    try std.testing.expectError(error.GenerationOverflow, projection.reconfigure(core, next, config, .current));
+    try std.testing.expectError(error.GenerationOverflow, projection.reconfigure(pty_vt_state, next, config, .current));
     projection.presentation_generation = 1;
     try std.testing.expectEqual(@as(u32, 1), output.presentationStoreReferences(next));
-    try std.testing.expectError(error.InvalidDimensions, projection.reconfigure(core, next, config, .{ .surface = .{ .width = 0, .height = 100 } }));
+    try std.testing.expectError(error.InvalidDimensions, projection.reconfigure(pty_vt_state, next, config, .{ .surface = .{ .width = 0, .height = 100 } }));
     try std.testing.expectEqual(@as(u32, 1), output.presentationStoreReferences(next));
 
-    const geometry = try projection.reconfigure(core, next, config, .{ .grid = .{ .rows = 3, .columns = 5 } });
+    const geometry = try projection.reconfigure(pty_vt_state, next, config, .{ .grid = .{ .rows = 3, .columns = 5 } });
     try std.testing.expectEqual(@as(u16, 3), geometry.rows);
     try std.testing.expectEqual(@as(u16, 5), geometry.columns);
     try std.testing.expectEqual(@as(u32, next_cell.width), geometry.cell_size.width);
     try std.testing.expectEqual(@as(u64, 2), projection.presentation_generation);
-    try std.testing.expectEqual(@as(u16, 3), core.terminal.semanticView(0).rows);
-    try std.testing.expectEqual(@as(u16, 5), core.terminal.semanticView(0).cols);
+    try std.testing.expectEqual(@as(u16, 3), pty_vt_state.terminal.semanticView(0).rows);
+    try std.testing.expectEqual(@as(u16, 5), pty_vt_state.terminal.semanticView(0).cols);
     try std.testing.expectEqual(@as(u32, 1), output.presentationStoreReferences(first));
     try std.testing.expectEqual(@as(u32, 2), output.presentationStoreReferences(next));
     try std.testing.expectEqualDeep(glyphs, held.snapshot.glyphs[0]);
@@ -358,7 +358,7 @@ test "app-owned shared font reconfigure rolls back stage and PTY failure before 
     try std.testing.expectEqual(next_cell.width, fresh.snapshot.cell_width);
     try std.testing.expect(fresh.serial > held.serial);
     try std.testing.expectError(error.InvalidLease, projection.release(held));
-    const unchanged = try projection.reconfigure(core, next, config, .{ .surface = .{
+    const unchanged = try projection.reconfigure(pty_vt_state, next, config, .{ .surface = .{
         .width = @intCast(@as(u32, next_cell.width) * 5),
         .height = @intCast(@as(u32, next_cell.height) * 3),
     } });

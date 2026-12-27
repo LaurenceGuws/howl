@@ -43257,7 +43257,7 @@ reconciliation:
     - howl-vt/src/terminal.zig:declineKittyClipboard
     - howl-vt/src/terminal.zig:applyReportEvent
     - howl-app/src/consequences.zig:drain
-    - howl-app/src/pty_vt.zig:Core
+    - howl-app/src/pty_vt.zig:PtyVt
     tests:
     - file: howl-vt/test/unit/terminal_osc_test.zig
       test: Kitty service retains an unallocated clipboard packet behind older requests before the unread suffix
