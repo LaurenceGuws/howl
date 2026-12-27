@@ -1,6 +1,5 @@
 //! Canonical final output vocabulary and stateless validation. No VT/Text/Renderer dependency.
 const std = @import("std");
-const validation = @import("validation.zig");
 /// Reports malformed frame geometry, resource syntax, residency, or caller storage.
 pub const Error = error{
     InvalidSurface,
@@ -69,7 +68,7 @@ pub const ResourceRef = struct {
     /// Rejects reserved identity or generation values.
     pub fn validate(self: ResourceRef) error{ InvalidIdentity, InvalidGeneration }!void {
         try self.resource.validate();
-        try validation.localIdentity(try self.resource.identity(), @backingInt(self.generation));
+        if (@backingInt(self.generation) == 0) return error.InvalidGeneration;
     }
 };
 
@@ -207,11 +206,12 @@ pub fn validateResourceView(value: ResourceView) Error!void {
 
 /// Validate an external extent and optional source rectangle.
 pub fn validateExtent(size: Size, source: ?SourceRect) Error!void {
-    if (source) |value| {
-        validation.extent(size.width, size.height, value.x, value.y, value.width, value.height) catch |err| return err;
-    } else {
-        validation.extent(size.width, size.height, null, null, null, null) catch |err| return err;
-    }
+    if (size.width == 0 or size.height == 0) return error.ExtentMismatch;
+    const value = source orelse return;
+    if (value.width == 0 or value.height == 0) return error.ExtentMismatch;
+    const right = std.math.add(u32, value.x, value.width) catch return error.ArithmeticOverflow;
+    const bottom = std.math.add(u32, value.y, value.height) catch return error.ArithmeticOverflow;
+    if (right > size.width or bottom > size.height) return error.ExtentMismatch;
 }
 
 /// Wide integer rectangle edges used for checked intersections.

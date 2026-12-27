@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
 
     // Pure final vocabulary/validation proofs never load Text or the optional owner.
-    for ([_][]const u8{ "commands", "validation", "limits" }) |leaf| {
+    for ([_][]const u8{ "commands", "limits" }) |leaf| {
         const leaf_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/output/{s}.zig", .{leaf})), .target = target, .optimize = optimize });
         const leaf_tests = b.addTest(.{ .name = b.fmt("howl-vt-output-{s}", .{leaf}), .root_module = leaf_module, .use_llvm = false, .use_lld = false });
         check.dependOn(&leaf_tests.step);
