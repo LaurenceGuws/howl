@@ -179,6 +179,8 @@ const VtDigest = struct {
     cols: u16,
     history_count: u32,
     alt_active: bool,
+    cursor_row: u16,
+    cursor_col: u16,
 };
 
 const ParserOutput = struct {
@@ -221,6 +223,7 @@ pub fn defaultOptions(events_max: ?OpCount) DeterminismOptions {
 
 /// Runs the deterministic protocol smoke corpus.
 pub fn runSmoke(gpa: std.mem.Allocator) !void {
+    try verifyCursorObservation(gpa);
     const seeds = [_]u64{
         0x70726f746f3031,
         0x70726f746f3032,
@@ -341,10 +344,16 @@ fn assertTerminalDeterminism(gpa: std.mem.Allocator, bytes: []const u8, rand: st
     const chunked = try runTerminal(gpa, bytes, .chunked, rand, max_chunk_len);
 
     if (!std.meta.eql(whole, bytewise) or !std.meta.eql(whole, chunked)) {
-        std.log.err("protocol terminal mismatch whole_hash={} bytewise_hash={} chunked_hash={}", .{
+        std.log.err("protocol terminal mismatch whole_hash={} bytewise_hash={} chunked_hash={} whole_cursor={d},{d} bytewise_cursor={d},{d} chunked_cursor={d},{d}", .{
             whole.hash,
             bytewise.hash,
             chunked.hash,
+            whole.cursor_row,
+            whole.cursor_col,
+            bytewise.cursor_row,
+            bytewise.cursor_col,
+            chunked.cursor_row,
+            chunked.cursor_col,
         });
         return error.TerminalDeterminismMismatch;
     }
@@ -475,7 +484,20 @@ fn digestTerminal(terminal: *Terminal) VtDigest {
         .cols = view.cols,
         .history_count = history_count,
         .alt_active = view.is_alternate_screen,
+        .cursor_row = view.cursor_row,
+        .cursor_col = view.cursor_col,
     };
+}
+
+fn verifyCursorObservation(gpa: std.mem.Allocator) !void {
+    var terminal = try Terminal.initWithHistory(gpa, 24, 80, 256);
+    defer terminal.deinit();
+    const before = digestTerminal(&terminal);
+    if (before.cursor_row != 0 or before.cursor_col != 0) return error.CursorOracleInvalidInitialPosition;
+    try feedChecked(&terminal, "\x1b[2;3H");
+    const after = digestTerminal(&terminal);
+    if (after.cursor_row != 1 or after.cursor_col != 2 or after.hash != before.hash or std.meta.eql(before, after))
+        return error.CursorOracleMissedMovement;
 }
 
 fn hashCell(hasher: *std.hash.Fnv1a_64, cell: Cell) void {
