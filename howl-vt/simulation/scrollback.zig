@@ -46,12 +46,6 @@ pub const PreservationOptions = struct {
     churn_ops: ScenarioOpCount = 400,
 };
 
-/// Names canonical-content preservation failure.
-pub const InvariantError = error{
-    RowBelowMinimum,
-    ColBelowMinimum,
-};
-
 /// Proves canonical content survives bounded seeded geometry/history churn.
 pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options: PreservationOptions) !void {
     var phase: enum { initialization, warmup, baseline, churn, restore } = .initialization;
@@ -96,19 +90,16 @@ pub fn runCanonicalPreservation(allocator: std.mem.Allocator, seed: u64, options
             logBreakpoint(churn_idx, pre_state, step, before, actual, summarizeCoreState(&vt));
             return error.CanonicalContentMismatch;
         }
-
-        try ensureCoreInvariants(&vt);
     }
 
     phase = .restore;
     event = options.churn_ops;
     const restore_pre_state = summarizeCoreState(&vt);
-    try vt.resize(options.initial_rows, options.initial_cols);
+    try resizeChecked(&vt, options.initial_rows, options.initial_cols);
     const restore_step: ChurnStep = .{ .resize = .{
         .rows = options.initial_rows,
         .cols = options.initial_cols,
     } };
-    try ensureCoreInvariants(&vt);
 
     const after = try canonicalLogicalHash(allocator, &vt);
     if (after != before) {
@@ -158,7 +149,7 @@ fn feedChecked(vt: *Terminal, bytes: []const u8) !void {
 fn applyResizeStep(vt: *Terminal, rand: std.Random) !ChurnStep {
     const rows = RowsMin + rand.uintLessThan(u16, RowsMax - RowsMin + 1);
     const cols = ColsMin + rand.uintLessThan(u16, ColsMax - ColsMin + 1);
-    try vt.resize(rows, cols);
+    try resizeChecked(vt, rows, cols);
     return .{ .resize = .{ .rows = rows, .cols = cols } };
 }
 
@@ -175,9 +166,9 @@ fn applyZoomJitterStep(vt: *Terminal, rand: std.Random) !ChurnStep {
         const delta_cols: i16 = @as(i16, @intCast(rand.uintLessThan(u8, 19))) - 9;
         end_rows = clampDimI16(cur_rows, delta_rows, RowsMin, RowsMax);
         end_cols = clampDimI16(cur_cols, delta_cols, ColsMin, ColsMax);
-        try vt.resize(end_rows, end_cols);
+        try resizeChecked(vt, end_rows, end_cols);
     }
-    try vt.resize(cur_rows, cur_cols);
+    try resizeChecked(vt, cur_rows, cur_cols);
     return .{ .zoom_jitter = .{
         .start_rows = cur_rows,
         .start_cols = cur_cols,
@@ -193,10 +184,15 @@ fn clampDimI16(base: u16, delta: i16, min_v: u16, max_v: u16) u16 {
     return @intCast(clamped);
 }
 
-fn ensureCoreInvariants(vt: *const Terminal) InvariantError!void {
+// Content preservation alone would also accept an ignored resize. Observe
+// every requested geometry, including intermediate jitter and restoration.
+fn resizeChecked(vt: *Terminal, rows: u16, cols: u16) !void {
+    try vt.resize(rows, cols);
     const view = vt.semanticView(0);
-    if (view.rows < RowsMin) return error.RowBelowMinimum;
-    if (view.cols < ColsMin) return error.ColBelowMinimum;
+    if (view.rows != rows or view.cols != cols) {
+        std.debug.print("resize mismatch requested={d}x{d} observed={d}x{d}\n", .{ rows, cols, view.rows, view.cols });
+        return error.ResizeGeometryMismatch;
+    }
 }
 
 fn canonicalLogicalHash(allocator: std.mem.Allocator, vt: *const Terminal) !u64 {
