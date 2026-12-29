@@ -214,7 +214,7 @@ pub fn syncVisible(self: *Host) void {
         for (t.panes, 0..) |maybe_p, slot| if (maybe_p) |p| {
             const visible = panePotentiallyVisible(self, index, slot);
             if (!visible) {
-                p.canvas.invalidateContent();
+                p.canvas.hide();
                 p.motion.reset();
             }
             if (p.owner) |owner| owner.setVisible(visible) catch |failure| {

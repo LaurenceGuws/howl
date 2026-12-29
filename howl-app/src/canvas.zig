@@ -287,6 +287,17 @@ pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             }
         }
 
+        /// Hidden panes keep their exact cut, but not the CPU raster.
+        /// GPU target retirement remains fenced by the existing host path.
+        pub fn hide(self: *Self) void {
+            self.invalidateContent();
+            if (comptime cpu) {
+                self.allocator.free(self.pixels);
+                self.pixels = &.{};
+                self.size = .{ .width = 0, .height = 0 };
+            }
+        }
+
         /// Return the optional cache; the selected window target is not
         /// owned by a pane. Called outside all recording leases.
         pub fn releaseRetention(self: *Self) !void {
@@ -1424,6 +1435,20 @@ test "Wattle actual worker survives backend budget refusal and retries a new acc
     try target.end();
     try std.testing.expectEqualSlices(u8, original, bytes);
     pane.invalidateContent();
+    try pane.prepare();
+    try std.testing.expectEqual(info, pane.frame().?);
+    try std.testing.expectEqualSlices(u8, original, pane.pixels);
+    try std.testing.expectEqual(usage, renderer.usage());
+    pane.hide();
+    pane.hide();
+    try std.testing.expectEqual(@as(usize, 0), pane.pixels.len);
+    try std.testing.expectEqual(info, pane.frame().?);
+    try std.testing.expectEqual(usage, renderer.usage());
+    @memset(bytes, 0x55);
+    const hidden = try renderer.begin(try testTarget(bytes, info.surface), null);
+    try std.testing.expectError(error.UnpreparedContent, pane.draw(try hidden.canvas(), .{ .x = 0, .y = 0, .width = info.surface.width, .height = info.surface.height }, .hidden, 1, null));
+    try hidden.end();
+    for (bytes) |byte| try std.testing.expectEqual(@as(u8, 0x55), byte);
     try pane.prepare();
     try std.testing.expectEqual(info, pane.frame().?);
     try std.testing.expectEqualSlices(u8, original, pane.pixels);
