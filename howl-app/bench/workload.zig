@@ -1,5 +1,6 @@
 //! Bounds and validates the terminal-side TUI Zoo workload contract.
 const std = @import("std");
+const live = @import("live.zig");
 
 /// Independent producer lanes on a common output and terminal lattice.
 pub const Workload = enum { cells, cursor, rain, unicode };
@@ -52,6 +53,7 @@ pub const Track = struct {
     settle_ms: u32 = 750,
     render_node: []const u8 = "/dev/dri/renderD128",
     config_root: ?[]const u8 = null,
+    physical: ?live.Scope = null,
 
     /// Refuse unsupported combinations before admitting a display or producer.
     pub fn validate(self: Track) !void {
@@ -62,6 +64,7 @@ pub const Track = struct {
         if (self.sample_ms < 50 or self.sample_ms > 1000 or self.settle_ms > 10000) return error.TrackLimit;
         if (!std.fs.path.isAbsolute(self.render_node)) return error.InvalidPath;
         if (self.config_root) |root| if (!std.fs.path.isAbsolute(root)) return error.InvalidPath;
+        if (self.physical) |scope| try scope.validate();
         if (self.frames) |frames| {
             if (self.duration_ms != null or frames == 0 or frames > self.fps * 60) return error.TrackLimit;
         } else if (self.duration_ms) |duration| {

@@ -33,11 +33,37 @@ or sweep retains its plan before launching.
 A single trial can select an executable with `--binary`. Supply
 `--howl-bin` to evaluate a Howl candidate alongside other horses.
 Default selection resolves the installed horse from PATH. Every trial
-creates a fresh private display, D-Bus and XDG application state.
+creates fresh D-Bus and XDG application state. The default track owns
+a private display for the lifetime of each horse.
 Use an existing absolute evidence parent and a fresh trial directory.
 The calibrated configuration pack lives here; `--config-root` can select
 an alternate pack. Other horses use their private defaults. The inventory
-also identifies st and XTerm for a future X11 track.
+includes XTerm and st. Snowman's private session currently rejects XWayland,
+and its physical scoped launch supplies a Wayland connection only.
+
+## Physical Snowman track
+
+Use an empty visible workspace on a scale-one connector. Register a
+dedicated Snowman agent, request control of the workspace, wait for the
+operator to accept it, and select that workspace for the agent. Supply the
+same explicit selectors to calibration and race:
+
+```sh
+zig build benchmark:app -- calibrate --workspace 1 --agent race \
+  --socket /absolute/snowman-command.sock --incarnation SESSION_ID \
+  --monitor DP-1 /absolute/new-calibration howl foot kitty
+zig build benchmark:app -- race --workspace 1 --agent race \
+  --socket /absolute/snowman-command.sock --incarnation SESSION_ID \
+  --monitor DP-1 --cols 384 --rows 78 --exact-grid --fps 240 --frames 1920 \
+  /absolute/new-race /absolute/tui-zoo howl foot kitty
+```
+
+The runner observes the actual mode, refresh and panel-adjusted work area.
+Each Wayland horse receives its workspace-scoped connection through
+Snowman's launch command. The runner verifies placement and agent focus,
+then observes complete window retirement before admitting another horse.
+Remove the workspace control and dedicated agent when the race is over.
+Physical X11 clients require a separate compositor-owned admission path.
 
 ## Workloads
 
@@ -98,5 +124,4 @@ repetitions for a qualified ranking.
 
 The [historical track](../../tools/performance/README.md) documents physical
 placement and the earlier measurements. The shell runner was retired with
-its old WMIO interface. Physical and X11 tracks await native qualification
-through the relevant compositor owner.
+its old WMIO interface.

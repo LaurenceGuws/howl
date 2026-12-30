@@ -1,13 +1,38 @@
 # Terminal performance track
 
 The [native app racing runtime](../../howl-app/bench/README.md) owns new
-private Snowman workload trials and the configuration pack. Historical results
+Snowman workload trials and the configuration pack. Historical results
 and their measurement methodology remain below.
 
 [The October race](race.html) and the reports below describe specific historical
 builds. Their SDL results and launch instructions predate the Wattle migration.
 For the current host and supported build options, see the [app guide](../../howl-app/README.md).
 Compare results only within the stated build, workload and display conditions.
+
+## Physical Snowman race · 30 December 2026
+
+The native runner completed ten scoped trials on DP-1 (1920×1080, scale one,
+240 Hz, 1920×1018 work area). All five horses used the same 384×78 grid,
+1920 frames at 240 Hz and 128 writes per frame, in two reversed orders.
+The producer oracle matched across all trials. One WezTerm trial missed one
+producer slot. The three windows on the other workspace retained their
+identities. The scoped workspace was empty and its agent removed at completion.
+
+Mean of both trials (terminal root):
+
+| Horse | Idle PSS (MiB) | Settled loaded PSS (MiB) | Active CPU (% of one core) |
+|---|---:|---:|---:|
+| Foot | 23.2 | 24.1 | 13.7 |
+| Alacritty | 137.5 | 148.6 | 37.6 |
+| Howl | 121.1 | 142.1 | 57.7 |
+| Kitty | 140.4 | 149.1 | 63.6 |
+| WezTerm | 138.3 | 753.9 | 81.8 |
+
+These are installed-artifact observations with the other workspace in use.
+Producer cadence ranged from 239.873 to 239.998 Hz. The trial measures
+terminal resource consumption and producer progress; displayed cadence
+requires a separate presentation witness. Ghostty exited during scoped
+calibration. XTerm and st require an X11 admission path.
 
 ## Physical Hyprland Unicode race · 15 November
 

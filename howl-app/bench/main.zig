@@ -3,6 +3,7 @@ const std = @import("std");
 const cli = @import("cli");
 const process = @import("process");
 const workload = @import("workload.zig");
+const live = @import("live.zig");
 const Track = workload.Track;
 const Producer = workload.Producer;
 const metrics = @import("metrics.zig");
@@ -32,6 +33,11 @@ const display_options = [_]cli.Option{
     .{ .name = "render-node", .description = "Private Snowman render node", .kind = .text },
     .{ .name = "config-root", .description = "Absolute override of the calibrated config pack", .kind = .text },
     .{ .name = "howl-bin", .description = "Absolute Howl candidate used across a cohort", .kind = .text },
+    .{ .name = "workspace", .description = "Explicitly armed physical Snowman workspace", .kind = .unsigned },
+    .{ .name = "agent", .description = "Accepted control agent for the physical workspace", .kind = .text },
+    .{ .name = "socket", .description = "Exact physical Snowman command socket", .kind = .text },
+    .{ .name = "incarnation", .description = "Exact physical Snowman session incarnation", .kind = .text },
+    .{ .name = "monitor", .description = "Expected physical connector name", .kind = .text },
 };
 const track_options = display_options ++ [_]cli.Option{
     .{ .name = "cols", .description = "Workload columns (default 60)", .kind = .unsigned },
@@ -63,14 +69,14 @@ const evidence_arg: cli.Argument = .{ .name = "EVIDENCE", .description = "New ab
 const zoo_arg: cli.Argument = .{ .name = "TUI_ZOO", .description = "Absolute producer executable" };
 const grammar: G.Command = .{
     .name = "howl-bench",
-    .description = "Private terminal racing track",
+    .description = "Terminal racing track",
     .version_options = &.{},
     .children = &.{
         .{ .name = "doctor", .description = "Inventory installed horses and private track support", .action = .doctor, .options = &.{.{ .name = "tui-zoo", .description = "Verify a producer executable and its build receipt", .kind = .text }} },
         .{ .name = "plan", .description = "Print the deterministic race matrix without launching", .action = .plan, .arguments = &.{horses_arg}, .options = &race_options },
         .{ .name = "probe", .description = "Measure one mapped horse's complete PTY geometry", .action = .probe, .arguments = &.{ horse_arg, evidence_arg }, .options = &probe_options },
         .{ .name = "calibrate", .description = "Measure common PTY geometry across horses", .action = .calibrate, .arguments = &.{ evidence_arg, horses_arg }, .options = &display_options },
-        .{ .name = "run", .description = "Run one fresh private workload trial", .action = .run, .arguments = &.{ horse_arg, evidence_arg, zoo_arg }, .options = &run_options },
+        .{ .name = "run", .description = "Run one fresh workload trial", .action = .run, .arguments = &.{ horse_arg, evidence_arg, zoo_arg }, .options = &run_options },
         .{ .name = "race", .description = "Run fresh horses and doses in alternating order", .action = .race, .arguments = &.{ evidence_arg, zoo_arg, horses_arg }, .options = &race_options },
         .{ .name = "sweep", .description = "Run one horse through a bounded dose series", .action = .sweep, .arguments = &.{ horse_arg, evidence_arg, zoo_arg }, .options = &sweep_options },
         .{ .name = "runner", .description = "Terminal-side workload entrypoint", .action = .runner, .arguments = &.{
@@ -104,6 +110,17 @@ fn parseTrack(call: G.Invocation) !Track {
     value.exact_grid = call.option("exact-grid") != null;
     if (call.option("render-node")) |node| value.render_node = node.text;
     if (call.option("config-root")) |root| value.config_root = root.text;
+    if (call.option("workspace")) |workspace| {
+        value.physical = .{
+            .workspace = workspace.unsigned,
+            .agent = (call.option("agent") orelse return error.PhysicalScopeRequired).text,
+            .socket = (call.option("socket") orelse return error.PhysicalScopeRequired).text,
+            .incarnation = (call.option("incarnation") orelse return error.PhysicalScopeRequired).text,
+            .monitor = (call.option("monitor") orelse return error.PhysicalScopeRequired).text,
+        };
+    } else {
+        for ([_][]const u8{ "agent", "socket", "incarnation", "monitor" }) |name| if (call.option(name) != null) return error.PhysicalScopeRequired;
+    }
     try value.validate();
     return value;
 }
@@ -517,7 +534,7 @@ fn privateEnvironment(init: std.process.Init, runtime: []const u8, attachment: A
     const a = init.arena.allocator();
     var env = try init.environ_map.clone(a);
     errdefer env.deinit();
-    for ([_][]const u8{ "DISPLAY", "WAYLAND_SOCKET", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "SSH_AUTH_SOCK", "PULSE_SERVER", "PIPEWIRE_REMOTE" }) |key| {
+    for ([_][]const u8{ "DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "SSH_AUTH_SOCK", "PULSE_SERVER", "PIPEWIRE_REMOTE" }) |key| {
         // zig-audit: acknowledge discard
         // reason: The inherited endpoint may already be absent.
         _ = env.swapRemove(key);
@@ -542,6 +559,86 @@ fn verifyWindow(init: std.process.Init, snowman: []const u8, attachment_name: []
     if (!window_list.value.ok or window_list.value.data.len != 1) return error.WindowAdmission;
     const rect = window_list.value.data[0].geometry;
     if (rect.x != 0 or rect.y != 0 or rect.width != track.width or rect.height != track.height) return error.WindowGeometry;
+}
+
+const Display = struct {
+    runtime: []const u8,
+    owner: process.Child,
+    env: std.process.Environ.Map,
+    attachment: ?[]const u8 = null,
+    placement: ?live.Placement = null,
+    collected: bool = false,
+};
+
+fn closeDisplay(init: std.process.Init, display: *Display) !void {
+    if (display.collected) return;
+    try retire(init.io, &display.owner);
+    try Io.Dir.cwd().deleteTree(init.io, display.runtime);
+    display.collected = true;
+}
+
+fn openDisplay(init: std.process.Init, snowman: []const u8, evidence: []const u8, track: *Track) !Display {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const runtime = try std.fmt.allocPrint(a, "/run/user/{d}/howl-race-{d}", .{ linux.getuid(), linux.getpid() });
+    if (exists(io, runtime)) return error.RuntimeAlreadyExists;
+    if (track.physical) |scope| {
+        const accepted = try live.admit(init, snowman, scope, try path(a, evidence, "workspace-before.json"));
+        track.width = accepted.width;
+        track.height = accepted.height;
+        track.refresh_mhz = accepted.refresh_mhz;
+        try track.validate();
+        try writeJson(init, try path(a, evidence, "physical-track.json"), accepted);
+        return openLiveDisplay(init, evidence, runtime, accepted);
+    }
+    const config = try path(a, evidence, "track.json");
+    try writeJson(init, config, .{ .schema = "snowman-config/v3", .backend = .{ .driver = "headless", .input = "none", .headless_outputs = @as(u8, 1) }, .features = .{ .xwayland = false }, .renderer = .{ .render_node = track.render_node }, .session = .{ .publish_environment = false }, .outputs = .{.{ .name = "HEADLESS-1", .mode = .{ .width = track.width, .height = track.height, .refresh_mhz = track.refresh_mhz }, .at = .{ .x = @as(i32, 0), .y = @as(i32, 0) } }} });
+    const log = try Io.Dir.cwd().createFile(io, try path(a, evidence, "snowman.log"), .{ .exclusive = true });
+    defer log.close(io);
+    var session = try process.Child.spawn(io, .{ .argv = &.{ snowman, "session", "run", "--directory", runtime, "--config", config }, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } });
+    errdefer cleanupDisplayOwner(io, &session, runtime);
+    const attachment_name = try path(a, runtime, "attachment.json");
+    try waitFile(io, attachment_name, 300);
+    const attachment = try readJson(init, Attachment, attachment_name);
+    return .{ .runtime = runtime, .owner = session, .env = try privateEnvironment(init, runtime, attachment), .attachment = attachment_name };
+}
+
+fn cleanupDisplayOwner(io: Io, child: *process.Child, runtime: []const u8) void {
+    retire(io, child) catch |err| {
+        std.log.err("display cleanup: {t}; retained {s}", .{ err, runtime });
+        return;
+    };
+    Io.Dir.cwd().deleteTree(io, runtime) catch |err| std.log.err("runtime cleanup: {t}", .{err});
+}
+
+fn openLiveDisplay(init: std.process.Init, evidence: []const u8, runtime: []const u8, accepted: live.Placement) !Display {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const daemon = (try executable(init, "dbus-daemon")) orelse return error.BusUnavailable;
+    const busctl = (try executable(init, "busctl")) orelse return error.BusUnavailable;
+    const address = try std.fmt.allocPrint(a, "unix:path={s}/bus", .{runtime});
+    const argument = try std.fmt.allocPrint(a, "--address={s}", .{address});
+    try Io.Dir.cwd().createDir(io, runtime, .fromMode(0o700));
+    var owner: ?process.Child = null;
+    errdefer if (owner) |*child| {
+        cleanupDisplayOwner(io, child, runtime);
+    } else {
+        Io.Dir.cwd().deleteTree(io, runtime) catch |err| std.log.err("runtime cleanup: {t}", .{err});
+    };
+    for ([_][]const u8{ "home", "config", "cache", "data", "state", "tmp" }) |name| {
+        try Io.Dir.cwd().createDir(io, try path(a, runtime, name), .fromMode(0o700));
+    }
+    const log = try Io.Dir.cwd().createFile(io, try path(a, evidence, "bus.log"), .{ .exclusive = true });
+    defer log.close(io);
+    owner = try process.Child.spawn(io, .{ .argv = &.{ daemon, "--session", "--nofork", "--nopidfile", argument }, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } });
+    try waitFile(io, try path(a, runtime, "bus"), 100);
+    var probe = try process.runBounded(a, io, &.{ busctl, argument, "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId" }, evidence, null, .fromSeconds(3), null, .{});
+    defer probe.deinit(a);
+    if (probe.term == null or !probe.term.?.success() or probe.timed_out or probe.truncated) return error.BusUnavailable;
+    var env = try privateEnvironment(init, runtime, .{ .wayland_display = "/dev/null", .bus_address = address, .compositor_pid = 0 });
+    errdefer env.deinit();
+    try env.put("TMPDIR", try path(a, runtime, "tmp"));
+    return .{ .runtime = runtime, .owner = owner.?, .env = env, .placement = accepted };
 }
 
 const Race = struct {
@@ -599,7 +696,8 @@ const Race = struct {
         return runTrial(trial_init, horse, evidence, zoo, track, override);
     }
 
-    fn runTrial(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: ?[]const u8, track: Track, override: ?[]const u8) !Geometry {
+    fn runTrial(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: ?[]const u8, requested: Track, override: ?[]const u8) !Geometry {
+        var track = requested;
         const a = init.arena.allocator();
         const io = init.io;
         if (!std.fs.path.isAbsolute(evidence)) return error.InvalidPath;
@@ -613,37 +711,21 @@ const Race = struct {
         } else (try executable(init, horse.executable())) orelse return error.HorseUnavailable;
         const snowman = (try executable(init, "snowman")) orelse return error.SnowmanUnavailable;
         try Io.Dir.cwd().createDir(io, evidence, .fromMode(0o700));
-        const runtime = try std.fmt.allocPrint(a, "/run/user/{d}/howl-race-{d}", .{ linux.getuid(), linux.getpid() });
-        if (exists(io, runtime)) return error.RuntimeAlreadyExists;
+        var display = try openDisplay(init, snowman, evidence, &track);
+        errdefer closeDisplay(init, &display) catch |err| std.log.err("display cleanup: {t}; retained {s}", .{ err, display.runtime });
+        defer display.env.deinit();
         try writeJson(init, try path(a, evidence, "workload.json"), track);
-        const config = try path(a, evidence, "track.json");
-        try writeJson(init, config, .{ .schema = "snowman-config/v3", .backend = .{ .driver = "headless", .input = "none", .headless_outputs = @as(u8, 1) }, .features = .{ .xwayland = false }, .renderer = .{ .render_node = track.render_node }, .session = .{ .publish_environment = false }, .outputs = .{.{ .name = "HEADLESS-1", .mode = .{ .width = track.width, .height = track.height, .refresh_mhz = track.refresh_mhz }, .at = .{ .x = @as(i32, 0), .y = @as(i32, 0) } }} });
-        const log = try Io.Dir.cwd().createFile(io, try path(a, evidence, "snowman.log"), .{ .exclusive = true });
-        defer log.close(io);
-        var session = try process.Child.spawn(io, .{ .argv = &.{ snowman, "session", "run", "--directory", runtime, "--config", config }, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } });
-        var drained = false;
-        var runtime_collected = false;
-        defer if (drained and !runtime_collected) Io.Dir.cwd().deleteTree(io, runtime) catch |err| std.log.err("runtime cleanup: {t}", .{err});
-        errdefer {
-            if (retire(io, &session)) |_| {
-                drained = true;
-            } else |err| std.log.err("session cleanup: {t}; retained {s}", .{ err, runtime });
-        }
-        const attachment_name = try path(a, runtime, "attachment.json");
-        try waitFile(io, attachment_name, 300);
-        const attachment = try readJson(init, Attachment, attachment_name);
-        var env = try privateEnvironment(init, runtime, attachment);
-        defer env.deinit();
         const self = try std.process.executablePathAlloc(io, a);
-        const config_args = try configure(init, horse, evidence, runtime, track.config_root);
+        const config_args = try configure(init, horse, evidence, display.runtime, track.config_root);
         const producer_identity = try recordMetadata(init, evidence, horse, binary, snowman, zoo);
         const runner_args: []const []const u8 = if (zoo) |producer| &.{ self, "runner", evidence, producer } else &.{ self, "runner", evidence };
-        const argv = try std.mem.concat(a, []const u8, &.{ &.{binary}, config_args, arguments, runner_args });
+        const program = try std.mem.concat(a, []const u8, &.{ &.{binary}, config_args, arguments, runner_args });
+        const argv = if (track.physical) |scope| try scope.launch(a, snowman, program) else program;
         try writeJson(init, try path(a, evidence, "horse-argv.json"), argv);
         const horse_log = try Io.Dir.cwd().createFile(io, try path(a, evidence, "horse.log"), .{ .exclusive = true });
         defer horse_log.close(io);
         const start = Io.Clock.awake.now(io);
-        var child = try process.Child.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore, .stdout = .{ .file = horse_log }, .stderr = .{ .file = horse_log } });
+        var child = try process.Child.spawn(io, .{ .argv = argv, .environ_map = &display.env, .stdin = .ignore, .stdout = .{ .file = horse_log }, .stderr = .{ .file = horse_log } });
         errdefer retire(io, &child) catch |err| std.log.err("horse cleanup: {t}", .{err});
         const ready_name = try path(a, evidence, "ready.json");
         for (0..300) |_| {
@@ -656,7 +738,15 @@ const Race = struct {
 
         try io.sleep(.fromMilliseconds(track.settle_ms), .awake);
         if (try ready(&child, 0)) return error.HorseExited;
-        try verifyWindow(init, snowman, attachment_name, evidence, track);
+        const physical_window = if (track.physical) |scope| blk: {
+            const accepted = display.placement.?;
+            const id = try live.verify(init, snowman, scope, accepted, null, try path(a, evidence, "window.json"));
+            try live.focus(init, snowman, scope, id, try path(a, evidence, "window-focus.json"));
+            break :blk id;
+        } else blk: {
+            try verifyWindow(init, snowman, display.attachment.?, evidence, track);
+            break :blk null;
+        };
         const idle = try metrics.sample(init, child.pid, start);
         const done = try path(a, evidence, "done");
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "go"), .data = "" });
@@ -665,6 +755,11 @@ const Race = struct {
             break :blk null;
         };
         const geometry = try readJson(init, Geometry, try path(a, evidence, "geometry.json"));
+        if (track.physical) |scope| {
+            // zig-audit: acknowledge discard
+            // reason: The verifier checks the exact prior window occurrence.
+            _ = try live.verify(init, snowman, scope, display.placement.?, physical_window, try path(a, evidence, "window-after.json"));
+        }
         const actual_exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{child.pid});
         const actual_hash = if (activity != null) try digest(io, actual_exe) else undefined;
         if (activity) |work| {
@@ -675,10 +770,8 @@ const Race = struct {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "release"), .data = "" });
         if (!try ready(&child, 5000)) return error.HorseDidNotExit;
         if (!(try child.wait(io)).success()) return error.HorseFailed;
-        try retire(io, &session);
-        drained = true;
-        try Io.Dir.cwd().deleteTree(io, runtime);
-        runtime_collected = true;
+        if (track.physical) |scope| try live.empty(init, snowman, scope, display.placement.?, try path(a, evidence, "workspace-after.json"));
+        try closeDisplay(init, &display);
         if (activity) |work| {
             const resources = metrics.summarize(idle, work.samples, work.loaded, linux.getauxval(std.elf.AT.CLKTCK));
             const result: Result = .{ .horse = horse, .executable = binary, .track = track, .geometry = geometry, .startup_ms = startup_ms, .clock_ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK), .executable_sha256 = actual_hash, .producer_sha256 = work.producer_hash, .pid = child.pid, .idle = idle, .active = work.samples, .loaded = work.loaded, .gpu_framebuffer_mib = work.gpu_memory, .active_cpu_core_percent = resources.root_cpu.mean_core_percent, .resources = resources, .producer = work.producer };
@@ -728,6 +821,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     std.testing.refAllDecls(workload);
     std.testing.refAllDecls(metrics);
+    std.testing.refAllDecls(live);
 }
 
 test "matrix reverses both horse and dose order across repetitions" {
