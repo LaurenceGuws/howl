@@ -870,8 +870,17 @@ pub const App = struct {
 
     const DropTarget = struct {
         destination: selection_clipboard.Destination,
-        configures: u64,
+        logical: W.Extent,
         scale: u32,
+
+        fn capture(window: *const W.Surface, worker: u64, epoch: u64) DropTarget {
+            // Activation can configure the surface without changing the hit test.
+            return .{
+                .destination = .{ .worker = worker, .epoch = epoch, .field = false },
+                .logical = window.logical.?,
+                .scale = window.scale,
+            };
+        }
     };
     const DropChoice = struct {
         id: selection_clipboard.DragId,
@@ -899,11 +908,7 @@ pub const App = struct {
 
     fn dropTarget(self: *App, x_256: i32, y_256: i32) ?DropTarget {
         const p = self.dropPane(x_256, y_256) orelse return null;
-        return .{
-            .destination = .{ .worker = p.owner.?.occurrenceIdentity(), .epoch = self.field_epoch, .field = false },
-            .configures = self.window.configures,
-            .scale = self.window.scale,
-        };
+        return DropTarget.capture(self.window, p.owner.?.occurrenceIdentity(), self.field_epoch);
     }
 
     fn dropTurn(self: *App, clipboard: *selection_clipboard.Clipboard) !void {
@@ -2941,4 +2946,21 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     try std.testing.expect(app.clipboard_press == null);
     try std.testing.expect(!broker.decide(second.ticket, .once, app.clipboardNow()));
     try Helper.waitTitle(owner, threaded.io(), "DENIED");
+}
+
+test "drop survives a configure with unchanged geometry but never changes destination" {
+    var window: W.Surface = undefined;
+    window.logical = .{ .width = 800, .height = 600 };
+    window.scale = 120;
+    window.configures = 1;
+    const entered = App.DropTarget.capture(&window, 7, 3);
+    window.configures += 1;
+    try std.testing.expectEqualDeep(entered, App.DropTarget.capture(&window, 7, 3));
+    try std.testing.expect(!std.meta.eql(entered, App.DropTarget.capture(&window, 8, 3)));
+    try std.testing.expect(!std.meta.eql(entered, App.DropTarget.capture(&window, 7, 4)));
+    window.scale = 150;
+    try std.testing.expect(!std.meta.eql(entered, App.DropTarget.capture(&window, 7, 3)));
+    window.scale = 120;
+    window.logical.?.width += 1;
+    try std.testing.expect(!std.meta.eql(entered, App.DropTarget.capture(&window, 7, 3)));
 }
