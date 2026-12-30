@@ -10,6 +10,7 @@ const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
 const compute = backend != .cpu;
+const window_limit = if (backend == .compute_direct) 8 else 1;
 const FramePool = if (compute) @import("frame_pool.zig") else void;
 const release_poll_capacity = if (compute) FramePool.capacity else 0;
 const graphics = canvas.drawingModule(backend);
@@ -315,6 +316,7 @@ pub const App = struct {
     renderer: *Renderer,
     ui_painter: *Painter,
     wake_fd: std.posix.fd_t,
+    new_windows: u8 = 0,
     bindings: bindings_module.Bindings,
     width: f32 = 1000,
     height: f32 = 650,
@@ -840,7 +842,11 @@ pub const App = struct {
         switch (action) {
             .action => |a| switch (a) {
                 .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
-                .new_window => try desktop.newWindow(self.init.io),
+                .new_window => {
+                    if (window_limit == 1) return desktop.newWindow(self.init.io);
+                    if (self.new_windows == window_limit) return error.WindowLimit;
+                    self.new_windows += 1;
+                },
                 .rename_tab => try fields.beginRename(self),
                 .open_command_palette => try self.openPalette(false),
                 .open_profile_menu => try self.openPalette(true),
@@ -2143,9 +2149,7 @@ pub const App = struct {
     }
 };
 
-// Select one renderer and one presentation role for the process lifetime.
-// Wattle owns the Vulkan device and Wayland surface; the app joins
-// their exact export and release receipts.
+// Each surface owns its own export pool and borrows the process renderer.
 const Presentation = struct {
     renderer: *Renderer,
     frames: FramePool = if (compute) .{} else {},
@@ -2156,22 +2160,21 @@ const Presentation = struct {
         return .{ .width = dimensions.width, .height = dimensions.height };
     }
 
-    fn open(surface: *W.Surface) !Presentation {
-        if (comptime !compute) return .{ .renderer = try Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
+    fn openRenderer(surface: *W.Surface) !*Renderer {
+        if (comptime !compute) return Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
             .max_textures = 64 * 260 + 256,
             .max_texture_bytes = 64 * 1024 * 1024,
             .max_total_texture_bytes = 256 * 1024 * 1024,
-        } }) };
+        } });
         const size = try extent(surface);
         const device = try surface.display.dmabufNode();
         const RendererOptions = @typeInfo(@TypeOf(Renderer.init)).@"fn".param_types[1].?;
         var renderer_options: RendererOptions = .{
             .extent = size,
-            .max_targets = 2,
+            // One internal target and at most one retained pane per window.
+            .max_targets = 1 + window_limit,
             .sample_targets = true,
-            .max_textures = 510,
-            // Two descriptors are reserved for the window and optional
-            // active pane target. A texture is one image, not the entire retained VT inventory.
+            .max_textures = 512 - (1 + window_limit),
             // Canonical images are bounded at 16 MiB; the admitted terminal
             // and UI atlases are smaller. Keep the aggregate device budget.
             .max_texture_bytes = VT.maximum_image_bytes,
@@ -2183,7 +2186,7 @@ const Presentation = struct {
             .rounded_geometry = true,
             .composite = true,
             .compute_tiles = true,
-            .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = FramePool.capacity },
+            .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = FramePool.capacity * window_limit },
         };
         if (FramePool.direct) {
             renderer_options.extent = .{ .width = 1, .height = 1 };
@@ -2191,13 +2194,7 @@ const Presentation = struct {
             renderer_options.reserve_transfer_bytes = 1024 * 1024;
             renderer_options.grow_transfer = true;
         }
-        return .{ .renderer = try Renderer.init(allocator, renderer_options) };
-    }
-
-    fn deinit(self: *Presentation, surface: *W.Surface) void {
-        if (comptime compute) {
-            self.frames.deinit(surface, self.renderer) catch |failure| std.debug.panic("frame pool retirement: {t}", .{failure});
-        } else self.renderer.deinit();
+        return Renderer.init(allocator, renderer_options);
     }
 
     // A deterministic scene refusal may occur during recording or the
@@ -2267,39 +2264,264 @@ const Presentation = struct {
     }
 };
 
-const Wake = enum { transport, worker, timer, interrupted };
-// One exact connection interest plus the worker eventfd and live pipe jobs.
-fn waitFor(display: *W.Display, fd: std.posix.fd_t, deadline: u64, clipboard: ?*selection_clipboard.Clipboard, primary: ?*selection_clipboard.Primary, extra: []const linux.pollfd) !Wake {
-    if (try display.conn.dispatchPending() != 0) return .transport;
-    switch (try display.flushSome()) {
-        .idle, .transferred, .blocked, .interrupted => {},
-    }
-    var interest = try display.interest();
-    var admitted = true;
-    defer if (admitted) display.cancel(interest) catch |failure| std.log.err("retire interest: {s}", .{@errorName(failure)});
-    var fds: [2 + 2 * selection_clipboard.interest_count + release_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-    fds[0] = interest.poll;
-    fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
-    var due = deadline;
-    if (clipboard) |value| try value.interests(fds[2..][0..selection_clipboard.interest_count], &due);
-    if (primary) |value| try value.interests(fds[2 + selection_clipboard.interest_count ..][0..selection_clipboard.interest_count], &due);
-    @memcpy(fds[2 + 2 * selection_clipboard.interest_count ..][0..extra.len], extra);
-    var result = try api.wait.until(&fds, due);
-    if (result == .timeout) result = try api.wait.readyNow(&fds);
-    switch (result) {
-        .timeout => return .timer,
-        .interrupted => return .interrupted,
-        .ready => {
-            interest.poll.revents = fds[0].revents;
-            admitted = false;
-            try display.advance(interest);
-            if (fds[1].revents != 0) {
-                if (try wake.drain(fd) != 0) return .worker;
+// One independently closable Wayland connection owns each window's input,
+// selection transfers and release receipts. Only the event loop uses the GPU.
+const Window = struct {
+    configuration: config.Config,
+    selection: cli.Selection,
+    fonts: fonts_module.Fonts,
+    display: *W.Display,
+    surface: ?*W.Surface = null,
+    fd: std.posix.fd_t,
+    broker: clipboard_broker.Broker,
+    startup_deadline: u64,
+    presentation: Presentation = undefined,
+    app: App = undefined,
+    live: bool = false,
+    observe_exit: bool = true,
+    blocked: bool = false,
+    scheduled: bool = true,
+
+    fn destroy(self: *Window) void {
+        if (self.live) self.app.deinit();
+        self.broker.deinit();
+        if (self.surface) |surface| {
+            if (compute) {
+                if (self.live) {
+                    self.presentation.frames.deinit(surface, self.app.renderer) catch |failure| std.debug.panic("frame pool retirement: {t}", .{failure});
+                } else {
+                    if (self.display.conn.failure() != null)
+                        self.display.terminateDmaBuf() catch |failure| std.log.err("retire DMA-BUF connection: {t}", .{failure});
+                    surface.retireDmaBuf() catch |failure| std.log.err("retire empty DMA-BUF role: {t}", .{failure});
+                }
             }
-            return .transport;
-        },
+            surface.destroy() catch |failure| std.log.err("retire surface: {t}", .{failure});
+        }
+        self.display.destroy() catch |failure| std.log.err("retire display: {t}", .{failure});
+        wake.close(self.fd);
+        self.fonts.deinit();
+        self.configuration.deinit();
+        allocator.destroy(self);
     }
-}
+
+    fn start(self: *Window, host: *Host) !void {
+        if (try api.wait.nowNs() >= self.startup_deadline) return error.DisplayTimeout;
+        const display = self.display;
+        if (!display.ready()) return;
+        if (self.surface == null) {
+            const create = if (compute) W.Surface.createDmaBuf else W.Surface.create;
+            self.surface = try create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
+        }
+        const surface = self.surface.?;
+        if (surface.closed or (compute and surface.logical == null)) return;
+        if (host.renderer == null) host.renderer = try Presentation.openRenderer(surface);
+        const renderer = host.renderer.?;
+        self.presentation = .{ .renderer = renderer };
+        const app = &self.app;
+        app.* = .{ .init = host.init, .configuration = &self.configuration, .fonts = &self.fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = self.fd, .bindings = try bindings_module.Bindings.fromOverrides(self.configuration.value.keybindings), .ui_painter = try painter(renderer, &self.fonts, 1) };
+        errdefer app.deinit();
+        app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
+            error.ClipboardUnavailable, error.SeatRequired => null,
+            else => return failure,
+        };
+        app.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
+            error.PrimarySelectionUnavailable, error.SeatRequired => null,
+            else => return failure,
+        };
+        self.broker.paste_events = app.clipboard != null;
+        if (app.clipboard != null or app.primary != null) app.broker = &self.broker;
+        app.now = try api.wait.nowNs();
+        try workspace.createTab(app, self.selection.profile, null, self.selection.origin);
+        self.live = true;
+    }
+
+    fn turn(self: *Window, host: *Host) !void {
+        self.scheduled = false;
+        if (self.surface) |surface| if (surface.closed) return;
+        if (!self.live) {
+            try self.start(host);
+            if (!self.live) return;
+        }
+        const app = &self.app;
+        const surface = app.window;
+        app.now = try api.wait.nowNs();
+        if (!self.display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {
+            if (try self.display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
+        }
+        try app.drain();
+        if (!app.workspace.running or surface.closed) return;
+        if (app.visibility_retry_pending) workspace.syncVisible(app);
+        try app.consequences();
+        if (self.observe_exit) {
+            try workspace.reapExited(app);
+            if (!app.workspace.running) return;
+            self.observe_exit = false;
+        }
+        app.now = try api.wait.nowNs();
+        app.clipboardTurn();
+        try Gestures.selectionTick(app);
+        const admission = try self.presentation.acquire(app);
+        self.blocked = admission == .blocked;
+        if (admission == .ready) try app.prepare();
+        if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
+        if (admission == .ready) try self.presentation.draw(app, admission.ready);
+        try app.imeTurn();
+    }
+};
+
+const selection_fds = selection_clipboard.interest_count;
+const PollSet = [2 + 2 * selection_fds + release_poll_capacity]linux.pollfd;
+
+const Pending = struct {
+    interest: ?api.client.Owner.Interest = null,
+    deadline: u64 = std.math.maxInt(u64),
+
+    fn prepare(self: *Pending, window: *Window, fds: *PollSet) !void {
+        const display = window.display;
+        if (try display.conn.dispatchPending() != 0) window.scheduled = true;
+        switch (try display.flushSome()) {
+            .idle, .transferred, .blocked, .interrupted => {},
+        }
+        self.deadline = window.startup_deadline;
+        if (window.live) {
+            const app = &window.app;
+            self.deadline = app.deadline(window.blocked);
+            fds[1] = .{ .fd = window.fd, .events = linux.POLL.IN, .revents = 0 };
+            if (app.clipboard) |*channel| try channel.interests(fds[2..][0..selection_fds], &self.deadline);
+            if (app.primary) |*channel| try channel.interests(fds[2 + selection_fds ..][0..selection_fds], &self.deadline);
+            if (compute and window.blocked and try window.presentation.frames.interests(app.window, fds[2 + 2 * selection_fds ..])) window.scheduled = true;
+        }
+        if (window.scheduled) return;
+        self.interest = try display.interest();
+        fds[0] = self.interest.?.poll;
+    }
+
+    fn cancel(self: *Pending, display: *W.Display) void {
+        if (self.interest) |interest| display.cancel(interest) catch |failure| std.log.err("retire interest: {t}", .{failure});
+        self.interest = null;
+    }
+
+    fn deliver(self: *Pending, window: *Window, fds: *const PollSet, now: u64) !void {
+        if (fds[0].revents != 0) {
+            var interest = self.interest.?;
+            self.interest = null;
+            interest.poll = fds[0];
+            try window.display.advance(interest);
+        } else if (self.interest != null) self.cancel(window.display);
+        if (fds[1].revents != 0 and try wake.drain(window.fd) != 0) window.observe_exit = true;
+        const expired = now >= self.deadline;
+        if (expired) window.scheduled = true;
+        for (fds) |item| if (item.revents != 0) {
+            window.scheduled = true;
+            break;
+        };
+        if (window.live and (expired or window.observe_exit)) window.app.window.invalidate();
+    }
+};
+
+const Host = struct {
+    init: std.process.Init,
+    domain: api.Domain = api.Domain.init(window_limit),
+    render_node: [:0]const u8,
+    renderer: ?*Renderer = null,
+    windows: [window_limit]?*Window = @splat(null),
+    count: usize = 0,
+
+    fn deinit(self: *Host) void {
+        for (self.windows) |entry| if (entry) |window| window.destroy();
+        if (self.renderer) |renderer| {
+            if (compute) renderer.deinit() catch |failure| std.debug.panic("renderer retirement: {t}", .{failure}) else renderer.deinit();
+        }
+        self.domain.deinit() catch |failure| std.debug.panic("display domain retirement: {t}", .{failure});
+    }
+
+    fn open(self: *Host, request: cli.Launch) !void {
+        const slot = for (&self.windows) |*entry| {
+            if (entry.* == null) break entry;
+        } else return error.WindowLimit;
+        const init = self.init;
+        var configuration = try config.Config.load(allocator, init.io, init.environ_map);
+        errdefer configuration.deinit();
+        const selection = try cli.select(init.arena.allocator(), init.io, init.environ_map, &configuration, request);
+        var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
+        errdefer fonts.deinit();
+        const fd = try wake.open();
+        errdefer wake.close(fd);
+        const window = try allocator.create(Window);
+        errdefer allocator.destroy(window);
+        const deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
+        const display = try W.Display.open(allocator, &self.domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) FramePool.capacity else 2, .dmabuf = if (compute) .{ .render_node = self.render_node, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
+        window.* = .{ .configuration = configuration, .selection = selection, .fonts = fonts, .display = display, .fd = fd, .broker = clipboard_broker.Broker.initFocusedWrites(init.io), .startup_deadline = deadline };
+        slot.* = window;
+        self.count += 1;
+    }
+
+    fn close(self: *Host, entry: *?*Window) void {
+        entry.*.?.destroy();
+        entry.* = null;
+        self.count -= 1;
+    }
+
+    fn wait(self: *Host) !void {
+        var pending: [window_limit]Pending = @splat(.{});
+        defer for (self.windows, &pending) |entry, *p| {
+            if (entry) |window| p.cancel(window.display);
+        };
+        var sets: [window_limit]PollSet = @splat(@splat(.{ .fd = -1, .events = 0, .revents = 0 }));
+        var due: u64 = std.math.maxInt(u64);
+        for (&self.windows, &pending, &sets) |*entry, *p, *fds| {
+            const window = entry.* orelse continue;
+            p.prepare(window, fds) catch |failure| {
+                if (self.count == 1) return failure;
+                std.log.err("window prepare: {t}", .{failure});
+                self.close(entry);
+                return;
+            };
+            due = if (window.scheduled) 0 else @min(due, p.deadline);
+        }
+        const all = std.mem.asBytes(&sets);
+        const fds = std.mem.bytesAsSlice(linux.pollfd, all);
+        var result = try api.wait.until(fds, due);
+        if (result == .timeout) result = try api.wait.readyNow(fds);
+        const now = try api.wait.nowNs();
+        for (&self.windows, &pending, &sets) |*entry, *p, *group| {
+            if (entry.*) |window| p.deliver(window, group, now) catch |failure| {
+                if (self.count == 1) return failure;
+                std.log.err("window deliver: {t}", .{failure});
+                self.close(entry);
+            };
+        }
+    }
+
+    fn serve(self: *Host) !void {
+        while (self.count != 0) {
+            for (&self.windows) |*entry| {
+                const window = entry.* orelse continue;
+                if (!window.scheduled) continue;
+                window.turn(self) catch |failure| {
+                    if (self.count == 1) return failure;
+                    std.log.err("window turn: {t}", .{failure});
+                    self.close(entry);
+                    continue;
+                };
+                if (window.live) {
+                    while (window.app.new_windows != 0) {
+                        window.app.new_windows -= 1;
+                        self.open(.{}) catch |failure| {
+                            window.app.new_windows = 0;
+                            window.app.report(failure);
+                        };
+                    }
+                }
+                if ((window.surface != null and window.surface.?.closed) or (window.live and !window.app.workspace.running)) {
+                    self.close(entry);
+                }
+            }
+            if (self.count != 0) try self.wait();
+        }
+    }
+};
+
 fn repeatAllowed(k: api.input.Key) bool {
     return k.pressed and !k.compose_consumed;
 }
@@ -2331,100 +2553,13 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     defer threaded.deinit();
     init.minimal.environ = inherited;
     init.io = threaded.io();
-    var configuration = try config.Config.load(allocator, init.io, init.environ_map);
-    defer configuration.deinit();
-    const selection = cli.select(init.arena.allocator(), init.io, init.environ_map, &configuration, request) catch |failure|
-        return cli.writeError(init, @errorName(failure));
-    var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
-    defer fonts.deinit();
-    const fd = try wake.open();
-    defer wake.close(fd);
-    var domain = api.Domain.init(1);
-    // zig-audit: acknowledge catch_unreachable
-    // reason: Display retirement releases the only connection in the domain.
-    defer domain.deinit() catch unreachable;
-    const render_node: [:0]const u8 = if (comptime compute)
-        try FramePool.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE"))
-    else
-        "";
-    const display = try W.Display.open(allocator, &domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) FramePool.capacity else 2, .dmabuf = if (compute) .{ .render_node = render_node, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
-    defer display.destroy() catch |failure| std.log.err("retire display: {s}", .{@errorName(failure)});
-    const startup_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
-    while (!display.ready()) {
-        if (try waitFor(display, fd, startup_deadline, null, null, &.{}) == .timer) return error.DisplayTimeout;
-    }
-    const create = if (compute) W.Surface.createDmaBuf else W.Surface.create;
-    const surface = try create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
-    var presentation: ?Presentation = null;
-    defer {
-        if (presentation) |*owner| {
-            owner.deinit(surface);
-        } else if (comptime compute) {
-            // Configure refusal or renderer failure precedes every import.
-            if (display.conn.failure() != null)
-                display.terminateDmaBuf() catch |failure| std.log.err("retire DMA-BUF connection: {t}", .{failure});
-            surface.retireDmaBuf() catch |failure| std.log.err("retire empty DMA-BUF role: {t}", .{failure});
-        }
-        surface.destroy() catch |failure| std.log.err("retire surface: {t}", .{failure});
-    }
-    if (comptime compute) {
-        const configure_deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
-        while (surface.logical == null and !surface.closed) {
-            if (try waitFor(display, fd, configure_deadline, null, null, &.{}) == .timer) return error.ConfigureTimeout;
-        }
-        if (surface.closed) return 0;
-    }
-    presentation = try Presentation.open(surface);
-    const presenter = &presentation.?;
-    const renderer = presenter.renderer;
-    var broker = clipboard_broker.Broker.initFocusedWrites(init.io);
-    broker.payload_reads = true;
-    defer broker.deinit();
-    var app: App = .{ .init = init, .configuration = &configuration, .fonts = &fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = fd, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, &fonts, 1) };
-    defer app.deinit();
-    app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
-        error.ClipboardUnavailable, error.SeatRequired => null,
-        else => return failure,
+    var host: Host = .{
+        .init = init,
+        .render_node = if (compute) try FramePool.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE")) else "",
     };
-    app.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
-        error.PrimarySelectionUnavailable, error.SeatRequired => null,
-        else => return failure,
-    };
-    broker.paste_events = app.clipboard != null;
-    if (app.clipboard != null or app.primary != null) app.broker = &broker;
-    app.now = try api.wait.nowNs();
-    try workspace.createTab(&app, selection.profile, null, selection.origin);
-    var observe_exit = true;
-    while (app.workspace.running and !surface.closed) {
-        app.now = try api.wait.nowNs();
-        try app.drain();
-        if (!app.workspace.running or surface.closed) break;
-        if (app.visibility_retry_pending) workspace.syncVisible(&app);
-        try app.consequences();
-        if (observe_exit) {
-            try workspace.reapExited(&app);
-            if (!app.workspace.running) break;
-            observe_exit = false;
-        }
-        app.now = try api.wait.nowNs();
-        app.clipboardTurn();
-        try Gestures.selectionTick(&app);
-        const admission = try presenter.acquire(&app);
-        if (admission == .ready) try app.prepare();
-        // Cursor requests need pointer focus, even while a frame is pending.
-        if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
-        if (admission == .ready) try presenter.draw(&app, admission.ready);
-        try app.imeTurn();
-        var release_fds: [release_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-        if (compute and admission == .blocked and try presenter.frames.interests(surface, &release_fds)) continue;
-        const reason = try waitFor(display, fd, app.deadline(admission == .blocked), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null, &release_fds);
-        app.now = try api.wait.nowNs();
-        observe_exit = reason == .worker;
-        if (observe_exit or reason == .timer) surface.invalidate();
-        if (!display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {
-            if (try display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
-        }
-    }
+    defer host.deinit();
+    host.open(request) catch |failure| return cli.writeError(init, @errorName(failure));
+    try host.serve();
     return 0;
 }
 
@@ -2973,4 +3108,31 @@ test "drop survives a configure with unchanged geometry but never changes destin
     window.scale = 120;
     window.logical.?.width += 1;
     try std.testing.expect(!std.meta.eql(entered, App.DropTarget.capture(&window, 7, 3)));
+}
+
+test "worker readiness schedules only its window and drains the wake" {
+    const fd = try wake.open();
+    defer wake.close(fd);
+    var pending = Pending{ .deadline = 10 };
+    var fds: PollSet = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    fds[1] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+    const window = try std.testing.allocator.create(Window);
+    defer std.testing.allocator.destroy(window);
+    window.live = false;
+    window.scheduled = false;
+    window.observe_exit = false;
+    window.fd = fd;
+    try std.testing.expect(wake.signal(fd));
+    try std.testing.expect(try api.wait.readyNow(&fds) == .ready);
+    try pending.deliver(window, &fds, 9);
+    try std.testing.expect(window.scheduled and window.observe_exit);
+    try std.testing.expectEqual(0, try wake.drain(fd));
+
+    window.scheduled = false;
+    window.observe_exit = false;
+    try std.testing.expect(try api.wait.readyNow(&fds) == .timeout);
+    try pending.deliver(window, &fds, 9);
+    try std.testing.expect(!window.scheduled and !window.observe_exit);
+    try pending.deliver(window, &fds, 10);
+    try std.testing.expect(window.scheduled and !window.observe_exit);
 }

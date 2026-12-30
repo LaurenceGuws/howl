@@ -89,6 +89,8 @@ experimental:
     pairs Wattle Vulkan exports with matching Window acquire and release
     receipts. Wattle Window owns fractional geometry and physical buffer
     extent. Renderer selection is fixed for the process lifetime.
+    Experimental compute_direct shares one renderer and poll loop across
+    up to eight independently connected windows with separate frame pools.
     Root app-renderer and child renderer default to CPU.
     Rename and Find use the field_policy.zig lifecycle and logical
     key policy. field_presentation.zig borrows the exact Wattle path-backed
@@ -146,7 +148,7 @@ experimental:
     workspace_pointer.zig resolves Ctrl-click OSC 8 from the accepted
     lattice through terminal.zig's exact revision-bound canonical copy.
     desktop.zig owns the shared HTTP(S) admission, bounded independent
-    child launcher/reaper and exact-image New Window; Wattle delegates
+    child launcher/reaper and exact-image New Window for CPU and copy builds; Wattle delegates
     one URI argument to xdg-open. Wattle Window's optional serial-free
     attention service and deadline consume existing coalesced facts;
     no authorized activation fallback or visible urgency claim.

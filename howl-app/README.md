@@ -383,8 +383,11 @@ syncobj; the selected device must support timeline sync-file import/export.
 A sole local render node is selected automatically. With several devices,
 set `HOWL_RENDER_NODE` to an absolute render-node path; it must match
 compositor feedback. Deterministic pane preparation refusals stay pane-local.
-The GPU renderer enforces these bounds: 4096 maximum side, 510 ordinary textures plus two
-reserved target descriptors, 65536 commands, 2 Mi mapping coordinates,
+The copy path reserves two target descriptors and 510 ordinary textures.
+Direct compute reserves nine targets (one internal and one per window),
+503 ordinary textures and up to 32 exported images (four per window).
+All windows in the process share these limits and one renderer.
+Both modes enforce a 4096 maximum side, 65536 commands, 2 Mi mapping coordinates,
 256 MiB explicit renderer allocation budget,
 4 MiB cold-upload arena, the canonical 16 MiB individual image bound
 (which also covers the smaller font atlases), and 256 MiB
@@ -608,8 +611,13 @@ destinations refuse. Ctrl-click OSC 8 uses the shared canonical worker
 and accepted-frame context, refusing subsequent non-cursor semantic
 mutations rather than substituting a newer link. HTTP(S)-only bounded
 URIs are passed to xdg-open as one literal argument. Successful launch is process
-admission, not proof of browser navigation. New Window reexecutes
-/proc/self/exe; each child owns its independent workspace.
+admission, not proof of browser navigation. New Window (Ctrl+Shift+N) opens a fresh
+workspace using the default profile. Direct compute hosts up to eight
+windows in one process. Each has its own Wayland connection, input,
+clipboard transfers and frame pool. One event loop services the windows
+and retires the renderer after the last closes. A separate shell launch
+starts a separate process. CPU and copy builds reexecute /proc/self/exe
+for each new window.
 The shared launcher bounds outstanding reaped children to sixteen per
 parent process and retains no borrowed app or I/O state. Background BEL
 and other retained attention facts coalesce per host turn and use the

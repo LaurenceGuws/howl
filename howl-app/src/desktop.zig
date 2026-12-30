@@ -20,7 +20,7 @@ pub fn uriAllowed(uri: []const u8) bool {
         if (uri.len > prefix.len and std.ascii.eqlIgnoreCase(uri[0..prefix.len], prefix)) return true;
     return false;
 }
-// New Window launches an independent process.
+// CPU and copy builds launch New Window in an independent process.
 // Reaping owns only the exact child PID, not a borrowed App or Io lifetime.
 // Bound outstanding launch/reaper occurrences; a long-lived browser or
 // child window must not cause unbounded per-process helper allocation.

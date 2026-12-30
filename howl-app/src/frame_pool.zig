@@ -186,5 +186,4 @@ pub fn deinit(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer) !void {
     try surface.display.terminateDmaBuf();
     for (self.slots, 0..) |entry, i| if (entry != null) try self.retire(i, surface, renderer, deadline);
     try surface.retireDmaBuf();
-    try renderer.deinit();
 }
