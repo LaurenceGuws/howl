@@ -214,7 +214,7 @@ fn doctor(init: std.process.Init, zoo: ?[]const u8) !void {
     for (std.enums.values(Horse)) |horse| {
         const binary = try executable(init, horse.executable());
         const identity = if (binary) |name| version(init, name, horse.versionArgument()) catch null else null;
-        try printJson(init, .{ .horse = horse, .executable = binary, .private_wayland = horse.arguments() != null, .version = identity, .config_sha256 = horse.configDigest() });
+        try printJson(init, .{ .horse = horse, .executable = binary, .private_wayland = !horse.x11Only(), .private_x11 = horse.x11Only(), .version = identity, .config_sha256 = horse.configDigest() });
     }
 }
 
@@ -469,7 +469,8 @@ fn selectHorses(a: Allocator, call: G.Invocation, first: usize, single: bool) ![
     for (0..horses.len) |index| {
         const value = call.argument(first + index) orelse break;
         const horse = value.asEnum(Horse).?;
-        if (horse.arguments() == null or std.mem.indexOfScalar(Horse, horses[0..count], horse) != null) return error.InvalidHorse;
+        if (call.option("workspace") != null and horse.x11Only()) return error.PhysicalX11Unavailable;
+        if (std.mem.indexOfScalar(Horse, horses[0..count], horse) != null) return error.InvalidHorse;
         horses[count] = horse;
         count += 1;
         if (single) break;
@@ -577,7 +578,7 @@ fn closeDisplay(init: std.process.Init, display: *Display) !void {
     display.collected = true;
 }
 
-fn openDisplay(init: std.process.Init, snowman: []const u8, evidence: []const u8, track: *Track) !Display {
+fn openDisplay(init: std.process.Init, snowman: []const u8, evidence: []const u8, track: *Track, x11: bool) !Display {
     const a = init.arena.allocator();
     const io = init.io;
     const runtime = try std.fmt.allocPrint(a, "/run/user/{d}/howl-race-{d}", .{ linux.getuid(), linux.getpid() });
@@ -592,15 +593,39 @@ fn openDisplay(init: std.process.Init, snowman: []const u8, evidence: []const u8
         return openLiveDisplay(init, evidence, runtime, accepted);
     }
     const config = try path(a, evidence, "track.json");
-    try writeJson(init, config, .{ .schema = "snowman-config/v3", .backend = .{ .driver = "headless", .input = "none", .headless_outputs = @as(u8, 1) }, .features = .{ .xwayland = false }, .renderer = .{ .render_node = track.render_node }, .session = .{ .publish_environment = false }, .outputs = .{.{ .name = "HEADLESS-1", .mode = .{ .width = track.width, .height = track.height, .refresh_mhz = track.refresh_mhz }, .at = .{ .x = @as(i32, 0), .y = @as(i32, 0) } }} });
+    try writeJson(init, config, .{ .schema = "snowman-config/v3", .backend = .{ .driver = "headless", .input = "none", .headless_outputs = @as(u8, 1) }, .features = .{ .xwayland = x11 }, .renderer = .{ .render_node = track.render_node }, .session = .{ .publish_environment = false }, .outputs = .{.{ .name = "HEADLESS-1", .mode = .{ .width = track.width, .height = track.height, .refresh_mhz = track.refresh_mhz }, .at = .{ .x = @as(i32, 0), .y = @as(i32, 0) } }} });
     const log = try Io.Dir.cwd().createFile(io, try path(a, evidence, "snowman.log"), .{ .exclusive = true });
     defer log.close(io);
     var session = try process.Child.spawn(io, .{ .argv = &.{ snowman, "session", "run", "--directory", runtime, "--config", config }, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } });
     errdefer cleanupDisplayOwner(io, &session, runtime);
     const attachment_name = try path(a, runtime, "attachment.json");
-    try waitFile(io, attachment_name, 300);
+    for (0..300) |_| {
+        try checkInterrupted();
+        if (exists(io, attachment_name)) break;
+        if (try ready(&session, 0)) return error.PrivateCompositorExited;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.Deadline;
     const attachment = try readJson(init, Attachment, attachment_name);
-    return .{ .runtime = runtime, .owner = session, .env = try privateEnvironment(init, runtime, attachment), .attachment = attachment_name };
+    var env = try privateEnvironment(init, runtime, attachment);
+    errdefer env.deinit();
+    if (x11) try bindX11(init, snowman, evidence, attachment_name, &env);
+    return .{ .runtime = runtime, .owner = session, .env = env, .attachment = attachment_name };
+}
+
+fn bindX11(init: std.process.Init, snowman: []const u8, evidence: []const u8, attachment: []const u8, env: *std.process.Environ.Map) !void {
+    const a = init.arena.allocator();
+    var result = try process.runBounded(a, init.io, &.{ snowman, "--session", attachment, "desktop", "status" }, evidence, null, .fromSeconds(3), null, .{ .stdout = 64 * 1024 });
+    defer result.deinit(a);
+    if (result.timed_out or result.truncated or result.term == null or !result.term.?.success()) return error.PrivateX11Unavailable;
+    try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try path(a, evidence, "private-desktop.json"), .data = result.stdout });
+    const status = try std.json.parseFromSlice(struct { ok: bool, data: struct { environment: struct { session_overrides: struct { DISPLAY: ?[]const u8 = null } } } }, a, result.stdout, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    if (!status.value.ok) return error.PrivateX11Unavailable;
+    const display = status.value.data.environment.session_overrides.DISPLAY orelse return error.PrivateX11Unavailable;
+    if (init.environ_map.get("DISPLAY")) |ambient| if (std.mem.eql(u8, ambient, display)) return error.PrivateX11Unavailable;
+    try env.put("DISPLAY", display);
+    try env.put("WAYLAND_DISPLAY", "/dev/null");
+    try env.put("QT_QPA_PLATFORM", "xcb");
+    try env.put("XDG_SESSION_TYPE", "x11");
 }
 
 fn cleanupDisplayOwner(io: Io, child: *process.Child, runtime: []const u8) void {
@@ -704,14 +729,15 @@ const Race = struct {
         if (zoo) |binary| {
             if (!std.fs.path.isAbsolute(binary) or !exists(io, binary)) return error.InvalidPath;
         }
-        const arguments = horse.arguments() orelse return error.X11TrackUnavailable;
+        if (track.physical != null and horse.x11Only()) return error.PhysicalX11Unavailable;
+        const arguments = horse.arguments();
         const binary = if (override) |name| blk: {
             if (!std.fs.path.isAbsolute(name)) return error.InvalidPath;
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, name, a);
         } else (try executable(init, horse.executable())) orelse return error.HorseUnavailable;
         const snowman = (try executable(init, "snowman")) orelse return error.SnowmanUnavailable;
         try Io.Dir.cwd().createDir(io, evidence, .fromMode(0o700));
-        var display = try openDisplay(init, snowman, evidence, &track);
+        var display = try openDisplay(init, snowman, evidence, &track, horse.x11Only());
         errdefer closeDisplay(init, &display) catch |err| std.log.err("display cleanup: {t}; retained {s}", .{ err, display.runtime });
         defer display.env.deinit();
         try writeJson(init, try path(a, evidence, "workload.json"), track);
@@ -837,4 +863,13 @@ test "matrix reverses both horse and dose order across repetitions" {
     try std.testing.expectEqual(Trial{ .horse = .foot, .dose = 8, .repetition = 1, .binary = null }, plan.trials[3]);
     try std.testing.expectEqual(Trial{ .horse = .foot, .dose = 8, .repetition = 2, .binary = null }, plan.trials[4]);
     try std.testing.expectEqual(Trial{ .horse = .howl, .dose = 1, .repetition = 2, .binary = null }, plan.trials[7]);
+}
+
+test "physical plans refuse X11 horses before launch" {
+    var bindings: [(cli.Limits{}).tokens]cli.Binding = undefined;
+    const parsed = G.parse(&grammar, &.{ "plan", "--workspace", "1", "--agent", "race", "--socket", "/run/snowman.sock", "--incarnation", "0123456789abcdef0123456789abcdef", "--monitor", "DP-1", "xterm" }, &bindings, .{});
+    try std.testing.expectError(error.PhysicalX11Unavailable, Plan.make(std.testing.allocator, switch (parsed) {
+        .invoke => |call| call,
+        else => return error.InvalidPlan,
+    }));
 }

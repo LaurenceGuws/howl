@@ -37,9 +37,11 @@ creates fresh D-Bus and XDG application state. The default track owns
 a private display for the lifetime of each horse.
 Use an existing absolute evidence parent and a fresh trial directory.
 The calibrated configuration pack lives here; `--config-root` can select
-an alternate pack. Other horses use their private defaults. The inventory
-includes XTerm and st. Snowman's private session currently rejects XWayland,
-and its physical scoped launch supplies a Wayland connection only.
+an alternate pack. Other horses use their private defaults. XTerm and st
+require a Snowman build with private XWayland admission and XWayland enabled.
+The runner obtains the reserved `DISPLAY` from the verified private session.
+Calibrate their common PTY subgrid before workload trials. X11 terminal CPU
+and PSS cover the terminal process; the private X server belongs to Snowman.
 
 ## Physical Snowman track
 

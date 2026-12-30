@@ -31,9 +31,13 @@ pub const Horse = enum {
         };
     }
 
+    /// Whether the horse needs a private XWayland display.
+    pub fn x11Only(self: Horse) bool {
+        return self == .xterm or self == .st;
+    }
+
     /// Exact argument prefix before the terminal-side runner.
-    /// X11-only horses require a separately admitted track.
-    pub fn arguments(self: Horse) ?[]const []const u8 {
+    pub fn arguments(self: Horse) []const []const u8 {
         return switch (self) {
             .howl, .foot => &.{"--"},
             .kitty => &.{ "--single-instance=no", "--detach=no" },
@@ -49,7 +53,8 @@ pub const Horse = enum {
                 "-e",
             },
             .contour => &.{ "terminal", "execute" },
-            .xterm, .st => null,
+            .xterm => &.{ "-fa", "Iosevka Nerd Font", "-fs", "7.5", "-b", "0", "-e" },
+            .st => &.{ "-f", "Iosevka Nerd Font:pixelsize=10", "-e" },
         };
     }
 
