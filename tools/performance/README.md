@@ -80,6 +80,50 @@ agent retired with an empty DP-1 workspace. Raw trial and failure receipts
 are retained in the `wattle-render-hygiene` Workstream's `unicode-race`
 allocation.
 
+## Private software-rendering reference · 30 December 2026
+
+Howl ReleaseFast `35840107` with Wattle `3d945a2` and `-Dapp-renderer=cpu`
+ran against installed Foot 1.29.0 on private Snowman. Foot's installed binary
+calls Pixman image composite and fill functions and its local release notes
+identify ARGB shared-memory buffers. The isolated Howl CPU executable has no
+Vulkan ELF dependency. Snowman uses its own Vulkan raster compositor.
+
+The private 1920×1018, 240 Hz output reproduced the physical track's usable
+area without a panel. Both calibrated at 384×78. All 28 workload trials
+completed in two reversed orders per case. The sparse and legacy Cells cases
+used 1,920 frames, seed 20261020, and respective doses of 128 and 4,096.
+The five dedicated Unicode cases retained the preceding physical race's
+1,440 frames, 4,096 slots, seed, pattern and synchronized output.
+
+Mean terminal-root active CPU (% of one core) / mean producer Hz / mean
+settled loaded PSS (MiB):
+
+| Workload | Howl CPU | Foot |
+|---|---:|---:|
+| Sparse cells | 87.5 / 239.87 / 41.0 | 17.8 / 240.00 / 23.9 |
+| Legacy Unicode + background | 125.0 / 240.00 / 48.4 | 47.9 / 239.62 / 33.3 |
+| Mixed Unicode | 110.0 / 238.92 / 48.9 | 148.1 / 237.36 / 40.3 |
+| Mixed + foreground | 114.2 / 233.70 / 48.7 | 141.2 / 230.31 / 38.9 |
+| Mixed + background | 120.1 / 238.67 / 51.1 | 150.6 / 237.04 / 38.2 |
+| World scripts | 80.1 / 240.00 / 42.0 | 150.5 / 240.00 / 25.0 |
+| Indic conjuncts | 84.2 / 240.00 / 40.0 | 138.0 / 240.00 / 23.9 |
+
+The private calibration measured 35.5 MiB Howl CPU and 23.2 MiB Foot idle
+PSS. Foot led sparse and legacy coloured cells and retained lower loaded
+PSS throughout. Howl used less CPU at matched or higher producer cadence
+in every dedicated Unicode workload. In world scripts and Indic both horses
+completed every producer frame without skips. Equal digests where available,
+frame counts and writes establish matched producer work. Visible glyph
+coverage and presented cadence require independent witnesses. The physical
+compute comparison above and this private CPU reference are independent
+presentation tracks.
+
+Howl CPU executable SHA-256 `afb041071891061ed8f9e156488bc13657b275eae695cd759ad2591e0740c779`.
+Foot and TUI Zoo retained the physical Unicode race hashes. All private
+sessions and runtime directories retired. The isolated candidate and raw
+receipts are in the `wattle-render-hygiene` Workstream's `cpu-foot-race`
+allocation.
+
 ## Physical Hyprland Unicode race · 15 November
 
 [The U30 four-horse Unicode comparison](HYPRLAND_U30_UNICODE.md) contains 40
