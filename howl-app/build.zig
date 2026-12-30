@@ -62,13 +62,13 @@ pub fn build(b: *std.Build) void {
     output_proof.addImport("howl_vt_output", direct_output.owner);
     output_proof.addImport("output_state", direct_output.owner.import_table.get("output_state").?);
     output_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
-    const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = true, .use_lld = false });
+    const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = false, .use_lld = false });
     // Compile the independent no-window proof in check; run it on explicit
     // request. The application test root already runs these same test bodies.
     const input_proof = b.createModule(.{ .root_source_file = b.path("src/input.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
         input_proof.addImport(name, root.import_table.get(name).?);
-    const input_tests = b.addTest(.{ .name = "howl-input", .root_module = input_proof, .use_llvm = true, .use_lld = false });
+    const input_tests = b.addTest(.{ .name = "howl-input", .root_module = input_proof, .use_llvm = false, .use_lld = false });
     const input_run = b.addRunArtifact(input_tests);
     b.step("test:input", "Prove terminal worker and shared input ownership without a GUI library").dependOn(&input_run.step);
     const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle }, .wattle), .dmabuf = gpu_window, .input = true });
@@ -103,7 +103,7 @@ pub fn build(b: *std.Build) void {
     if (gpu_window or gpu_proof) root.addImport("wattle_render_vulkan_frame", ui.module("wattle_render_vulkan_frame"));
 
     // LLVM keeps publication CPU bounded on this compiler. Use the self-hosted linker.
-    const app = b.addExecutable(.{ .name = "howl-app", .root_module = root, .use_llvm = true, .use_lld = false });
+    const app = b.addExecutable(.{ .name = "howl-app", .root_module = root, .use_llvm = optimize != .debug, .use_lld = false });
     b.installArtifact(app);
     const identity = b.addRunArtifact(app);
     identity.addArg("--version");
@@ -121,7 +121,7 @@ pub fn build(b: *std.Build) void {
     b.step("test:cli", "Prove offline command admission on the actual executable").dependOn(&cli_test.step);
     test_step.dependOn(&cli_test.step);
 
-    const tests = b.addTest(.{ .name = "howl-app", .root_module = root, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .name = "howl-app", .root_module = root, .use_llvm = false, .use_lld = false });
     const check = b.step("check", "Compile the application and its proofs");
     inline for (.{ app, tests, output_tests, input_tests }) |artifact| check.dependOn(&artifact.step);
     const audit = b.step("audit", "Audit every owned Zig source file");
