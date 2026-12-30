@@ -1,7 +1,7 @@
 # Terminal performance track
 
 The [native app racing runtime](../../howl-app/bench/README.md) owns new
-private Snowman cells trials and the configuration pack. Historical results
+private Snowman workload trials and the configuration pack. Historical results
 and their measurement methodology remain below.
 
 [The October race](race.html) and the reports below describe specific historical
@@ -276,8 +276,8 @@ The historical cells sweep used doses through 65,536, including
 8,192, 16,384 and 32,768 to find saturation knees. Its background-cell
 and Unicode variants used the same geometry as the diffed Rain canary.
 The recorded metadata identifies each workload and its selectors.
-The native runner currently admits the bounded ASCII cells workload;
-the other variants need native qualification. Producer FPS measures emitted
+The native runner now admits cells, background, Unicode, cursor and rain
+workloads through the same private Snowman track. Producer FPS measures emitted
 frames and stdout backpressure; it does not establish displayed FPS or Unicode rendering
 correctness. Keep each configuration in its own dose curve.
 

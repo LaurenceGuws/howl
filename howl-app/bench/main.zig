@@ -2,6 +2,11 @@
 const std = @import("std");
 const cli = @import("cli");
 const process = @import("process");
+const workload = @import("workload.zig");
+const Track = workload.Track;
+const Producer = workload.Producer;
+const metrics = @import("metrics.zig");
+const Sample = metrics.Sample;
 const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -15,140 +20,98 @@ fn checkInterrupted() !void {
     if (interrupted.load(.acquire)) return error.Interrupted;
 }
 
-const Horse = enum {
-    howl,
-    foot,
-    kitty,
-    alacritty,
-    wezterm,
-    ghostty,
-    konsole,
-    rio,
-    contour,
-    xterm,
-    st,
+const Horse = @import("horse.zig").Horse;
 
-    fn executable(self: Horse) []const u8 {
-        return switch (self) {
-            .howl => "howl-app",
-            .wezterm => "wezterm-gui",
-            else => @tagName(self),
-        };
-    }
-
-    fn arguments(self: Horse) ?[]const []const u8 {
-        return switch (self) {
-            .howl => &.{"--"},
-            .foot => &.{"--"},
-            .kitty => &.{ "--single-instance=no", "--detach=no" },
-            .alacritty => &.{"-e"},
-            .wezterm => &.{ "start", "--always-new-process", "--" },
-            .ghostty => &.{ "--gtk-single-instance=false", "-e" },
-            .konsole => &.{ "--separate", "--builtin-profile", "-e" },
-            .rio => &.{"-e"},
-            .contour => &.{ "terminal", "execute" },
-            .xterm, .st => null,
-        };
-    }
-};
-
-const Action = enum { doctor, run, race, runner };
+const Action = enum { doctor, plan, probe, calibrate, run, race, sweep, runner };
 const G = cli.Grammar(Action);
-const track_options = [_]cli.Option{
+const display_options = [_]cli.Option{
     .{ .name = "width", .description = "Physical output width (default 1920)", .kind = .unsigned },
     .{ .name = "height", .description = "Physical output height (default 1080)", .kind = .unsigned },
     .{ .name = "refresh-mhz", .description = "Output refresh in millihertz (default 60000)", .kind = .unsigned },
+    .{ .name = "settle-ms", .description = "Window settling interval (default 750)", .kind = .unsigned },
+    .{ .name = "render-node", .description = "Private Snowman render node", .kind = .text },
+    .{ .name = "config-root", .description = "Absolute override of the calibrated config pack", .kind = .text },
+    .{ .name = "howl-bin", .description = "Absolute Howl candidate used across a cohort", .kind = .text },
+};
+const track_options = display_options ++ [_]cli.Option{
     .{ .name = "cols", .description = "Workload columns (default 60)", .kind = .unsigned },
     .{ .name = "rows", .description = "Workload rows (default 16)", .kind = .unsigned },
     .{ .name = "fps", .description = "Producer cadence (default 60)", .kind = .unsigned },
     .{ .name = "frames", .description = "Finite frame count (default 120)", .kind = .unsigned },
-    .{ .name = "dose", .description = "Writes per frame (default 128)", .kind = .unsigned },
+    .{ .name = "duration-ms", .description = "Time-bounded workload (up to 60000 ms)", .kind = .unsigned },
+    .{ .name = "dose", .description = "Writes per frame (default 128; repeat for a race matrix)", .kind = .unsigned, .max_occurrences = 12 },
+    .{ .name = "seed", .description = "Deterministic producer seed", .kind = .unsigned },
+    .{ .name = "workload", .description = "Producer workload", .kind = .text, .choices = cli.enumChoices(workload.Workload) },
+    .{ .name = "glyph-set", .description = "Cells glyph set", .kind = .text, .choices = cli.enumChoices(workload.GlyphSet) },
+    .{ .name = "unicode-case", .description = "Unicode corpus", .kind = .text, .choices = cli.enumChoices(workload.UnicodeCase) },
+    .{ .name = "pattern", .description = "Unicode slot order", .kind = .text, .choices = cli.enumChoices(workload.Pattern) },
+    .{ .name = "foreground", .description = "Vary Unicode foreground colors" },
+    .{ .name = "background", .description = "Vary indexed backgrounds" },
+    .{ .name = "synchronized-output", .description = "Bracket each semantic frame with synchronized output" },
+    .{ .name = "sample-ms", .description = "Resource sample interval (50..1000, default 100)", .kind = .unsigned },
     .{ .name = "exact-grid", .description = "Require the complete PTY grid to match the workload" },
-    .{ .name = "render-node", .description = "Private Snowman render node", .kind = .text },
 };
-const run_options = track_options ++ [_]cli.Option{.{ .name = "binary", .description = "Override the horse executable with an absolute path", .kind = .text }};
-const race_options = track_options ++ [_]cli.Option{.{ .name = "repeats", .description = "Alternate execution order (1..5, default 2)", .kind = .unsigned }};
+const binary_option = [_]cli.Option{.{ .name = "binary", .description = "Override the horse executable with an absolute path", .kind = .text }};
+const repeats_option = [_]cli.Option{.{ .name = "repeats", .description = "Alternate execution order (1..5)", .kind = .unsigned }};
+const run_options = track_options ++ binary_option;
+const race_options = track_options ++ repeats_option;
+const sweep_options = run_options ++ repeats_option;
+const probe_options = display_options ++ binary_option;
+const horse_arg: cli.Argument = .{ .name = "HORSE", .description = "Terminal emulator", .choices = cli.enumChoices(Horse) };
+const horses_arg: cli.Argument = .{ .name = "HORSE", .description = "Terminal emulators", .choices = cli.enumChoices(Horse), .min = 1, .max = 11 };
+const evidence_arg: cli.Argument = .{ .name = "EVIDENCE", .description = "New absolute evidence directory" };
+const zoo_arg: cli.Argument = .{ .name = "TUI_ZOO", .description = "Absolute producer executable" };
 const grammar: G.Command = .{
     .name = "howl-bench",
     .description = "Private terminal racing track",
     .version_options = &.{},
     .children = &.{
-        .{ .name = "doctor", .description = "Inventory installed horses and private track support", .action = .doctor },
-        .{ .name = "run", .description = "Run one fresh private 1080p cells trial", .action = .run, .arguments = &.{
-            .{ .name = "HORSE", .description = "Terminal emulator", .choices = cli.enumChoices(Horse) },
-            .{ .name = "EVIDENCE", .description = "New absolute evidence directory" },
-            .{ .name = "TUI_ZOO", .description = "Absolute producer executable" },
-        }, .options = &run_options },
-        .{ .name = "race", .description = "Run fresh horses in alternating order", .action = .race, .arguments = &.{
-            .{ .name = "EVIDENCE", .description = "New absolute evidence directory" },
-            .{ .name = "TUI_ZOO", .description = "Absolute producer executable" },
-            .{ .name = "HORSE", .description = "Terminal emulators", .choices = cli.enumChoices(Horse), .min = 1, .max = 11 },
-        }, .options = &race_options },
+        .{ .name = "doctor", .description = "Inventory installed horses and private track support", .action = .doctor, .options = &.{.{ .name = "tui-zoo", .description = "Verify a producer executable and its build receipt", .kind = .text }} },
+        .{ .name = "plan", .description = "Print the deterministic race matrix without launching", .action = .plan, .arguments = &.{horses_arg}, .options = &race_options },
+        .{ .name = "probe", .description = "Measure one mapped horse's complete PTY geometry", .action = .probe, .arguments = &.{ horse_arg, evidence_arg }, .options = &probe_options },
+        .{ .name = "calibrate", .description = "Measure common PTY geometry across horses", .action = .calibrate, .arguments = &.{ evidence_arg, horses_arg }, .options = &display_options },
+        .{ .name = "run", .description = "Run one fresh private workload trial", .action = .run, .arguments = &.{ horse_arg, evidence_arg, zoo_arg }, .options = &run_options },
+        .{ .name = "race", .description = "Run fresh horses and doses in alternating order", .action = .race, .arguments = &.{ evidence_arg, zoo_arg, horses_arg }, .options = &race_options },
+        .{ .name = "sweep", .description = "Run one horse through a bounded dose series", .action = .sweep, .arguments = &.{ horse_arg, evidence_arg, zoo_arg }, .options = &sweep_options },
         .{ .name = "runner", .description = "Terminal-side workload entrypoint", .action = .runner, .arguments = &.{
-            .{ .name = "EVIDENCE", .description = "Owned race directory" },
-            .{ .name = "TUI_ZOO", .description = "Producer executable" },
+            evidence_arg,
+            .{ .name = "TUI_ZOO", .description = "Producer executable; omitted for a geometry probe", .min = 0 },
         } },
     },
 };
 
-const Track = struct {
-    width: u32 = 1920,
-    height: u32 = 1080,
-    refresh_mhz: u32 = 60000,
-    cols: u16 = 60,
-    rows: u16 = 16,
-    fps: u32 = 60,
-    frames: u32 = 120,
-    dose: u32 = 128,
-    seed: u32 = 20261020,
-    exact_grid: bool = false,
-    render_node: []const u8 = "/dev/dri/renderD128",
-
-    fn fromInvocation(call: G.Invocation) !Track {
-        var value: Track = .{};
-        inline for (.{ "width", "height", "cols", "rows", "fps", "frames", "dose" }) |field| {
-            if (call.option(field)) |option| @field(value, field) = std.math.cast(@TypeOf(@field(value, field)), option.unsigned) orelse return error.TrackLimit;
-        }
-        if (call.option("refresh-mhz")) |option| value.refresh_mhz = std.math.cast(u32, option.unsigned) orelse return error.TrackLimit;
-        value.exact_grid = call.option("exact-grid") != null;
-        if (call.option("render-node")) |node| value.render_node = node.text;
-        try value.validate();
-        return value;
+fn parseTrack(call: G.Invocation) !Track {
+    var value: Track = .{};
+    inline for (.{ "width", "height", "cols", "rows", "fps", "dose", "seed" }) |field| {
+        if (call.option(field)) |option| @field(value, field) = std.math.cast(@TypeOf(@field(value, field)), option.unsigned) orelse return error.TrackLimit;
     }
-
-    fn validate(self: Track) !void {
-        if (self.width < 320 or self.width > 4096 or self.height < 200 or self.height > 4096 or self.refresh_mhz < 1000 or self.refresh_mhz > 1_000_000 or
-            self.cols == 0 or self.rows == 0 or @as(u32, self.cols) * self.rows > 65536 or
-            self.fps == 0 or self.fps > 240 or self.frames == 0 or self.frames > self.fps * 10 or
-            self.dose == 0 or self.dose > 65536 or !std.fs.path.isAbsolute(self.render_node)) return error.TrackLimit;
+    if (call.option("frames")) |option| value.frames = std.math.cast(u32, option.unsigned) orelse return error.TrackLimit;
+    if (call.option("duration-ms")) |option| {
+        if (call.option("frames") != null) return error.TrackLimit;
+        value.frames = null;
+        value.duration_ms = std.math.cast(u32, option.unsigned) orelse return error.TrackLimit;
     }
-};
+    inline for (.{ .{ "sample-ms", "sample_ms" }, .{ "settle-ms", "settle_ms" }, .{ "refresh-mhz", "refresh_mhz" } }) |pair| {
+        if (call.option(pair[0])) |option| @field(value, pair[1]) = std.math.cast(u32, option.unsigned) orelse return error.TrackLimit;
+    }
+    if (call.option("workload")) |option| value.workload = option.asEnum(workload.Workload).?;
+    if (call.option("glyph-set")) |option| value.glyph_set = option.asEnum(workload.GlyphSet).?;
+    if (call.option("unicode-case")) |option| value.unicode_case = option.asEnum(workload.UnicodeCase).?;
+    if (call.option("pattern")) |option| value.pattern = option.asEnum(workload.Pattern).?;
+    value.background = call.option("background") != null;
+    value.foreground = call.option("foreground") != null;
+    value.synchronized_output = call.option("synchronized-output") != null;
+    value.exact_grid = call.option("exact-grid") != null;
+    if (call.option("render-node")) |node| value.render_node = node.text;
+    if (call.option("config-root")) |root| value.config_root = root.text;
+    try value.validate();
+    return value;
+}
+
 const Geometry = struct { cols: u16, rows: u16 };
-const Sample = struct {
-    elapsed_ms: i64,
-    pss_kib: u64,
-    rss_kib: u64,
-    swap_kib: u64,
-    cpu_ticks: u64,
-    tree: ?Tree,
-    tree_error: ?[]const u8,
-};
-const TreeMember = struct { pid: i32, comm: []const u8, start_ticks: u64, memory: Memory };
-const Tree = struct { pss_kib: u64, rss_kib: u64, swap_kib: u64, members: []const TreeMember };
-const Memory = struct { pss_kib: u64, rss_kib: u64, swap_kib: u64 };
 const Attachment = struct { wayland_display: []const u8, bus_address: []const u8, compositor_pid: i32 };
-const Producer = struct {
-    frames: u32,
-    skipped_slots: u32,
-    cols: u16,
-    rows: u16,
-    writes: u64,
-    target_fps: f64,
-    actual_fps: f64,
-    oracle_sha256: []const u8,
-};
 const Result = struct {
-    schema: []const u8 = "howl-app-bench/v1",
+    schema: []const u8 = "howl-app-bench/v2",
     horse: Horse,
     executable: []const u8,
     track: Track,
@@ -164,6 +127,7 @@ const Result = struct {
     loaded: Sample,
     gpu_framebuffer_mib: ?u64,
     active_cpu_core_percent: ?f64,
+    resources: metrics.Summary,
     producer: Producer,
 };
 
@@ -212,14 +176,29 @@ fn executable(init: std.process.Init, name: []const u8) !?[]const u8 {
     return null;
 }
 
-fn doctor(init: std.process.Init) !void {
-    var buffer: [4096]u8 = undefined;
-    var output = Io.File.stdout().writerStreaming(init.io, &buffer);
-    for (std.enums.values(Horse)) |horse| {
-        try std.json.Stringify.value(.{ .horse = horse, .executable = try executable(init, horse.executable()), .private_wayland = horse.arguments() != null }, .{}, &output.interface);
-        try output.interface.writeByte('\n');
+fn version(init: std.process.Init, binary: []const u8, argument: []const u8) !?[]const u8 {
+    const a = init.arena.allocator();
+    var result = try process.runBounded(a, init.io, &.{ binary, argument }, "/", null, .fromSeconds(3), null, .{ .stdout = 16384, .stderr = 16384 });
+    defer result.deinit(a);
+    if (result.timed_out or result.truncated or result.term == null) return null;
+    if (!result.term.?.success() and !std.mem.eql(u8, argument, "-v")) return null;
+    const output = if (result.stdout.len != 0) result.stdout else result.stderr;
+    var lines = std.mem.tokenizeScalar(u8, output, '\n');
+    return if (lines.next()) |line| try a.dupe(u8, line) else null;
+}
+
+fn doctor(init: std.process.Init, zoo: ?[]const u8) !void {
+    const snowman = (try executable(init, "snowman")) orelse return error.SnowmanUnavailable;
+    if (zoo) |binary| {
+        if (!std.fs.path.isAbsolute(binary)) return error.InvalidPath;
+        const producer = try producerBuild(init, binary);
+        try printJson(init, .{ .tui_zoo = binary, .sha256 = try digest(init.io, binary), .build = producer, .snowman = snowman });
     }
-    try output.interface.flush();
+    for (std.enums.values(Horse)) |horse| {
+        const binary = try executable(init, horse.executable());
+        const identity = if (binary) |name| version(init, name, horse.versionArgument()) catch null else null;
+        try printJson(init, .{ .horse = horse, .executable = binary, .private_wayland = horse.arguments() != null, .version = identity, .config_sha256 = horse.configDigest() });
+    }
 }
 
 fn ready(child: *const process.Child, timeout_ms: i32) !bool {
@@ -242,132 +221,6 @@ fn retire(io: Io, child: *process.Child) !void {
     }
 }
 
-fn memory(bytes: []const u8) !Memory {
-    var result: Memory = undefined;
-    var found: u8 = 0;
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const key = fields.next() orelse continue;
-        const value = fields.next() orelse continue;
-        if (std.mem.eql(u8, key, "Pss:")) {
-            result.pss_kib = try std.fmt.parseInt(u64, value, 10);
-            found |= 1;
-        } else if (std.mem.eql(u8, key, "Rss:")) {
-            result.rss_kib = try std.fmt.parseInt(u64, value, 10);
-            found |= 2;
-        } else if (std.mem.eql(u8, key, "Swap:")) {
-            result.swap_kib = try std.fmt.parseInt(u64, value, 10);
-            found |= 4;
-        }
-    }
-    if (found != 7) return error.IncompleteMemorySample;
-    return result;
-}
-
-fn cpuTicks(bytes: []const u8) !u64 {
-    const end = std.mem.lastIndexOfScalar(u8, bytes, ')') orelse return error.InvalidStat;
-    var fields = std.mem.tokenizeScalar(u8, bytes[end + 1 ..], ' ');
-    // zig-audit: acknowledge discard
-    // reason: Skip kernel stat fields before utime and stime.
-    for (0..11) |_| _ = fields.next() orelse return error.InvalidStat;
-    const user = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidStat, 10);
-    const system = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidStat, 10);
-    return std.math.add(u64, user, system);
-}
-
-fn readProc(io: Io, name: []const u8, buffer: []u8) ![]const u8 {
-    const file = try Io.Dir.cwd().openFile(io, name, .{});
-    defer file.close(io);
-    var stream = file.readerStreaming(io, &.{});
-    const count = try stream.interface.readSliceShort(buffer);
-    if (count == buffer.len) return error.ProcReceiptTooLarge;
-    return buffer[0..count];
-}
-
-fn startTicks(bytes: []const u8) !u64 {
-    const end = std.mem.lastIndexOfScalar(u8, bytes, ')') orelse return error.InvalidStat;
-    var fields = std.mem.tokenizeScalar(u8, bytes[end + 1 ..], ' ');
-    // zig-audit: acknowledge discard
-    // reason: Kernel starttime is field 22, following nineteen fields after comm.
-    for (0..19) |_| _ = fields.next() orelse return error.InvalidStat;
-    return std.fmt.parseInt(u64, fields.next() orelse return error.InvalidStat, 10);
-}
-
-fn treeMember(a: Allocator, pid: i32, stat: []const u8, mem: Memory) !TreeMember {
-    const begin = std.mem.indexOfScalar(u8, stat, '(') orelse return error.InvalidStat;
-    const end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return error.InvalidStat;
-    if (begin >= end) return error.InvalidStat;
-    return .{ .pid = pid, .comm = try a.dupe(u8, stat[begin + 1 .. end]), .start_ticks = try startTicks(stat), .memory = mem };
-}
-
-fn treeMemory(init: std.process.Init, root: i32, root_memory: Memory) !Tree {
-    const io = init.io;
-    var pids: [64]i32 = undefined;
-    pids[0] = root;
-    var count: usize = 1;
-    var name: [128]u8 = undefined;
-    var buffer: [8192]u8 = undefined;
-    for (0..pids.len) |index| {
-        if (index == count) break;
-        const pid = pids[index];
-        const task_name = try std.fmt.bufPrint(&name, "/proc/{d}/task", .{pid});
-        var tasks = try Io.Dir.cwd().openDir(io, task_name, .{ .iterate = true });
-        defer tasks.close(io);
-        var iterator = tasks.iterate();
-        for (0..256) |_| {
-            const entry = (try iterator.next(io)) orelse break;
-            const tid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-            const children_name = try std.fmt.bufPrint(&name, "/proc/{d}/task/{d}/children", .{ pid, tid });
-            var children = std.mem.tokenizeAny(u8, try readProc(io, children_name, &buffer), " \n");
-            while (children.next()) |text| {
-                const child = try std.fmt.parseInt(i32, text, 10);
-                if (child <= 0) return error.InvalidChild;
-                if (std.mem.indexOfScalar(i32, pids[0..count], child) != null) continue;
-                if (count == pids.len) return error.TreeLimit;
-                pids[count] = child;
-                count += 1;
-            }
-        } else return error.ThreadLimit;
-    }
-    var members: [pids.len]TreeMember = undefined;
-    const root_name = try std.fmt.bufPrint(&name, "/proc/{d}/stat", .{root});
-    members[0] = try treeMember(init.arena.allocator(), root, try readProc(io, root_name, &buffer), root_memory);
-    var total = root_memory;
-    for (pids[1..count], 1..) |pid, index| {
-        const stat_name = try std.fmt.bufPrint(&name, "/proc/{d}/stat", .{pid});
-        const before = try startTicks(try readProc(io, stat_name, &buffer));
-        const memory_name = try std.fmt.bufPrint(&name, "/proc/{d}/smaps_rollup", .{pid});
-        const value = try memory(try readProc(io, memory_name, &buffer));
-        const after_name = try std.fmt.bufPrint(&name, "/proc/{d}/stat", .{pid});
-        members[index] = try treeMember(init.arena.allocator(), pid, try readProc(io, after_name, &buffer), value);
-        if (before != members[index].start_ticks) return error.ProcessIdentityChanged;
-        total.pss_kib = try std.math.add(u64, total.pss_kib, value.pss_kib);
-        total.rss_kib = try std.math.add(u64, total.rss_kib, value.rss_kib);
-        total.swap_kib = try std.math.add(u64, total.swap_kib, value.swap_kib);
-    }
-    return .{
-        .pss_kib = total.pss_kib,
-        .rss_kib = total.rss_kib,
-        .swap_kib = total.swap_kib,
-        .members = try init.arena.allocator().dupe(TreeMember, members[0..count]),
-    };
-}
-
-fn sample(init: std.process.Init, pid: i32, start: Io.Timestamp) !Sample {
-    const a = init.arena.allocator();
-    const proc = try std.fmt.allocPrint(a, "/proc/{d}", .{pid});
-    var buffer: [8192]u8 = undefined;
-    const mem = try memory(try readProc(init.io, try path(a, proc, "smaps_rollup"), &buffer));
-    const ticks = try cpuTicks(try readProc(init.io, try path(a, proc, "stat"), &buffer));
-    var failure: ?[]const u8 = null;
-    const tree = treeMemory(init, pid, mem) catch |err| blk: {
-        failure = @errorName(err);
-        break :blk null;
-    };
-    return .{ .elapsed_ms = @intCast(start.durationTo(Io.Clock.awake.now(init.io)).toMilliseconds()), .pss_kib = mem.pss_kib, .rss_kib = mem.rss_kib, .swap_kib = mem.swap_kib, .cpu_ticks = ticks, .tree = tree, .tree_error = failure };
-}
-
 fn digest(io: Io, name: []const u8) ![64]u8 {
     const file = try Io.Dir.cwd().openFile(io, name, .{});
     defer file.close(io);
@@ -380,6 +233,97 @@ fn digest(io: Io, name: []const u8) ![64]u8 {
         if (len < buffer.len) return std.fmt.bytesToHex(hash.finalResult(), .lower);
     }
     return error.ExecutableTooLarge;
+}
+
+const ProducerBuild = struct {
+    type: []const u8,
+    zig_version: []const u8,
+    optimize: []const u8,
+    zig_backend: []const u8,
+};
+
+fn producerBuild(init: std.process.Init, binary: []const u8) !ProducerBuild {
+    const a = init.arena.allocator();
+    var result = try process.runBounded(a, init.io, &.{ binary, "build-info" }, "/", null, .fromSeconds(3), null, .{});
+    defer result.deinit(a);
+    if (result.timed_out or result.truncated or result.term == null or !result.term.?.success()) return error.ProducerIdentity;
+    const parsed = try std.json.parseFromSlice(ProducerBuild, a, result.stderr, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    if (!std.mem.eql(u8, parsed.value.type, "tui_zoo.build/v1")) return error.ProducerIdentity;
+    return parsed.value;
+}
+
+const Diagnostic = struct {
+    stdout: []u8,
+    stderr: []u8,
+    success: bool,
+    timed_out: bool,
+    truncated: bool,
+};
+
+fn diagnostic(init: std.process.Init, name: []const u8, args: []const []const u8) !?Diagnostic {
+    const a = init.arena.allocator();
+    const binary = (try executable(init, name)) orelse return null;
+    const argv = try std.mem.concat(a, []const u8, &.{ &.{binary}, args });
+    const result = try process.runBounded(a, init.io, argv, "/", null, .fromSeconds(4), null, .{ .stdout = 65536, .stderr = 16384 });
+    return .{ .stdout = result.stdout, .stderr = result.stderr, .success = if (result.term) |term| term.success() else false, .timed_out = result.timed_out, .truncated = result.truncated };
+}
+
+const Governor = struct { cpu: u32, name: []const u8 };
+
+fn compareGovernor(_: void, a: Governor, b: Governor) bool {
+    return a.cpu < b.cpu;
+}
+
+fn governors(init: std.process.Init) ![]Governor {
+    const a = init.arena.allocator();
+    const io = init.io;
+    var dir = try Io.Dir.cwd().openDir(io, "/sys/devices/system/cpu", .{ .iterate = true });
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    var rows: std.ArrayList(Governor) = .empty;
+    var buffer: [128]u8 = undefined;
+    var name: [128]u8 = undefined;
+    for (0..4096) |_| {
+        const entry = (try iterator.next(io)) orelse break;
+        if (!std.mem.startsWith(u8, entry.name, "cpu")) continue;
+        const cpu = std.fmt.parseInt(u32, entry.name[3..], 10) catch continue;
+        const filename = try std.fmt.bufPrint(&name, "/sys/devices/system/cpu/cpu{d}/cpufreq/scaling_governor", .{cpu});
+        const value = metrics.readProc(io, filename, &buffer) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        try rows.append(a, .{ .cpu = cpu, .name = try a.dupe(u8, std.mem.trimEnd(u8, value, "\n")) });
+    } else return error.CpuInventoryLimit;
+    std.mem.sortUnstable(Governor, rows.items, {}, compareGovernor);
+    return rows.toOwnedSlice(a);
+}
+
+fn recordMetadata(init: std.process.Init, evidence: []const u8, horse: Horse, binary: []const u8, snowman: []const u8, zoo: ?[]const u8) !?[64]u8 {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const config_name = try path(a, evidence, "horse-config");
+    var buffer: [8192]u8 = undefined;
+    const kernel = try a.dupe(u8, std.mem.trimEnd(u8, try metrics.readProc(io, "/proc/sys/kernel/osrelease", &buffer), "\n"));
+    const load = try a.dupe(u8, std.mem.trimEnd(u8, try metrics.readProc(io, "/proc/loadavg", &buffer), "\n"));
+    const producer_hash = if (zoo) |name| try digest(io, name) else null;
+    try writeJson(init, try path(a, evidence, "metadata.json"), .{
+        .horse = horse,
+        .version = version(init, binary, horse.versionArgument()) catch null,
+        .snowman_version = version(init, snowman, "--version") catch null,
+        .benchmark_zig = @import("builtin").zig_version_string,
+        .benchmark_optimize = @tagName(@import("builtin").optimize),
+        .benchmark_sha256 = try digest(io, "/proc/self/exe"),
+        .kernel = kernel,
+        .architecture = @tagName(@import("builtin").cpu.arch),
+        .loadavg = load,
+        .logical_cpus = std.Thread.getCpuCount() catch null,
+        .config_sha256 = if (exists(io, config_name)) try digest(io, config_name) else null,
+        .producer_build = if (zoo) |name| try producerBuild(init, name) else null,
+        .producer_sha256 = producer_hash,
+        .cpu_governors = try governors(init),
+        .cpu_topology = try diagnostic(init, "lscpu", &.{"-J"}),
+    });
+    return producer_hash;
 }
 
 fn gpuMemory(init: std.process.Init, pid: i32, evidence: []const u8) !?u64 {
@@ -406,105 +350,262 @@ fn gpuMemory(init: std.process.Init, pid: i32, evidence: []const u8) !?u64 {
     return total;
 }
 
-fn activeCpu(samples: []const Sample, ticks_per_second: usize) ?f64 {
-    if (samples.len < 2 or ticks_per_second == 0) return null;
-    const first = samples[0];
-    const last = samples[samples.len - 1];
-    if (last.elapsed_ms <= first.elapsed_ms or last.cpu_ticks < first.cpu_ticks) return null;
-    return @as(f64, @floatFromInt(last.cpu_ticks - first.cpu_ticks)) * 100_000 /
-        @as(f64, @floatFromInt(ticks_per_second)) / @as(f64, @floatFromInt(last.elapsed_ms - first.elapsed_ms));
-}
-
-fn runner(init: std.process.Init, evidence: []const u8, zoo: []const u8) !void {
+fn runner(init: std.process.Init, evidence: []const u8, zoo: ?[]const u8) !void {
     const a = init.arena.allocator();
     const track = try readJson(init, Track, try path(a, evidence, "workload.json"));
     try track.validate();
+    const required: Geometry = if (zoo == null) .{ .cols = 1, .rows = 1 } else .{ .cols = track.cols, .rows = track.rows };
     var size: std.posix.winsize = undefined;
     for (0..100) |_| {
-        if (linux.errno(linux.ioctl(0, linux.T.IOCGWINSZ, @intFromPtr(&size))) == .SUCCESS and size.col >= track.cols and size.row >= track.rows) break;
+        try checkInterrupted();
+        if (linux.errno(linux.ioctl(0, linux.T.IOCGWINSZ, @intFromPtr(&size))) == .SUCCESS and size.col >= required.cols and size.row >= required.rows) break;
         try init.io.sleep(.fromMilliseconds(50), .awake);
     } else return error.GeometryUnavailable;
     try writeJson(init, try path(a, evidence, "ready.json"), Geometry{ .cols = size.col, .rows = size.row });
-    try waitFile(init.io, try path(a, evidence, "go"), 300);
-    if (linux.errno(linux.ioctl(0, linux.T.IOCGWINSZ, @intFromPtr(&size))) != .SUCCESS or size.col < track.cols or size.row < track.rows) return error.GeometryUnavailable;
-    if (track.exact_grid and (size.col != track.cols or size.row != track.rows)) return error.GridMismatch;
+    try waitFile(init.io, try path(a, evidence, "go"), (track.settle_ms + 10000) / 50);
+    if (linux.errno(linux.ioctl(0, linux.T.IOCGWINSZ, @intFromPtr(&size))) != .SUCCESS or size.col < required.cols or size.row < required.rows) return error.GeometryUnavailable;
+    if (zoo != null and track.exact_grid and (size.col != track.cols or size.row != track.rows)) return error.GridMismatch;
     try writeJson(init, try path(a, evidence, "geometry.json"), Geometry{ .cols = size.col, .rows = size.row });
-    const stderr = try Io.Dir.cwd().createFile(init.io, try path(a, evidence, "producer.json"), .{ .exclusive = true });
-    defer stderr.close(init.io);
-    const values = [_]u32{ track.frames, track.fps, track.dose, track.cols, track.rows, track.seed };
-    var numbers: [values.len][]const u8 = undefined;
-    for (values, &numbers) |value, *number| number.* = try std.fmt.allocPrint(a, "{d}", .{value});
-    var producer = try process.Child.spawn(init.io, .{ .argv = &.{ zoo, "cells", "--frames", numbers[0], "--fps", numbers[1], "--dose", numbers[2], "--cols", numbers[3], "--rows", numbers[4], "--seed", numbers[5], "--no-alt-screen", "--oracle" }, .stderr = .{ .file = stderr } });
-    errdefer retire(init.io, &producer) catch |err| std.log.err("producer cleanup: {t}", .{err});
-    if (!try ready(&producer, 15000)) return error.ProducerTimeout;
-    if (!(try producer.wait(init.io)).success()) return error.ProducerFailed;
+    if (zoo) |binary| {
+        const stderr = try Io.Dir.cwd().createFile(init.io, try path(a, evidence, "producer.json"), .{ .exclusive = true });
+        defer stderr.close(init.io);
+        const argv = try track.arguments(a, binary);
+        try writeJson(init, try path(a, evidence, "producer-argv.json"), argv);
+        var producer = try process.Child.spawn(init.io, .{ .argv = argv, .stderr = .{ .file = stderr } });
+        errdefer retire(init.io, &producer) catch |err| std.log.err("producer cleanup: {t}", .{err});
+        if (!try ready(&producer, @intCast(track.deadlineMs()))) return error.ProducerTimeout;
+        if (!(try producer.wait(init.io)).success()) return error.ProducerFailed;
+    }
     try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try path(a, evidence, "done"), .data = "" });
-    try waitFile(init.io, try path(a, evidence, "release"), 300);
+    try waitFile(init.io, try path(a, evidence, "release"), (track.settle_ms + 20000) / 50);
 }
 
-fn configure(init: std.process.Init, horse: Horse, evidence: []const u8, runtime: []const u8) ![]const []const u8 {
+fn configure(init: std.process.Init, horse: Horse, evidence: []const u8, runtime: []const u8, config_root: ?[]const u8) ![]const []const u8 {
     const a = init.arena.allocator();
-    const config = switch (horse) {
-        .howl => @embedFile("configs/howl-xdg/howl/app.json"),
-        .foot => @embedFile("configs/foot.ini"),
-        .kitty => @embedFile("configs/kitty.conf"),
-        .alacritty => @embedFile("configs/alacritty.toml"),
-        .wezterm => @embedFile("configs/wezterm.lua"),
-        else => return &.{},
-    };
+    const config = horse.configuration() orelse return &.{};
+    const bytes = if (config_root) |root| try Io.Dir.cwd().readFileAlloc(init.io, try path(a, root, config.name), a, .limited(64 * 1024)) else config.bytes;
     const config_name = try path(a, evidence, "horse-config");
-    try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = config_name, .data = config });
-    if (horse == .howl) {
-        const directory = try path(a, runtime, "config/howl");
-        try Io.Dir.cwd().createDirPath(init.io, directory);
-        try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try path(a, directory, "app.json"), .data = config });
-        return &.{};
+    try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = config_name, .data = bytes });
+    if (config.option) |option| return a.dupe([]const u8, &.{ option, config_name });
+    const directory = try path(a, runtime, "config/howl");
+    try Io.Dir.cwd().createDirPath(init.io, directory);
+    try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try path(a, directory, "app.json"), .data = bytes });
+    return &.{};
+}
+
+const Trial = struct { horse: Horse, dose: u32, repetition: u32, binary: ?[]const u8 };
+
+fn overrideBinary(call: G.Invocation, horse: Horse) !?[]const u8 {
+    const exact = if (call.option("binary")) |value| value.text else null;
+    const howl = if (horse == .howl) (if (call.option("howl-bin")) |value| value.text else null) else null;
+    if (exact != null and howl != null) return error.BinaryConflict;
+    const binary = exact orelse howl orelse return null;
+    if (!std.fs.path.isAbsolute(binary)) return error.InvalidPath;
+    return binary;
+}
+const Plan = struct {
+    schema: []const u8 = "howl-app-bench/plan-v1",
+    track: Track,
+    trials: []const Trial,
+    multidose: bool,
+
+    fn make(a: Allocator, call: G.Invocation) !Plan {
+        const track = try parseTrack(call);
+        const sweep = call.action == .sweep;
+        const repeats = if (call.option("repeats")) |value| value.unsigned else @as(u64, if (sweep) 1 else 2);
+        if (repeats == 0 or repeats > 5) return error.TrackLimit;
+        const horses = try selectHorses(a, call, if (call.action == .race) 2 else 0, sweep);
+        defer a.free(horses);
+        const default_doses = [_]u32{ 1, 4, 16, 64, 256, 1024, 4096, 8192, 16384, 32768, 65536 };
+        var selected: [12]u32 = undefined;
+        const count = call.optionCount("dose");
+        const doses = if (count == 0 and sweep) &default_doses else if (count == 0) &[_]u32{track.dose} else blk: {
+            for (0..count) |index| {
+                const dose = std.math.cast(u32, call.optionAt("dose", index).?.unsigned) orelse return error.TrackLimit;
+                if (dose == 0 or dose > 65536 or std.mem.indexOfScalar(u32, selected[0..index], dose) != null) return error.TrackLimit;
+                selected[index] = dose;
+            }
+            break :blk selected[0..count];
+        };
+        if (track.workload == .rain and doses.len != 1) return error.WorkloadOptions;
+        const trials = try a.alloc(Trial, horses.len * doses.len * @as(usize, @intCast(repeats)));
+        errdefer a.free(trials);
+        var used: usize = 0;
+        for (0..@as(usize, @intCast(repeats))) |rep| {
+            for (0..doses.len) |di| {
+                const dose = doses[if (rep % 2 == 0) di else doses.len - di - 1];
+                for (0..horses.len) |hi| {
+                    const horse = horses[if (rep % 2 == 0) hi else horses.len - hi - 1];
+                    trials[used] = .{ .horse = horse, .dose = dose, .repetition = @intCast(rep + 1), .binary = try overrideBinary(call, horse) };
+                    used += 1;
+                }
+            }
+        }
+        std.debug.assert(used == trials.len);
+        return .{ .track = track, .trials = trials, .multidose = doses.len > 1 };
     }
-    const option = switch (horse) {
-        .foot, .kitty => "--config",
-        .alacritty, .wezterm => "--config-file",
-        else => return error.InvalidHorse,
-    };
-    return a.dupe([]const u8, &.{ option, config_name });
+};
+
+fn selectHorses(a: Allocator, call: G.Invocation, first: usize, single: bool) ![]Horse {
+    var horses: [std.enums.values(Horse).len]Horse = undefined;
+    var count: usize = 0;
+    for (0..horses.len) |index| {
+        const value = call.argument(first + index) orelse break;
+        const horse = value.asEnum(Horse).?;
+        if (horse.arguments() == null or std.mem.indexOfScalar(Horse, horses[0..count], horse) != null) return error.InvalidHorse;
+        horses[count] = horse;
+        count += 1;
+        if (single) break;
+    }
+    if (count == 0) return error.InvalidHorse;
+    return a.dupe(Horse, horses[0..count]);
+}
+
+// zig-audit: acknowledge anytype
+// reason: Each caller emits its exact typed plan, probe or trial receipt.
+fn printJson(init: std.process.Init, value: anytype) !void {
+    const encoded = try std.json.Stringify.valueAlloc(init.arena.allocator(), value, .{});
+    try Io.File.stdout().writeStreamingAll(init.io, encoded);
+    try Io.File.stdout().writeStreamingAll(init.io, "\n");
+}
+
+const Probe = struct {
+    schema: []const u8 = "howl-app-bench/probe-v1",
+    horse: Horse,
+    geometry: Geometry,
+    track: Track,
+    startup_ms: i64,
+    idle: Sample,
+};
+
+const Activity = struct {
+    samples: []Sample,
+    producer: Producer,
+    producer_hash: [64]u8,
+    loaded: Sample,
+    gpu_memory: ?u64,
+};
+
+fn collect(init: std.process.Init, child: *const process.Child, start: Io.Timestamp, track: Track, evidence: []const u8, done: []const u8, zoo: []const u8) !Activity {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const deadline = track.deadlineMs() + 1000;
+    const active_start = Io.Clock.awake.now(io);
+    const samples = try a.alloc(Sample, deadline / track.sample_ms + 2);
+    var count: usize = 0;
+    for (samples) |*item| {
+        try checkInterrupted();
+        if (exists(io, done)) break;
+        if (try ready(child, 0)) return error.HorseExited;
+        if (active_start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() >= deadline) return error.ProducerTimeout;
+        item.* = try metrics.sample(init, child.pid, start);
+        count += 1;
+        const target_ms: i64 = @as(i64, @intCast(count)) * track.sample_ms;
+        const delay = target_ms - active_start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+        if (delay > 0) try io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+    }
+    if (!exists(io, done)) return error.ProducerTimeout;
+    const producer = try readJson(init, Producer, try path(a, evidence, "producer.json"));
+    try track.validateReceipt(producer);
+    try io.sleep(.fromMilliseconds(track.settle_ms), .awake);
+    const loaded = try metrics.sample(init, child.pid, start);
+    const gpu_memory = try gpuMemory(init, child.pid, evidence);
+    return .{ .samples = samples[0..count], .producer = producer, .producer_hash = try digest(io, zoo), .loaded = loaded, .gpu_memory = gpu_memory };
+}
+
+fn privateEnvironment(init: std.process.Init, runtime: []const u8, attachment: Attachment) !std.process.Environ.Map {
+    const a = init.arena.allocator();
+    var env = try init.environ_map.clone(a);
+    errdefer env.deinit();
+    for ([_][]const u8{ "DISPLAY", "WAYLAND_SOCKET", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "SSH_AUTH_SOCK", "PULSE_SERVER", "PIPEWIRE_REMOTE" }) |key| {
+        // zig-audit: acknowledge discard
+        // reason: The inherited endpoint may already be absent.
+        _ = env.swapRemove(key);
+    }
+    for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME" }, [_][]const u8{ "home", "config", "cache", "data", "state" }) |key, directory| try env.put(key, try path(a, runtime, directory));
+    try env.put("XDG_RUNTIME_DIR", runtime);
+    try env.put("WAYLAND_DISPLAY", attachment.wayland_display);
+    try env.put("DBUS_SESSION_BUS_ADDRESS", attachment.bus_address);
+    try env.put("XDG_SESSION_TYPE", "wayland");
+    try env.put("QT_QPA_PLATFORM", "wayland");
+    return env;
+}
+
+fn verifyWindow(init: std.process.Init, snowman: []const u8, attachment_name: []const u8, evidence: []const u8, track: Track) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    var windows = try process.runBounded(a, io, &.{ snowman, "--session", attachment_name, "window", "list", "--mapped" }, evidence, null, .fromSeconds(3), null, .{});
+    defer windows.deinit(a);
+    if (windows.timed_out or windows.truncated or windows.term == null or !windows.term.?.success()) return error.WindowQueryFailed;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "window.json"), .data = windows.stdout });
+    const window_list = try std.json.parseFromSlice(struct { ok: bool, data: []const struct { geometry: struct { x: i32, y: i32, width: u32, height: u32 } } }, a, windows.stdout, .{ .ignore_unknown_fields = true });
+    if (!window_list.value.ok or window_list.value.data.len != 1) return error.WindowAdmission;
+    const rect = window_list.value.data[0].geometry;
+    if (rect.x != 0 or rect.y != 0 or rect.width != track.width or rect.height != track.height) return error.WindowGeometry;
 }
 
 const Race = struct {
     fn cohort(init: std.process.Init, call: G.Invocation) !void {
         const a = init.arena.allocator();
-        const evidence = call.argument(0).?.text;
-        const zoo = call.argument(1).?.text;
+        const sweep = call.action == .sweep;
+        const evidence = call.argument(if (sweep) 1 else 0).?.text;
+        const zoo = call.argument(if (sweep) 2 else 1).?.text;
         if (!std.fs.path.isAbsolute(evidence) or !std.fs.path.isAbsolute(zoo) or !exists(init.io, zoo)) return error.InvalidPath;
-        const track = try Track.fromInvocation(call);
-        const repeats = if (call.option("repeats")) |value| value.unsigned else 2;
-        if (repeats == 0 or repeats > 5) return error.TrackLimit;
-        var horses: [std.enums.values(Horse).len]Horse = undefined;
-        var count: usize = 0;
-        while (call.argument(count + 2)) |value| {
-            const horse = value.asEnum(Horse).?;
-            if (horse.arguments() == null or std.mem.indexOfScalar(Horse, horses[0..count], horse) != null) return error.InvalidHorse;
-            horses[count] = horse;
-            count += 1;
-        }
+        const plan = try Plan.make(a, call);
         try Io.Dir.cwd().createDir(init.io, evidence, .fromMode(0o700));
+        try writeJson(init, try path(a, evidence, "plan.json"), plan);
         var failed = false;
-        for (0..@as(usize, @intCast(repeats))) |rep| {
-            for (0..count) |index| {
-                try checkInterrupted();
-                const horse = horses[if (rep % 2 == 0) index else count - index - 1];
-                const name = try std.fmt.allocPrint(a, "{s}-{d}", .{ @tagName(horse), rep + 1 });
-                run(init, horse, try path(a, evidence, name), zoo, track, null) catch |err| {
-                    std.log.err("{s}: {t}", .{ name, err });
-                    failed = true;
-                };
-            }
+        for (plan.trials) |trial| {
+            try checkInterrupted();
+            const name = if (plan.multidose) try std.fmt.allocPrint(a, "{s}-d{d}-{d}", .{ @tagName(trial.horse), trial.dose, trial.repetition }) else try std.fmt.allocPrint(a, "{s}-{d}", .{ @tagName(trial.horse), trial.repetition });
+            var track = plan.track;
+            track.dose = trial.dose;
+            // zig-audit: acknowledge discard
+            // reason: Cohort runs persist and print each trial's receipt.
+            _ = run(init, trial.horse, try path(a, evidence, name), zoo, track, trial.binary) catch |err| {
+                std.log.err("{s}: {t}", .{ name, err });
+                failed = true;
+                continue;
+            };
         }
         if (failed) return error.RaceFailed;
     }
 
-    fn run(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: []const u8, track: Track, override: ?[]const u8) !void {
+    fn calibrate(init: std.process.Init, call: G.Invocation) !void {
+        const a = init.arena.allocator();
+        const evidence = call.argument(0).?.text;
+        if (!std.fs.path.isAbsolute(evidence)) return error.InvalidPath;
+        const track = try parseTrack(call);
+        const horses = try selectHorses(a, call, 1, false);
+        try Io.Dir.cwd().createDir(init.io, evidence, .fromMode(0o700));
+        const entries = try a.alloc(struct { horse: Horse, geometry: Geometry }, horses.len);
+        var common: Geometry = .{ .cols = std.math.maxInt(u16), .rows = std.math.maxInt(u16) };
+        for (horses, entries) |horse, *entry| {
+            const geometry = try run(init, horse, try path(a, evidence, @tagName(horse)), null, track, try overrideBinary(call, horse));
+            entry.* = .{ .horse = horse, .geometry = geometry };
+            common.cols = @min(common.cols, geometry.cols);
+            common.rows = @min(common.rows, geometry.rows);
+        }
+        const receipt = .{ .schema = "howl-app-bench/calibration-v1", .horses = entries, .common = common };
+        try writeJson(init, try path(a, evidence, "calibration.json"), receipt);
+        try printJson(init, receipt);
+    }
+
+    fn run(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: ?[]const u8, track: Track, override: ?[]const u8) !Geometry {
+        var storage = std.heap.ArenaAllocator.init(init.gpa);
+        defer storage.deinit();
+        var trial_init = init;
+        trial_init.arena = &storage;
+        return runTrial(trial_init, horse, evidence, zoo, track, override);
+    }
+
+    fn runTrial(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: ?[]const u8, track: Track, override: ?[]const u8) !Geometry {
         const a = init.arena.allocator();
         const io = init.io;
-        if (!std.fs.path.isAbsolute(evidence) or !std.fs.path.isAbsolute(zoo) or !exists(io, zoo)) return error.InvalidPath;
+        if (!std.fs.path.isAbsolute(evidence)) return error.InvalidPath;
+        if (zoo) |binary| {
+            if (!std.fs.path.isAbsolute(binary) or !exists(io, binary)) return error.InvalidPath;
+        }
         const arguments = horse.arguments() orelse return error.X11TrackUnavailable;
         const binary = if (override) |name| blk: {
             if (!std.fs.path.isAbsolute(name)) return error.InvalidPath;
@@ -531,22 +632,14 @@ const Race = struct {
         const attachment_name = try path(a, runtime, "attachment.json");
         try waitFile(io, attachment_name, 300);
         const attachment = try readJson(init, Attachment, attachment_name);
-        var env = try init.environ_map.clone(a);
+        var env = try privateEnvironment(init, runtime, attachment);
         defer env.deinit();
-        for ([_][]const u8{ "DISPLAY", "WAYLAND_SOCKET", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "SSH_AUTH_SOCK", "PULSE_SERVER", "PIPEWIRE_REMOTE" }) |key| {
-            // zig-audit: acknowledge discard
-            // reason: The inherited endpoint may already be absent.
-            _ = env.swapRemove(key);
-        }
-        for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME" }, [_][]const u8{ "home", "config", "cache", "data", "state" }) |key, directory| try env.put(key, try path(a, runtime, directory));
-        try env.put("XDG_RUNTIME_DIR", runtime);
-        try env.put("WAYLAND_DISPLAY", attachment.wayland_display);
-        try env.put("DBUS_SESSION_BUS_ADDRESS", attachment.bus_address);
-        try env.put("XDG_SESSION_TYPE", "wayland");
-        try env.put("QT_QPA_PLATFORM", "wayland");
         const self = try std.process.executablePathAlloc(io, a);
-        const config_args = try configure(init, horse, evidence, runtime);
-        const argv = try std.mem.concat(a, []const u8, &.{ &.{binary}, config_args, arguments, &.{ self, "runner", evidence, zoo } });
+        const config_args = try configure(init, horse, evidence, runtime, track.config_root);
+        const producer_identity = try recordMetadata(init, evidence, horse, binary, snowman, zoo);
+        const runner_args: []const []const u8 = if (zoo) |producer| &.{ self, "runner", evidence, producer } else &.{ self, "runner", evidence };
+        const argv = try std.mem.concat(a, []const u8, &.{ &.{binary}, config_args, arguments, runner_args });
+        try writeJson(init, try path(a, evidence, "horse-argv.json"), argv);
         const horse_log = try Io.Dir.cwd().createFile(io, try path(a, evidence, "horse.log"), .{ .exclusive = true });
         defer horse_log.close(io);
         const start = Io.Clock.awake.now(io);
@@ -561,41 +654,24 @@ const Race = struct {
         } else return error.Deadline;
         const startup_ms: i64 = @intCast(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds());
 
-        try io.sleep(.fromMilliseconds(750), .awake);
+        try io.sleep(.fromMilliseconds(track.settle_ms), .awake);
         if (try ready(&child, 0)) return error.HorseExited;
-        var windows = try process.runBounded(a, io, &.{ snowman, "--session", attachment_name, "window", "list", "--mapped" }, evidence, null, .fromSeconds(3), null, .{});
-        defer windows.deinit(a);
-        if (windows.timed_out or windows.truncated or windows.term == null or !windows.term.?.success()) return error.WindowQueryFailed;
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "window.json"), .data = windows.stdout });
-        const window_list = try std.json.parseFromSlice(struct { ok: bool, data: []const struct { geometry: struct { x: i32, y: i32, width: u32, height: u32 } } }, a, windows.stdout, .{ .ignore_unknown_fields = true });
-        if (!window_list.value.ok or window_list.value.data.len != 1) return error.WindowAdmission;
-        const rect = window_list.value.data[0].geometry;
-        if (rect.x != 0 or rect.y != 0 or rect.width != track.width or rect.height != track.height) return error.WindowGeometry;
-        const idle = try sample(init, child.pid, start);
+        try verifyWindow(init, snowman, attachment_name, evidence, track);
+        const idle = try metrics.sample(init, child.pid, start);
         const done = try path(a, evidence, "done");
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "go"), .data = "" });
-        var samples: [150]Sample = undefined;
-        var count: usize = 0;
-        for (&samples) |*item| {
-            try checkInterrupted();
-            if (exists(io, done)) break;
-            if (try ready(&child, 0)) return error.HorseExited;
-            item.* = try sample(init, child.pid, start);
-            count += 1;
-            try io.sleep(.fromMilliseconds(100), .awake);
-        }
-        if (!exists(io, done) or count == 0) return error.ProducerTimeout;
-        const producer = try readJson(init, Producer, try path(a, evidence, "producer.json"));
+        const activity = if (zoo) |producer| try collect(init, &child, start, track, evidence, done, producer) else blk: {
+            try waitFile(io, done, 100);
+            break :blk null;
+        };
         const geometry = try readJson(init, Geometry, try path(a, evidence, "geometry.json"));
-        if (producer.frames != track.frames or producer.cols != track.cols or producer.rows != track.rows or
-            producer.writes != @as(u64, track.frames) * track.dose or producer.target_fps != @as(f64, @floatFromInt(track.fps)) or
-            !std.math.isFinite(producer.actual_fps) or producer.actual_fps <= 0 or producer.oracle_sha256.len != 64) return error.InvalidProducerReceipt;
-        try io.sleep(.fromMilliseconds(750), .awake);
-        const loaded = try sample(init, child.pid, start);
-        const gpu_memory = try gpuMemory(init, child.pid, evidence);
         const actual_exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{child.pid});
-        const actual_hash = try digest(io, actual_exe);
-        const producer_hash = try digest(io, zoo);
+        const actual_hash = if (activity != null) try digest(io, actual_exe) else undefined;
+        if (activity) |work| {
+            if (producer_identity == null or !std.mem.eql(u8, &producer_identity.?, &work.producer_hash)) return error.ProducerIdentityChanged;
+            const gpu_host = try diagnostic(init, "nvidia-smi", &.{ "--query-gpu=name,driver_version,pstate,clocks.current.graphics,clocks.current.memory,power.draw", "--format=csv,noheader" });
+            try writeJson(init, try path(a, evidence, "gpu-host.json"), gpu_host);
+        }
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "release"), .data = "" });
         if (!try ready(&child, 5000)) return error.HorseDidNotExit;
         if (!(try child.wait(io)).success()) return error.HorseFailed;
@@ -603,11 +679,17 @@ const Race = struct {
         drained = true;
         try Io.Dir.cwd().deleteTree(io, runtime);
         runtime_collected = true;
-        const result: Result = .{ .horse = horse, .executable = binary, .track = track, .geometry = geometry, .startup_ms = startup_ms, .clock_ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK), .executable_sha256 = actual_hash, .producer_sha256 = producer_hash, .pid = child.pid, .idle = idle, .active = samples[0..count], .loaded = loaded, .gpu_framebuffer_mib = gpu_memory, .active_cpu_core_percent = activeCpu(samples[0..count], linux.getauxval(std.elf.AT.CLKTCK)), .producer = producer };
-        try writeJson(init, try path(a, evidence, "result.json"), result);
-        const encoded = try std.json.Stringify.valueAlloc(a, result, .{});
-        try Io.File.stdout().writeStreamingAll(io, encoded);
-        try Io.File.stdout().writeStreamingAll(io, "\n");
+        if (activity) |work| {
+            const resources = metrics.summarize(idle, work.samples, work.loaded, linux.getauxval(std.elf.AT.CLKTCK));
+            const result: Result = .{ .horse = horse, .executable = binary, .track = track, .geometry = geometry, .startup_ms = startup_ms, .clock_ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK), .executable_sha256 = actual_hash, .producer_sha256 = work.producer_hash, .pid = child.pid, .idle = idle, .active = work.samples, .loaded = work.loaded, .gpu_framebuffer_mib = work.gpu_memory, .active_cpu_core_percent = resources.root_cpu.mean_core_percent, .resources = resources, .producer = work.producer };
+            try writeJson(init, try path(a, evidence, "result.json"), result);
+            try printJson(init, result);
+        } else {
+            const probe: Probe = .{ .horse = horse, .geometry = geometry, .track = track, .startup_ms = startup_ms, .idle = idle };
+            try writeJson(init, try path(a, evidence, "probe.json"), probe);
+            if (zoo == null) try printJson(init, probe);
+        }
+        return geometry;
     }
 };
 
@@ -627,26 +709,38 @@ pub fn main(init: std.process.Init) !void {
             try output.interface.flush();
         },
         .invoke => |call| switch (call.action) {
-            .doctor => try doctor(init),
-            .race => try Race.cohort(init, call),
-            .run => try Race.run(init, call.argument(0).?.asEnum(Horse).?, call.argument(1).?.text, call.argument(2).?.text, try Track.fromInvocation(call), if (call.option("binary")) |value| value.text else null),
-            .runner => try runner(init, call.argument(0).?.text, call.argument(1).?.text),
+            .doctor => try doctor(init, if (call.option("tui-zoo")) |value| value.text else null),
+            .plan => try printJson(init, try Plan.make(init.arena.allocator(), call)),
+            .race, .sweep => try Race.cohort(init, call),
+            .calibrate => try Race.calibrate(init, call),
+            .run, .probe => {
+                if (call.optionCount("dose") > 1) return error.TrackLimit;
+                // zig-audit: acknowledge discard
+                // reason: The command emits its typed trial or probe receipt.
+                _ = try Race.run(init, call.argument(0).?.asEnum(Horse).?, call.argument(1).?.text, if (call.argument(2)) |value| value.text else null, try parseTrack(call), try overrideBinary(call, call.argument(0).?.asEnum(Horse).?));
+            },
+            .runner => try runner(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else null),
         },
         else => return error.InvalidArguments,
     }
 }
 
-test "proc receipts reject missing measurements and parse process names with parentheses" {
-    try std.testing.expectEqual(Memory{ .pss_kib = 12, .rss_kib = 30, .swap_kib = 0 }, try memory("Rss: 30 kB\nPss: 12 kB\nSwap: 0 kB\n"));
-    try std.testing.expectError(error.IncompleteMemorySample, memory("Pss: 0 kB\n"));
-    try std.testing.expectEqual(@as(u64, 30), try cpuTicks("12 (horse ) one) S 1 2 3 4 5 6 7 8 9 10 11 19 0"));
-    try std.testing.expectError(error.InvalidStat, cpuTicks("broken"));
+test {
+    std.testing.refAllDecls(workload);
+    std.testing.refAllDecls(metrics);
 }
 
-test "track admission bounds dimensions and producer deadline" {
-    try (Track{}).validate();
-    try std.testing.expectError(error.TrackLimit, (Track{ .frames = 601 }).validate());
-    try std.testing.expectError(error.TrackLimit, (Track{ .cols = 65535, .rows = 65535 }).validate());
-    try std.testing.expectError(error.TrackLimit, (Track{ .width = 4097 }).validate());
-    try std.testing.expectError(error.TrackLimit, (Track{ .fps = 0 }).validate());
+test "matrix reverses both horse and dose order across repetitions" {
+    var bindings: [(cli.Limits{}).tokens]cli.Binding = undefined;
+    const parsed = G.parse(&grammar, &.{ "plan", "--dose", "1", "--dose", "8", "howl", "foot" }, &bindings, .{});
+    const plan = try Plan.make(std.testing.allocator, switch (parsed) {
+        .invoke => |call| call,
+        else => return error.InvalidPlan,
+    });
+    defer std.testing.allocator.free(plan.trials);
+    try std.testing.expectEqual(@as(usize, 8), plan.trials.len);
+    try std.testing.expectEqual(Trial{ .horse = .howl, .dose = 1, .repetition = 1, .binary = null }, plan.trials[0]);
+    try std.testing.expectEqual(Trial{ .horse = .foot, .dose = 8, .repetition = 1, .binary = null }, plan.trials[3]);
+    try std.testing.expectEqual(Trial{ .horse = .foot, .dose = 8, .repetition = 2, .binary = null }, plan.trials[4]);
+    try std.testing.expectEqual(Trial{ .horse = .howl, .dose = 1, .repetition = 2, .binary = null }, plan.trials[7]);
 }
