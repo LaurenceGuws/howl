@@ -2217,16 +2217,18 @@ const Presentation = struct {
     const Admission = union(enum) { idle, blocked, ready: Slot };
 
     fn acquire(self: *Presentation, app: *App, host: *Host) !Admission {
-        if (!app.canPaint() or !app.window.dirty) return .idle;
-        if (comptime !compute) return .{ .ready = {} };
+        const paint = app.canPaint() and app.window.dirty;
+        if (comptime !compute) return if (paint) .{ .ready = {} } else .idle;
 
         const size = try extent(app.window);
-        const slot = (self.frames.acquire(app.window, self.renderer, size) catch |failure| retry: {
+        const acquired = self.frames.acquire(app.window, self.renderer, size, paint) catch |failure| retry: {
             // Export allocation hit the shared budget before import.
             // Recheck the pool once, outside any recording lease.
             if (failure != error.MemoryBudget or !try host.evictOptional()) return failure;
-            break :retry try self.frames.acquire(app.window, self.renderer, size);
-        }) orelse return .blocked;
+            break :retry try self.frames.acquire(app.window, self.renderer, size, paint);
+        };
+        if (!paint) return .idle;
+        const slot = acquired orelse return .blocked;
         if (!FramePool.direct and !std.meta.eql(self.renderer.extent(), size)) {
             try app.retainOnly(null);
             try self.renderer.resizeWithExecution(size);
@@ -2394,7 +2396,7 @@ const Pending = struct {
             fds[1] = .{ .fd = window.fd, .events = linux.POLL.IN, .revents = 0 };
             if (app.clipboard) |*channel| try channel.interests(fds[2..][0..selection_fds], &self.deadline);
             if (app.primary) |*channel| try channel.interests(fds[2 + selection_fds ..][0..selection_fds], &self.deadline);
-            if (compute and window.blocked and try window.presentation.frames.interests(app.window, fds[2 + 2 * selection_fds ..])) window.scheduled = true;
+            if (compute and !app.window.closed and try window.presentation.frames.interests(app.window, try Presentation.extent(app.window), window.blocked, fds[2 + 2 * selection_fds ..])) window.scheduled = true;
         }
         if (window.scheduled) return;
         self.interest = try display.interest();

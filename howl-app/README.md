@@ -620,7 +620,9 @@ admission, not proof of browser navigation. New Window (Ctrl+Shift+N) opens a fr
 workspace using the default profile. Direct compute hosts up to eight
 windows in one process. Each has its own Wayland connection, input,
 clipboard transfers and frame pool. One event loop services the windows
-and retires the renderer after the last closes. A separate shell launch
+and retires the renderer after the last closes. The frame pool watches
+obsolete image releases even when painting is idle and retires their
+storage as soon as the compositor releases it. A separate shell launch
 starts a separate process. CPU and copy builds reexecute /proc/self/exe
 for each new window.
 The shared launcher bounds outstanding reaped children to sixteen per

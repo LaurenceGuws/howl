@@ -98,28 +98,34 @@ fn retire(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Rendere
     self.slots[index] = null;
 }
 
-/// Reuse only a ready same-size slot. Allocate on demand and await async
-/// import or a compositor fence in the ordinary event loop.
-pub fn acquire(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer, size: render.Extent) !?usize {
+/// Retire obsolete released storage even without paint demand. Reuse
+/// only a ready same-size slot, or start one asynchronous import.
+pub fn acquire(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer, size: render.Extent, paint: bool) !?usize {
+    var ready: ?usize = null;
     var free: ?usize = null;
     var matching_pending = false;
     for (&self.slots, 0..) |*entry, i| {
         if (entry.*) |slot| {
             const matching = std.meta.eql(slot.size, size);
+            if (matching and (!paint or ready != null)) continue;
             switch (try surface.dmabufStatus(slot.buffer)) {
                 .creating => {
                     if (matching) matching_pending = true;
                     continue;
                 },
-                .failed => return error.ImportRefused,
+                .failed => if (matching) return error.ImportRefused,
                 .ready => {},
             }
             if (!try surface.dmabufReleaseReady(slot.buffer)) continue;
-            if (matching) return i;
+            if (matching) {
+                ready = i;
+                continue;
+            }
             try self.retire(i, surface, renderer, try api.wait.nowNs());
         }
         if (free == null) free = i;
     }
+    if (!paint or ready != null) return ready;
     if (!matching_pending) if (free) |i| {
         const offered = offer(surface, renderer) catch |err| switch (err) {
             error.FeedbackPending => return null,
@@ -130,12 +136,14 @@ pub fn acquire(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer, size: 
     return null;
 }
 
-/// Borrow exact release notifications only while paint is waiting for a slot.
-/// A release between acquire and registration requires immediate re-admission.
-pub fn interests(self: *const Self, surface: *W.Surface, fds: []linux.pollfd) !bool {
+/// Watch releases needed by blocked painting or obsolete storage retirement.
+pub fn interests(self: *const Self, surface: *W.Surface, size: render.Extent, blocked: bool, fds: []linux.pollfd) !bool {
     std.debug.assert(fds.len == capacity);
     for (self.slots, fds) |entry, *fd| {
         const slot = entry orelse continue;
+        if (!blocked and std.meta.eql(slot.size, size)) continue;
+        if (try surface.dmabufStatus(slot.buffer) == .creating) continue;
+        if (try surface.dmabufReleaseReady(slot.buffer)) return true;
         const interest = (try surface.dmabufReleaseInterest(slot.buffer)) orelse continue;
         if (try surface.dmabufObserveRelease(interest)) return true;
         fd.* = .{ .fd = interest.fd, .events = linux.POLL.IN, .revents = 0 };
