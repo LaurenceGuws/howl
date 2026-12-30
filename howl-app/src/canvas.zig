@@ -178,16 +178,30 @@ const RepairWork = struct {
     }
 };
 
+/// Keep frame, canvas, texture owner and target identities together.
+pub const Backend = @TypeOf(@import("app_options").renderer);
+
+/// Select the exact Wattle module for this pane and its host.
+pub fn drawingModule(comptime backend: Backend) type {
+    return switch (backend) {
+        .cpu => render,
+        .compute => @import("wattle_render_vulkan_frame"),
+    };
+}
+
 /// Default CPU retained pane owner.
-pub const Canvas = CanvasFor(render.Renderer, render.Canvas);
+pub const Canvas = CanvasFor(.cpu);
 
 /// One pane owns its exact cut, backend residency and retained content.
 /// The caller owns the selected renderer, which outlives all panes.
-pub fn CanvasFor(comptime Owner: type, comptime DrawingCanvas: type) type {
-    const cpu = Owner == render.Renderer;
+pub fn CanvasFor(comptime backend: Backend) type {
+    const api = drawingModule(backend);
+    const Owner = api.Renderer;
+    const DrawingCanvas = api.Canvas;
+    const cpu = backend == .cpu;
     return struct {
         const Self = @This();
-        const TargetId = if (cpu) void else @typeInfo(@TypeOf(Owner.currentTarget)).@"fn".return_type.?;
+        const TargetId = if (cpu) void else api.TargetId;
         const Retention = struct {
             target: ?TargetId = null,
             // Last observed cut when replaying, actual completed repair
@@ -1517,7 +1531,7 @@ test "Wattle full canonical image inventory retires stale high identities withou
 
 test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
     if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = @import("wattle_render_vulkan_frame");
+    const gpu = drawingModule(.compute);
     const a = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } });
     defer font.deinit();
@@ -1540,7 +1554,7 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
         .max_allocation_bytes = 256 * 1024 * 1024,
     });
     defer renderer.deinit() catch |failure| std.debug.panic("GPU proof retirement: {t}", .{failure});
-    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    const Direct = CanvasFor(.compute);
     var cpu = Canvas.init(a, cpu_renderer, 4 * 1024 * 1024);
     defer cpu.deinit();
     var direct = Direct.init(a, renderer, 4 * 1024 * 1024);
@@ -1713,7 +1727,7 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
 
 test "active pane retention follows damage admits one target and returns to replay" {
     if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = @import("wattle_render_vulkan_frame");
+    const gpu = drawingModule(.compute);
     const a = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 10 } });
     defer font.deinit();
@@ -1738,7 +1752,7 @@ test "active pane retention follows damage admits one target and returns to repl
     });
     defer renderer.deinit() catch |failure| std.debug.panic("adaptive proof retirement: {t}", .{failure});
     const window_target = renderer.currentTarget();
-    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    const Direct = CanvasFor(.compute);
     var candidate = Direct.init(a, renderer, 64 * 1024 * 1024);
     defer candidate.deinit();
     const reference_renderer = try testRenderer(a, 64 * 1024 * 1024);
@@ -1918,7 +1932,7 @@ test "active pane retention follows damage admits one target and returns to repl
 
 test "GPU visible pane retires refused residency and recovers the same worker" {
     if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = @import("wattle_render_vulkan_frame");
+    const gpu = drawingModule(.compute);
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -1953,7 +1967,7 @@ test "GPU visible pane retires refused residency and recovers the same worker" {
         .rounded_geometry = true,
     });
     defer renderer.deinit() catch |failure| std.debug.panic("GPU pressure retirement: {t}", .{failure});
-    const Direct = CanvasFor(gpu.Renderer, gpu.Canvas);
+    const Direct = CanvasFor(.compute);
     var pane = Direct.init(a, renderer, 64 * 1024 * 1024);
     defer pane.deinit();
     const Wait = struct {
@@ -2318,7 +2332,7 @@ test "grid admission uses separate creation and reuse densities" {
 
 test "dense background grid survives aborted refresh, clipped layers and canonical texture pressure" {
     if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = @import("wattle_render_vulkan_frame");
+    const gpu = drawingModule(.compute);
     const a = std.testing.allocator;
     const extent: render.Extent = .{ .width = 198, .height = 200 };
     const renderer = try gpu.Renderer.init(a, .{
@@ -2338,7 +2352,7 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
     defer cpu_renderer.deinit();
     var reference = Canvas.init(a, cpu_renderer, 1024 * 1024);
     defer reference.deinit();
-    var candidate = CanvasFor(gpu.Renderer, gpu.Canvas).init(a, renderer, 1024 * 1024);
+    var candidate = CanvasFor(.compute).init(a, renderer, 1024 * 1024);
     defer candidate.deinit();
     const bytes = extent.width * extent.height * 4;
     const expected = try a.alloc(u8, bytes);
@@ -2361,7 +2375,7 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
     for (snap.backgrounds[0..snap.rows]) |*r| r.* = &row;
     const pane: render.Rect = .{ .x = -3, .y = 5, .width = 192, .height = 192 };
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var starved = CanvasFor(gpu.Renderer, gpu.Canvas).init(failing.allocator(), renderer, 1024 * 1024);
+    var starved = CanvasFor(.compute).init(failing.allocator(), renderer, 1024 * 1024);
     defer starved.deinit();
     try starved.prepareGrid(&snap);
     try std.testing.expect(failing.has_induced_failure and starved.grid == null);

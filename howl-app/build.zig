@@ -97,7 +97,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     const version = @import("build.zig.zon").version;
     options.addOption([]const u8, "version", version);
-    options.addOption(bool, "compute", gpu_window);
+    options.addOption(@TypeOf(renderer_selection), "renderer", renderer_selection);
     options.addOption(bool, "gpu_proof", gpu_proof);
     root.addOptions("app_options", options);
     if (gpu_window or gpu_proof) root.addImport("wattle_render_vulkan_frame", ui.module("wattle_render_vulkan_frame"));

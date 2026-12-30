@@ -8,12 +8,13 @@ const ui = @import("wattle_ui");
 const options = @import("app_options");
 const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
-const compute = !@import("builtin").is_test and options.compute;
+const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
+const compute = backend == .compute;
 const FramePool = if (compute) @import("frame_pool.zig") else void;
 const release_poll_capacity = if (compute) FramePool.capacity else 0;
-const gpu = if (compute) @import("wattle_render_vulkan_frame") else struct {};
-const Renderer = if (compute) gpu.Renderer else render.Renderer;
-const DrawingCanvas = if (compute) gpu.Canvas else render.Canvas;
+const graphics = canvas.drawingModule(backend);
+const Renderer = graphics.Renderer;
+const DrawingCanvas = graphics.Canvas;
 const Painter = ui.PainterFor(Renderer, DrawingCanvas);
 const icons = @import("wattle_icons");
 const Catalog = icons.Catalog(&.{ .lucide_x, .lucide_minus, .lucide_plus, .lucide_chevron_right, .lucide_ellipsis, .lucide_search, .lucide_chevron_up, .lucide_chevron_down, .lucide_pencil });
@@ -56,7 +57,7 @@ const Palette = @import("app_palette.zig");
 const Header = @import("header_paint.zig");
 const HeaderIcon = Header.Icon;
 /// Pane storage specialized for the selected renderer.
-pub const PaneCanvas = canvas.CanvasFor(Renderer, DrawingCanvas);
+pub const PaneCanvas = canvas.CanvasFor(backend);
 const Pane = workspace.Pane;
 const Gestures = gestures.ForHost(App, Pane);
 const ms = std.time.ns_per_ms;
@@ -1952,7 +1953,7 @@ pub const App = struct {
         try self.paintScene(drawing, colors);
         try drawing.end();
     }
-    fn paintScene(self: *App, drawing: if (compute) gpu.Frame else render.Frame, colors: Palette.Palette) !void {
+    fn paintScene(self: *App, drawing: graphics.Frame, colors: Palette.Palette) !void {
         const root = try drawing.canvas();
         const sink = Chrome{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         self.cursor_deadline = null;
@@ -2206,7 +2207,25 @@ const Presentation = struct {
         try drawing.end();
     }
 
-    fn draw(self: *Presentation, app: *App, frame_slot: ?usize) !void {
+    const Slot = if (compute) usize else void;
+    const Admission = union(enum) { idle, blocked, ready: Slot };
+
+    fn acquire(self: *Presentation, app: *App) !Admission {
+        if (!app.canPaint() or !app.window.dirty) return .idle;
+        if (comptime !compute) return .{ .ready = {} };
+
+        const size = try extent(app.window);
+        const slot = try self.frames.acquire(app.window, self.renderer, size) orelse return .blocked;
+        if (!std.meta.eql(self.renderer.extent(), size)) {
+            try app.retainOnly(null);
+            try self.renderer.resizeWithExecution(size);
+        } else {
+            try app.retainOnly(app.retentionPane());
+        }
+        return .{ .ready = slot };
+    }
+
+    fn draw(self: *Presentation, app: *App, frame_slot: Slot) !void {
         if (comptime !compute) {
             if (try app.window.draw(app, App.paint) == .presented) app.presented();
             return;
@@ -2234,7 +2253,7 @@ const Presentation = struct {
             },
             else => return failure,
         };
-        try self.frames.present(frame_slot orelse return error.PresentationSlot, app.window, self.renderer);
+        try self.frames.present(frame_slot, app.window, self.renderer);
         app.presented();
     }
 };
@@ -2381,33 +2400,15 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try Gestures.selectionTick(&app);
-        var paint = app.canPaint() and surface.dirty;
-        var frame_slot: ?usize = null;
-        var buffer_blocked = false;
-        if (compute and paint) {
-            frame_slot = try presenter.frames.acquire(surface, renderer, try Presentation.extent(surface));
-            paint = frame_slot != null;
-            buffer_blocked = !paint;
-        }
-        if (paint) {
-            if (comptime compute) {
-                const size = try Presentation.extent(surface);
-                if (!std.meta.eql(renderer.extent(), size)) {
-                    try app.retainOnly(null);
-                    try renderer.resizeWithExecution(size);
-                } else {
-                    try app.retainOnly(app.retentionPane());
-                }
-            }
-            try app.prepare();
-        }
+        const admission = try presenter.acquire(&app);
+        if (admission == .ready) try app.prepare();
         // Cursor requests need pointer focus, even while a frame is pending.
         if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
-        if (paint) try presenter.draw(&app, frame_slot);
+        if (admission == .ready) try presenter.draw(&app, admission.ready);
         try app.imeTurn();
         var release_fds: [release_poll_capacity]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-        if (compute and buffer_blocked and try presenter.frames.interests(surface, &release_fds)) continue;
-        const reason = try waitFor(display, fd, app.deadline(buffer_blocked), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null, &release_fds);
+        if (compute and admission == .blocked and try presenter.frames.interests(surface, &release_fds)) continue;
+        const reason = try waitFor(display, fd, app.deadline(admission == .blocked), if (app.clipboard) |*clipboard| clipboard else null, if (app.primary) |*primary| primary else null, &release_fds);
         app.now = try api.wait.nowNs();
         observe_exit = reason == .worker;
         if (observe_exit or reason == .timer) surface.invalidate();
