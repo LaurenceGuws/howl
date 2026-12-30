@@ -21,6 +21,11 @@ pub fn build(b: *std.Build) void {
         else
             b.dependency(name, .{ .target = target, .optimize = optimize });
         forward(b, name, child, check, tests, true);
+        if (std.mem.eql(u8, name, "howl_app")) {
+            const race = b.addRunFile(child.namedLazyPath("howl-bench"));
+            race.addPassthruArgs();
+            b.step("benchmark:app", "Run the private terminal racing track").dependOn(&race.step);
+        }
         audit.dependOn(childStep(child, "audit"));
     }
 

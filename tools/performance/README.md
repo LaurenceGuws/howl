@@ -1,5 +1,9 @@
 # Terminal performance track
 
+The [native app racing runtime](../../howl-app/bench/README.md) owns new
+private Snowman cells trials and the shared configuration pack. The shell
+runner remains available for the historical physical and process-tree tracks.
+
 [The October race](race.html) and the reports below describe specific historical
 builds. Their SDL results and launch instructions predate the Wattle migration.
 For the current host and supported build options, see the [app guide](../../howl-app/README.md).
@@ -69,7 +73,7 @@ This is an allocation/admission improvement, not a general CPU or RSS win.
 240 Hz, native fullscreen **384×83 cells**, **5×13 pixels per cell** for Howl,
 Foot, Kitty and Alacritty. It documents version-matched settings, Alacritty's
 warning repair, pacing choices and actual full-grid/corner proofs. The configs
-under configs/ contain these choices. New races must verify the whole native
+under ../../howl-app/bench/configs/ contain these choices. New races must verify the whole native
 grid and use the full 384×83 producer lattice. The fresh 32-run physical Hyprland
 race is recorded in [race.html](race.html#dp1-race-20261021), including every CPU
 observation, cold memory peak and producer miss.

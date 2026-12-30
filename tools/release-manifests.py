@@ -50,11 +50,12 @@ def validate(root, stage):
                 url = re.fullmatch(rf'{re.escape(WATTLE)}/{package}-v([0-9A-Za-z.+-]+)/{package}-\1\.tar\.gz', pin[1])
                 require(url and re.fullmatch(rf'{name}-{re.escape(url[1])}-[A-Za-z0-9_-]+', pin[2]),
                         f"{directory}: {name} release URL and Zig hash must identify the same package version")
-            elif name == "cli_mod":
-                require(dev[name] == '.path = "../../cli-mod"', f"{directory}: use the local CLI module in dev")
-                require(re.fullmatch(r'\.url = "git\+https://github\.com/LaurenceGuws/cli-mod\.git#[0-9a-f]{40}", '
-                                     r'\.hash = "cli_mod-[0-9A-Za-z._+-]+"', source),
-                        f"{directory}: cli_mod needs an exact commit and hash")
+            elif name in {"cli_mod", "process_mod"}:
+                package = name.replace("_", "-")
+                require(dev[name] == f'.path = "../../{package}"', f"{directory}: use local {package} in dev")
+                require(re.fullmatch(rf'\.url = "git\+https://github\.com/LaurenceGuws/{package}\.git#[0-9a-f]{{40}}", '
+                                     rf'\.hash = "{name}-[0-9A-Za-z._+-]+"', source),
+                        f"{directory}: {name} needs an exact commit and hash")
             else:
                 local = re.fullmatch(r'\.path = "([^"]+)"', source)
                 require(local and not Path(local[1]).is_absolute() and source == dev[name],

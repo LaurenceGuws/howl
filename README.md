@@ -23,7 +23,7 @@ may advance independently; update the changed package and its snapshot entry.
 The audit also checks host-advertised versions against their owning packages.
 
 The root and app select the same Wattle Text child. Development uses sibling
-`wattle` and `cli-mod` checkouts; the release manifests pin immutable package
+`wattle`, `cli-mod` and `process-mod` checkouts; the release manifests pin immutable package
 sources without depending on those checkouts. VT uses its independently pinned
 Unicode package for grapheme boundaries and owns terminal width and presentation
 policy. Neither VT nor PTY acquires Text or UI.
@@ -132,6 +132,9 @@ Each maintained Zig package owns complete checks, tests, audits and its public
 consumer graph. The root forwards those child gates and the independent
 VT embedding example and howl-app. The root does not compile or
 install historical Flutter, and does not build any moved Server product.
+
+The development-only app benchmark is available through `zig build benchmark:app -- doctor`.
+See [the racing track](howl-app/bench/README.md) for workloads and receipts.
 
 The root distribution exports exact child-owned Zig module identities,
 including VT's pure OSC 52 grammar and standalone VT native artifact.

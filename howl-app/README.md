@@ -7,6 +7,12 @@ canonical terminal progress. The application has no
 client transport, Server/Session identity, endpoint, attachment, detach operation
 or internal C ABI. Application allocations use Zig's SMP allocator.
 
+## Benchmark
+
+Run `zig build benchmark:app -- doctor` from the workspace root to discover
+installed horses. [The benchmark guide](bench/README.md) describes the private
+Zig runner, comparable grids and retained measurements.
+
 ## Launch from a shell
 
 ```sh

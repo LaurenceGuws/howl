@@ -137,5 +137,17 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(app);
     run.addPassthruArgs();
     b.step("run", "Run howl-app").dependOn(&run.step);
+    const bench_module = b.createModule(.{ .root_source_file = b.path("bench/main.zig"), .target = b.graph.host, .optimize = optimize });
+    bench_module.addImport("cli", b.dependency("cli_mod", .{ .target = b.graph.host, .optimize = optimize }).module("cli"));
+    bench_module.addImport("process", b.dependency("process_mod", .{ .target = b.graph.host, .optimize = optimize }).module("process"));
+    const bench = b.addExecutable(.{ .name = "howl-bench", .root_module = bench_module, .use_llvm = false, .use_lld = false });
+    b.addNamedLazyPath("howl-bench", bench.getEmittedBin());
+    const bench_run = b.addRunArtifact(bench);
+    bench_run.addPassthruArgs();
+    b.step("benchmark", "Run the private terminal racing track").dependOn(&bench_run.step);
+    const bench_tests = b.addTest(.{ .name = "howl-bench", .root_module = bench_module, .use_llvm = false, .use_lld = false });
+    check.dependOn(&bench.step);
+    check.dependOn(&bench_tests.step);
+    test_step.dependOn(&b.addRunArtifact(bench_tests).step);
     b.default_step = check;
 }

@@ -1,6 +1,6 @@
 local wezterm = require 'wezterm'
 return {
-  font = wezterm.font('IosevkaTerm Nerd Font', { weight = 'Regular' }),
+  font = wezterm.font('Iosevka Nerd Font', { weight = 'Regular' }),
   font_size = 7.0,
   line_height = 1.10,
   harfbuzz_features = { 'calt=0', 'clig=0', 'liga=0', 'dlig=0' },

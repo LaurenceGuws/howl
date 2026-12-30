@@ -92,6 +92,8 @@ experimental:
     Experimental compute_direct shares one renderer and poll loop across
     up to eight independently connected windows with separate frame pools.
     Root app-renderer and child renderer default to CPU.
+    bench/ owns development-only private terminal races and shared horse
+    configurations; its process-mod dependency never enters runtime modules.
     Rename and Find use the field_policy.zig lifecycle and logical
     key policy. field_presentation.zig borrows the exact Wattle path-backed
     painter, retaining visual lines, source mapping, selection/preedit
