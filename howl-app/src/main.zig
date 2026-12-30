@@ -2191,8 +2191,6 @@ const Presentation = struct {
         if (FramePool.direct) {
             renderer_options.extent = .{ .width = 1, .height = 1 };
             renderer_options.reserve_tile_extent = .{ .width = 4096, .height = 4096 };
-            renderer_options.reserve_transfer_bytes = 1024 * 1024;
-            renderer_options.grow_transfer = true;
         }
         return Renderer.init(allocator, renderer_options);
     }
