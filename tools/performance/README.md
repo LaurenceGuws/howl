@@ -34,6 +34,52 @@ terminal resource consumption and producer progress; displayed cadence
 requires a separate presentation witness. Ghostty exited during scoped
 calibration. XTerm and st require an X11 admission path.
 
+## Physical Snowman Unicode race · 30 December 2026
+
+The same DP-1 track completed 40 trials at 384×78 cells and 240 requested
+producer Hz. Dedicated Unicode cases used 1,440 frames, 4,096 two-cell slots
+per frame, sequential positions, seed 20261115 and synchronized output.
+The mixed baseline, indexed foreground and indexed background cases retain
+identical text and position digests across all variants and horses. The legacy
+Cells Unicode/background case used 1,920 frames, 4,096 writes per frame,
+seed 20261020 and no synchronized output. All cases used two reversed orders.
+
+Mean terminal-root active CPU (% of one core) / mean producer Hz / total
+skipped producer slots across two trials:
+
+| Workload | Howl | Kitty | Alacritty | Foot |
+|---|---:|---:|---:|---:|
+| Mixed Unicode | 89.0 / 238.92 / 13 | 84.8 / 234.15 / 72 | 66.6 / 240.00 / 0 | 155.7 / 237.61 / 29 |
+| Mixed + foreground | 87.7 / 239.08 / 11 | 89.0 / 231.94 / 100 | 69.5 / 240.00 / 0 | 168.6 / 237.20 / 34 |
+| Mixed + background | 97.3 / 238.75 / 15 | 86.4 / 232.10 / 98 | 71.2 / 239.91 / 1 | 163.6 / 237.28 / 33 |
+| Legacy Unicode + background | 99.9 / 240.00 / 0 | 56.9 / 240.00 / 0 | 68.4 / 239.94 / 1 | 48.1 / 239.62 / 6 |
+| World scripts | 64.3 / 240.00 / 0 | 41.8 / 240.00 / 0 | — | — |
+| Indic conjuncts | 68.0 / 240.00 / 0 | 45.2 / 240.00 / 0 | — | — |
+
+WezTerm exceeded the 17-second producer deadline in both baseline attempts.
+Its available failure receipts were retained and the remaining colour cases
+used the four completing horses. World scripts and Indic were two-horse
+follow-ups. Howl's mean settled loaded PSS ranged from 137.5 to 156.8 MiB and
+Kitty's from 148.3 to 166.8 MiB. Legacy Unicode/background provides the
+clearest CPU gap at equal producer cadence; world scripts and Indic also
+retain substantial CPU gaps. Alacritty led the three dedicated mixed cases.
+
+The installed identities were consistent across each horse's completed trials.
+
+- Howl 0.1.14-dev: `0da1f89899b62e3469368bb6b3a9cae940729cc686d3ee336ae6809b26112db8`
+- Kitty 0.51.1: `292da89da37984095d1c2fd30b1b51cc700422f8ea3d3a16749805fd7c2c73a9`
+- Foot 1.29.0: `e9c953551f636cab5629f0fe078175931eee75f4cb2b4878aff4ff485f16678b`
+- Alacritty 0.17.0: `0cf523596ad06112922350a3d7c0eb0875c7c45b7c05b0dcc405a40afc50e624`
+- TUI Zoo: `a97c5b75462694f00fb3c22b65c772eb34843ba632dcaa605fa09efc19e7b8bc`
+
+Every completed dedicated Unicode trial matched its workload digests. The
+legacy Cells receipts matched geometry, frame count and writes. Equivalent
+visible glyph coverage and presented frame cadence require independent witnesses.
+The other workspace's three window identities were preserved and the race
+agent retired with an empty DP-1 workspace. Raw trial and failure receipts
+are retained in the `wattle-render-hygiene` Workstream's `unicode-race`
+allocation.
+
 ## Physical Hyprland Unicode race · 15 November
 
 [The U30 four-horse Unicode comparison](HYPRLAND_U30_UNICODE.md) contains 40
