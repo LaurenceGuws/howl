@@ -1,9 +1,9 @@
 //! Public native owner proofs, including injected allocation failures.
 const std = @import("std");
-const native = @import("howl_vt_native");
+const bindings = @import("howl_vt_native");
 const abi = @import("howl_vt_abi");
-const owner = native.owner;
-const c = native.c;
+const owner = bindings.owner;
+const c = bindings.c;
 
 fn create(allocator: std.mem.Allocator) !*owner.Owner {
     const config = c.hvt_config{ .rows = 2, .columns = 8, .history_rows = 4, .reserved = 0, .cell_width = 8, .cell_height = 16 };
@@ -193,7 +193,7 @@ test "native plain paste and ordinary keys need no allocator after construction"
     var output_bytes: [c.HVT_INPUT_BUFFER_BYTES + 1]u8 = @splat(0xa5);
     const plain = try owner.encode(value, .{ .paste = "plain" }, &output_bytes);
     try std.testing.expectEqualSlices(u8, "plain", output_bytes[0..plain]);
-    const key = try native.namedInput(c.HVT_KEY_UP, c.HVT_PRESS, 0);
+    const key = try bindings.namedInput(c.HVT_KEY_UP, c.HVT_PRESS, 0);
     const count = try owner.encode(value, key, &output_bytes);
     try std.testing.expectEqualSlices(u8, "\x1b[A", output_bytes[0..count]);
     try std.testing.expect(output_bytes[c.HVT_INPUT_BUFFER_BYTES] == 0xa5);
@@ -220,10 +220,10 @@ test "native mouse mask and capacity admission precede stateful locator effects"
     defer owner.destroy(value);
     try feedAll(value, "\x1b[1;0'z");
     var bytes: [c.HVT_INPUT_BUFFER_BYTES]u8 = @splat(0xa5);
-    const inside = try native.mouseInput(c.HVT_MOUSE_MOVE, c.HVT_BUTTON_NONE, 0, 0, 0, 0, 0, 0xffffffff, 0xffffffff);
+    const inside = try bindings.mouseInput(c.HVT_MOUSE_MOVE, c.HVT_BUTTON_NONE, 0, 0, 0, 0, 0, 0xffffffff, 0xffffffff);
     try std.testing.expectEqual(@as(usize, 0), try owner.encode(value, inside, &bytes));
     try feedAll(value, "\x1b[1;1;1;1'w");
-    const event = try native.mouseInput(c.HVT_MOUSE_PRESS, c.HVT_BUTTON_LEFT, 0, 1, 2, 3, 0, 0xffffffff, 0xffffffff);
+    const event = try bindings.mouseInput(c.HVT_MOUSE_PRESS, c.HVT_BUTTON_LEFT, 0, 1, 2, 3, 0, 0xffffffff, 0xffffffff);
     const before = owner.observe(value, 0);
     try std.testing.expectError(error.BufferTooSmall, owner.encode(value, event, bytes[0 .. bytes.len - 1]));
     try std.testing.expectEqualDeep(before, owner.observe(value, 0));
@@ -231,8 +231,8 @@ test "native mouse mask and capacity admission precede stateful locator effects"
     try std.testing.expect(std.mem.allEqual(u8, &bytes, 0xa5));
     for (0..256) |mask| {
         const bits: u8 = @intCast(mask);
-        if (mask > 7) try std.testing.expectError(error.InvalidArgument, native.mouseInput(c.HVT_MOUSE_PRESS, c.HVT_BUTTON_LEFT, 0xff, bits, 2, 3, 0, 0xffffffff, 0xffffffff)) else {
-            const valid = try native.mouseInput(c.HVT_MOUSE_PRESS, c.HVT_BUTTON_LEFT, 0xff, bits, 2, 3, 0, 0xffffffff, 0xffffffff);
+        if (mask > 7) try std.testing.expectError(error.InvalidArgument, bindings.mouseInput(c.HVT_MOUSE_PRESS, c.HVT_BUTTON_LEFT, 0xff, bits, 2, 3, 0, 0xffffffff, 0xffffffff)) else {
+            const valid = try bindings.mouseInput(c.HVT_MOUSE_PRESS, c.HVT_BUTTON_LEFT, 0xff, bits, 2, 3, 0, 0xffffffff, 0xffffffff);
             try std.testing.expect(valid.mouse.pixel_x == null and valid.mouse.pixel_y == null);
         }
     }
@@ -343,7 +343,7 @@ test "native named replies distinguish exact wrong family from stale identity" {
         const before = owner.observe(value, 0);
         var payload: [64]u8 = undefined;
         var payload_len: usize = 0;
-        try native.requests.copyPayload(owner.observation(value), head.id(), &payload, &payload_len);
+        try bindings.requests.copyPayload(owner.observation(value), head.id(), &payload, &payload_len);
         var replies: [64]u8 = undefined;
         var replies_len: usize = 0;
         try owner.copyReplies(value, &replies, &replies_len);
@@ -373,12 +373,12 @@ test "native named replies distinguish exact wrong family from stale identity" {
             try std.testing.expectError(error.StaleRequest, namedReply(value, head.id(), response));
     }
 }
-fn unchangedReplyHead(value: *owner.Owner, head: native.Terminal.Consequence, before: c.hvt_state, payload: []const u8, replies: []const u8) !void {
+fn unchangedReplyHead(value: *owner.Owner, head: bindings.Terminal.Consequence, before: c.hvt_state, payload: []const u8, replies: []const u8) !void {
     try std.testing.expectEqualDeep(head, owner.observation(value).consequenceHead().?);
     try std.testing.expectEqualDeep(before, owner.observe(value, 0));
     var bytes: [64]u8 = undefined;
     var required: usize = 0;
-    try native.requests.copyPayload(owner.observation(value), head.id(), &bytes, &required);
+    try bindings.requests.copyPayload(owner.observation(value), head.id(), &bytes, &required);
     try std.testing.expectEqualSlices(u8, payload, bytes[0..required]);
     try owner.copyReplies(value, &bytes, &required);
     try std.testing.expectEqualSlices(u8, replies, bytes[0..required]);
@@ -386,7 +386,7 @@ fn unchangedReplyHead(value: *owner.Owner, head: native.Terminal.Consequence, be
 
 fn graphicsCopy(value: *const owner.Owner, history: u32, images: []c.hvt_image, placements: []c.hvt_image_placement) !c.hvt_graphics {
     var result: c.hvt_graphics = undefined;
-    try native.graphics.copyManifest(owner.observation(value), history, images.ptr, images.len, placements.ptr, placements.len, &result);
+    try bindings.graphics.copyManifest(owner.observation(value), history, images.ptr, images.len, placements.ptr, placements.len, &result);
     return result;
 }
 const graphics_packet = "\x1b_Ga=T,f=32,s=2,v=2,i=7,x=1,y=0,w=1,h=2,X=3,Y=5,z=-2,c=1,r=1,C=1,q=2;AQIDBAUGBwgJCgsMDQ4PEA==\x1b\\";
@@ -481,19 +481,19 @@ test "native graphics permits unknown pixels and checks both arrays before any w
     for (0..2) |short| {
         @memset(std.mem.asBytes(&images), 0xa5);
         @memset(std.mem.asBytes(&placements), 0xa5);
-        try std.testing.expectError(error.BufferTooSmall, native.graphics.copyManifest(observed, 0, &images, if (short == 0) 0 else images.len, &placements, if (short == 1) 0 else placements.len, &out));
+        try std.testing.expectError(error.BufferTooSmall, bindings.graphics.copyManifest(observed, 0, &images, if (short == 0) 0 else images.len, &placements, if (short == 1) 0 else placements.len, &out));
         try std.testing.expectEqualDeep(result, out);
         try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&images), 0xa5));
         try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&placements), 0xa5));
     }
-    try native.graphics.copyManifest(observed, 0, &images, images.len, &placements, placements.len, &out);
+    try bindings.graphics.copyManifest(observed, 0, &images, images.len, &placements, placements.len, &out);
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&images[1]), 0xa5));
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&placements[1]), 0xa5));
-    try std.testing.expectError(error.ResourceLimit, native.graphics.copyManifest(observed, 0, &images, c.HVT_MAX_IMAGES + 1, &placements, 1, &out));
+    try std.testing.expectError(error.ResourceLimit, bindings.graphics.copyManifest(observed, 0, &images, c.HVT_MAX_IMAGES + 1, &placements, 1, &out));
     try std.testing.expectEqualDeep(std.mem.zeroes(c.hvt_graphics), out);
-    try std.testing.expectError(error.ResourceLimit, native.graphics.copyManifest(observed, 0, &images, 1, &placements, c.HVT_MAX_IMAGE_PLACEMENTS + 1, &out));
-    try std.testing.expectError(error.InvalidArgument, native.graphics.copyManifest(observed, 0, null, 1, &placements, 1, &out));
-    try std.testing.expectError(error.InvalidArgument, native.graphics.copyManifest(observed, 0, &images, 1, null, 1, &out));
+    try std.testing.expectError(error.ResourceLimit, bindings.graphics.copyManifest(observed, 0, &images, 1, &placements, c.HVT_MAX_IMAGE_PLACEMENTS + 1, &out));
+    try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyManifest(observed, 0, null, 1, &placements, 1, &out));
+    try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyManifest(observed, 0, &images, 1, null, 1, &out));
     @memset(std.mem.asBytes(&images), 0xa5);
     @memset(std.mem.asBytes(&placements), 0xa5);
     // Both fake pointers are aligned; checked addition rejects them before any access.
@@ -503,8 +503,8 @@ test "native graphics permits unknown pixels and checks both arrays before any w
     // zig-audit: acknowledge ptr_from_int
     // reason: A wrapping second array proves neither array is written before both prefixes are admitted.
     const wrapping_placement: [*]c.hvt_image_placement = @ptrFromInt(std.math.maxInt(usize) - 7);
-    try std.testing.expectError(error.InvalidArgument, native.graphics.copyManifest(observed, 0, wrapping_image, 1, &placements, 1, &out));
-    try std.testing.expectError(error.InvalidArgument, native.graphics.copyManifest(observed, 0, &images, 1, wrapping_placement, 1, &out));
+    try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyManifest(observed, 0, wrapping_image, 1, &placements, 1, &out));
+    try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyManifest(observed, 0, &images, 1, wrapping_placement, 1, &out));
     try std.testing.expectEqualDeep(std.mem.zeroes(c.hvt_graphics), out);
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&images), 0xa5));
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&placements), 0xa5));
@@ -524,35 +524,35 @@ test "native RGBA copies survive mutation destruction and reject unrelated reset
         copied = images[0];
         const observed = owner.observation(value);
         const before = owner.observe(value, 0);
-        try std.testing.expectError(error.BufferTooSmall, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, null, 0, &required));
+        try std.testing.expectError(error.BufferTooSmall, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, null, 0, &required));
         try std.testing.expectEqual(@as(usize, 16), required);
-        try std.testing.expectError(error.BufferTooSmall, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &pixels, 15, &required));
+        try std.testing.expectError(error.BufferTooSmall, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &pixels, 15, &required));
         try std.testing.expect(std.mem.allEqual(u8, &pixels, 0xa5));
-        try native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &pixels, pixels.len, &required);
+        try bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &pixels, pixels.len, &required);
         try std.testing.expectEqual(@as(usize, 16), required);
         try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, pixels[0..16]);
         try std.testing.expect(pixels[16] == 0xa5);
         try std.testing.expectEqualDeep(before, owner.observe(value, 0));
         var rejected: [16]u8 = @splat(0xa5);
-        try std.testing.expectError(error.InvalidArgument, native.graphics.copyPixels(observed, manifest.terminal_revision, 0, copied.generation, &rejected, rejected.len, &required));
-        try std.testing.expectError(error.InvalidArgument, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, 0, &rejected, rejected.len, &required));
-        try std.testing.expectError(error.InvalidArgument, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, null, 1, &required));
-        try std.testing.expectError(error.ResourceLimit, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &rejected, c.HVT_MAX_IMAGE_BYTES + 1, &required));
+        try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyPixels(observed, manifest.terminal_revision, 0, copied.generation, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, 0, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, null, 1, &required));
+        try std.testing.expectError(error.ResourceLimit, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &rejected, c.HVT_MAX_IMAGE_BYTES + 1, &required));
         // zig-audit: acknowledge ptr_from_int
         // reason: The hostile RGBA address exercises checked prefix addition without any memory access.
-        try std.testing.expectError(error.InvalidArgument, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, @ptrFromInt(std.math.maxInt(usize) - 2), rejected.len, &required));
+        try std.testing.expectError(error.InvalidArgument, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, @ptrFromInt(std.math.maxInt(usize) - 2), rejected.len, &required));
         try std.testing.expectEqual(@as(usize, 0), required);
-        try std.testing.expectError(error.ContextChanged, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id + 999, copied.generation, &rejected, rejected.len, &required));
-        try std.testing.expectError(error.ContextChanged, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation + 1, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.ContextChanged, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id + 999, copied.generation, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.ContextChanged, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation + 1, &rejected, rejected.len, &required));
         try feedAll(value, "A");
-        try std.testing.expectError(error.ContextChanged, native.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.ContextChanged, bindings.graphics.copyPixels(observed, manifest.terminal_revision, copied.image_id, copied.generation, &rejected, rejected.len, &required));
         const current = try graphicsCopy(value, 0, &images, &placements);
         try feedAll(value, "\x1b_Ga=t,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\");
-        try std.testing.expectError(error.ContextChanged, native.graphics.copyPixels(observed, current.terminal_revision, copied.image_id, copied.generation, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.ContextChanged, bindings.graphics.copyPixels(observed, current.terminal_revision, copied.image_id, copied.generation, &rejected, rejected.len, &required));
         const replaced = try graphicsCopy(value, 0, &images, &placements);
         try std.testing.expect(images[0].generation != copied.generation);
         owner.reset(value);
-        try std.testing.expectError(error.ContextChanged, native.graphics.copyPixels(observed, replaced.terminal_revision, images[0].image_id, images[0].generation, &rejected, rejected.len, &required));
+        try std.testing.expectError(error.ContextChanged, bindings.graphics.copyPixels(observed, replaced.terminal_revision, images[0].image_id, images[0].generation, &rejected, rejected.len, &required));
         try std.testing.expectEqual(@as(usize, 0), required);
         try std.testing.expect(std.mem.allEqual(u8, &rejected, 0xa5));
     }
@@ -630,7 +630,7 @@ test "native blocked Kitty continuation resumes before finalization without losi
     try feedAll(value, "\x1b]5522;type=write:id=r\x07");
     try owner.kittyWriteBegin(value, 1, .clipboard);
     try feedAll(value, "\x1b]5522;type=wdata:mime=YQ==;QQ==\x07");
-    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, 2));
+    try std.testing.expectEqual(bindings.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, 2));
     const chunk = "\x1b]5522;type=wdata:mime=YQ==;Qg==\x07";
     const final = "\x1b]5522;type=wdata\x07";
     failing.fail_index = failing.alloc_index;
@@ -648,9 +648,9 @@ test "native blocked Kitty continuation resumes before finalization without losi
     try std.testing.expectEqual(c.HVT_INPUT_READY, resumed.input_block);
     try std.testing.expectEqual(0, resumed.consumed);
     try std.testing.expect(resumed.mutations != 0 and resumed.terminal_revision > blocked.terminal_revision);
-    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, 3));
+    try std.testing.expectEqual(bindings.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, 3));
     try feedAll(value, final);
-    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.ready, try owner.kittyWriteStage(value, 4));
+    try std.testing.expectEqual(bindings.Terminal.KittyWriteProgress.ready, try owner.kittyWriteStage(value, 4));
     const moved = try owner.kittyWriteTake(value, 4, a);
     defer {
         moved.deinit();
@@ -725,11 +725,11 @@ test "native Kitty moved write allocation failure retains prepared ownership and
     try owner.kittyWriteBegin(value, owner.observation(value).consequenceHead().?.id(), .primary);
     for ([_][]const u8{ "\x1b]5522;type=walias:mime=YQ==;Yg==\x07", "\x1b]5522;type=wdata:mime=YQ==;AP8=\x07" }) |packet| {
         try feedAll(value, packet);
-        try std.testing.expectEqual(native.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, owner.observation(value).consequenceHead().?.id()));
+        try std.testing.expectEqual(bindings.Terminal.KittyWriteProgress.staged, try owner.kittyWriteStage(value, owner.observation(value).consequenceHead().?.id()));
     }
     try feedAll(value, "\x1b]5522;type=wdata\x07");
     const id = owner.observation(value).consequenceHead().?.id();
-    try std.testing.expectEqual(native.Terminal.KittyWriteProgress.ready, try owner.kittyWriteStage(value, id));
+    try std.testing.expectEqual(bindings.Terminal.KittyWriteProgress.ready, try owner.kittyWriteStage(value, id));
     const before = owner.observe(value, 0);
     const info = try owner.kittyWritePrepared(value, id);
     try std.testing.expectEqual(2, info.unique_bytes);
@@ -763,7 +763,7 @@ test "C and canonical detached clipboard stream enforce the exact u32 aggregate 
     // output buffer is required. Only the first bounded window is read.
     const mapped = try std.posix.mmap(null, capacity, .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
     defer std.posix.munmap(mapped);
-    for (std.enums.values(native.Terminal.KittyLocation)) |location| {
+    for (std.enums.values(bindings.Terminal.KittyLocation)) |location| {
         const value = try create(t.allocator);
         // zig-audit: acknowledge ptr_cast
         // reason: The public native Owner is exactly the constructor-owned object adapted by the C terminal handle.
@@ -775,7 +775,7 @@ test "C and canonical detached clipboard stream enforce the exact u32 aggregate 
         try t.expectEqual(packet.len, progress.consumed);
         const head = owner.observation(value).consequenceHead().?.id();
         const before = owner.observe(value, 0);
-        const canonical = [_]native.Terminal.KittyRepresentation{
+        const canonical = [_]bindings.Terminal.KittyRepresentation{
             .{ .mime = "a", .bytes = mapped[0..half] },
             .{ .mime = "x", .bytes = "" },
             .{ .mime = "b", .bytes = mapped[half..] },

@@ -27,10 +27,10 @@ pub fn build(b: *std.Build) void {
     });
     module.addImport("vt_clipboard_grammar", clipboard_grammar);
     module.addImport("wattle_unicode", unicode_module);
-    const native_types = b.addTranslateC(.{ .root_source_file = b.path("include/howl_vt_native.h"), .target = target, .optimize = optimize });
-    const native = b.addModule("howl_vt_native", .{ .root_source_file = b.path("src/native.zig"), .target = target, .optimize = optimize });
-    native.addImport("howl_vt", module);
-    native.addImport("vt_native_types", native_types.createModule());
+    const c_types = b.addTranslateC(.{ .root_source_file = b.path("include/howl_vt_native.h"), .target = target, .optimize = optimize });
+    const bindings = b.addModule("howl_vt_native", .{ .root_source_file = b.path("src/native.zig"), .target = target, .optimize = optimize });
+    bindings.addImport("howl_vt", module);
+    bindings.addImport("vt_native_types", c_types.createModule());
     b.addNamedLazyPath("howl_vt_native_header", b.path("include/howl_vt_native.h"));
     const abi_root = b.createModule(.{
         .root_source_file = b.path("src/abi.zig"),
@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    abi_root.addImport("howl_vt_native", native);
+    abi_root.addImport("howl_vt_native", bindings);
     const abi = b.addLibrary(.{ .name = "howl_vt_native", .linkage = .static, .root_module = abi_root, .use_llvm = false, .use_lld = false });
     abi.installHeader(b.path("include/howl_vt_native.h"), "howl_vt_native.h");
     b.installArtifact(abi);
@@ -84,42 +84,42 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&foreign_run.step);
     b.step("test:foreign", "Run the standalone C/C++ VT owner proof").dependOn(&foreign_run.step);
 
-    const native_proofs = b.addTest(.{ .name = "howl-vt-native-contract", .root_module = native, .use_llvm = false, .use_lld = false });
-    check.dependOn(&native_proofs.step);
-    const native_run = b.addRunArtifact(native_proofs);
-    test_step.dependOn(&native_run.step);
-    const native_step = b.step("test:native", "Run the VT-owned native contract proofs");
-    native_step.dependOn(&native_run.step);
+    const binding_tests = b.addTest(.{ .name = "howl-vt-native-contract", .root_module = bindings, .use_llvm = false, .use_lld = false });
+    check.dependOn(&binding_tests.step);
+    const run_bindings = b.addRunArtifact(binding_tests);
+    test_step.dependOn(&run_bindings.step);
+    const binding_step = b.step("test:native", "Run the VT-owned native contract proofs");
+    binding_step.dependOn(&run_bindings.step);
     const abi_tests = b.addTest(.{ .name = "howl-vt-abi", .root_module = abi_root, .use_llvm = false, .use_lld = false });
     check.dependOn(&abi_tests.step);
     const abi_run = b.addRunArtifact(abi_tests);
     test_step.dependOn(&abi_run.step);
-    native_step.dependOn(&abi_run.step);
+    binding_step.dependOn(&abi_run.step);
     const owner_root = b.createModule(.{ .root_source_file = b.path("test/native_owner.zig"), .target = target, .optimize = optimize });
-    owner_root.addImport("howl_vt_native", native);
+    owner_root.addImport("howl_vt_native", bindings);
     owner_root.addImport("howl_vt_abi", abi_root);
     const owner_tests = b.addTest(.{ .name = "howl-vt-native-owner", .root_module = owner_root, .use_llvm = false, .use_lld = false });
     check.dependOn(&owner_tests.step);
     const owner_run = b.addRunArtifact(owner_tests);
     test_step.dependOn(&owner_run.step);
-    native_step.dependOn(&owner_run.step);
+    binding_step.dependOn(&owner_run.step);
 
     const output_root = b.createModule(.{ .root_source_file = b.path("test/native_output.zig"), .target = target, .optimize = optimize });
-    output_root.addImport("howl_vt_native", native);
+    output_root.addImport("howl_vt_native", bindings);
     const output_tests = b.addTest(.{ .name = "howl-vt-native-output", .root_module = output_root, .use_llvm = false, .use_lld = false });
     check.dependOn(&output_tests.step);
     const output_run = b.addRunArtifact(output_tests);
     test_step.dependOn(&output_run.step);
-    native_step.dependOn(&output_run.step);
+    binding_step.dependOn(&output_run.step);
     b.step("test:output", "Qualify immutable logical-output results and allocation transfer").dependOn(&output_run.step);
 
     const observation_root = b.createModule(.{ .root_source_file = b.path("test/native_observation.zig"), .target = target, .optimize = optimize });
-    observation_root.addImport("howl_vt_native", native);
+    observation_root.addImport("howl_vt_native", bindings);
     const observation_tests = b.addTest(.{ .name = "howl-vt-native-observation", .root_module = observation_root, .use_llvm = false, .use_lld = false });
     check.dependOn(&observation_tests.step);
     const observation_run = b.addRunArtifact(observation_tests);
     test_step.dependOn(&observation_run.step);
-    native_step.dependOn(&observation_run.step);
+    binding_step.dependOn(&observation_run.step);
 
     // Keep OSC 52 grammar independently tested: remote clients need the exact
     // terminal validation rules without transporting an observation codec in VT.

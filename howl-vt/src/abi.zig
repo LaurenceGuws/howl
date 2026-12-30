@@ -1,11 +1,11 @@
 //! C export root for the optional VT-owned standalone artifact.
 const std = @import("std");
-const native = @import("howl_vt_native");
-const owner = native.owner;
-const c = native.c;
+const bindings = @import("howl_vt_native");
+const owner = bindings.owner;
+const c = bindings.c;
 const heap = std.heap.c_allocator;
-const Terminal = native.Terminal;
-const Error = owner.Error || native.Error || native.requests.Error || native.graphics.Error || native.logical_output.Error;
+const Terminal = bindings.Terminal;
+const Error = owner.Error || bindings.Error || bindings.requests.Error || bindings.graphics.Error || bindings.logical_output.Error;
 
 fn failure(err: Error) u32 {
     return switch (err) {
@@ -91,7 +91,7 @@ pub export fn hvt_observation_open(version: u32, raw: ?*c.hvt_terminal, out: ?*?
     if (slot.* != null) return c.HVT_INVALID_ARGUMENT;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     const reader = owner.openObservation(mutable(value)) catch |err| return failure(err);
-    slot.* = native.observation.toC(reader);
+    slot.* = bindings.observation.toC(reader);
     return c.HVT_OK;
 }
 /// Clears one Reader reference; both null forms are harmless, even after teardown.
@@ -99,7 +99,7 @@ pub export fn hvt_observation_release(out: ?*?*c.hvt_observation) u32 {
     const slot = out orelse return c.HVT_OK;
     const raw = slot.* orelse return c.HVT_OK;
     slot.* = null;
-    native.observation.release(native.observation.fromC(raw));
+    bindings.observation.release(bindings.observation.fromC(raw));
     return c.HVT_OK;
 }
 /// Copies coherent actual viewport metadata without exposing a borrow.
@@ -140,7 +140,7 @@ pub export fn hvt_service_animations(raw: ?*c.hvt_terminal, timestamp: u64, out:
     return c.HVT_OK;
 }
 
-fn encode(value: *c.hvt_terminal, event: native.Terminal.InputEvent, ptr: ?[*]u8, capacity: usize, written: *usize) u32 {
+fn encode(value: *c.hvt_terminal, event: bindings.Terminal.InputEvent, ptr: ?[*]u8, capacity: usize, written: *usize) u32 {
     const extent = owner.inputCapacity(event) catch |err| return failure(err);
     const buffer = output(ptr, capacity, extent) catch |err| return failure(err);
     written.* = owner.encode(mutable(value), event, buffer) catch |err| return failure(err);
@@ -151,7 +151,7 @@ pub export fn hvt_encode_named_key(raw: ?*c.hvt_terminal, key: u8, action: u8, m
     const written = out orelse return c.HVT_INVALID_ARGUMENT;
     written.* = 0;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const event = native.namedInput(key, action, mods) catch |err| return failure(err);
+    const event = bindings.namedInput(key, action, mods) catch |err| return failure(err);
     return encode(value, event, ptr, capacity, written);
 }
 /// Encodes a validated Unicode physical key without retaining caller storage.
@@ -159,7 +159,7 @@ pub export fn hvt_encode_unicode_key(raw: ?*c.hvt_terminal, scalar: u32, action:
     const written = out orelse return c.HVT_INVALID_ARGUMENT;
     written.* = 0;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const event = native.unicodeInput(scalar, action, mods) catch |err| return failure(err);
+    const event = bindings.unicodeInput(scalar, action, mods) catch |err| return failure(err);
     return encode(value, event, ptr, capacity, written);
 }
 /// Rejects undefined mouse metadata and shortage before locator effects.
@@ -167,7 +167,7 @@ pub export fn hvt_encode_mouse(raw: ?*c.hvt_terminal, kind: u8, button: u8, mods
     const written = out orelse return c.HVT_INVALID_ARGUMENT;
     written.* = 0;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const event = native.mouseInput(kind, button, mods, buttons, row, column, pixels, x, y) catch |err| return failure(err);
+    const event = bindings.mouseInput(kind, button, mods, buttons, row, column, pixels, x, y) catch |err| return failure(err);
     return encode(value, event, ptr, capacity, written);
 }
 /// Encodes focus reporting only after minimum caller capacity is admitted.
@@ -175,7 +175,7 @@ pub export fn hvt_encode_focus(raw: ?*c.hvt_terminal, focus: u8, ptr: ?[*]u8, ca
     const written = out orelse return c.HVT_INVALID_ARGUMENT;
     written.* = 0;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const event = native.focusInput(focus) catch |err| return failure(err);
+    const event = bindings.focusInput(focus) catch |err| return failure(err);
     return encode(value, event, ptr, capacity, written);
 }
 /// Checks both exact paste ranges before forming either slice or encoding.
@@ -223,7 +223,7 @@ pub export fn hvt_copy_cell(raw: ?*const c.hvt_terminal, history: u32, row: u16,
     result.* = std.mem.zeroes(c.hvt_cell);
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     var cell = std.mem.zeroes(c.hvt_cell);
-    native.copyCell(owner.observation(constant(value)), history, row, column, &cell) catch |err| return failure(err);
+    bindings.copyCell(owner.observation(constant(value)), history, row, column, &cell) catch |err| return failure(err);
     result.* = cell;
     return c.HVT_OK;
 }
@@ -246,7 +246,7 @@ pub export fn hvt_expand_selection(raw: ?*const c.hvt_terminal, kind: u8, histor
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     if (alternate > 1) return c.HVT_INVALID_ARGUMENT;
     var range = std.mem.zeroes(c.hvt_selection_range);
-    native.queries.expandSelection(owner.observation(constant(value)), kind, history, row, column, columns, alternate == 1, &range) catch |err| return failure(err);
+    bindings.queries.expandSelection(owner.observation(constant(value)), kind, history, row, column, columns, alternate == 1, &range) catch |err| return failure(err);
     result.* = range;
     return c.HVT_OK;
 }
@@ -269,9 +269,9 @@ pub export fn hvt_copy_hyperlink(raw: ?*const c.hvt_terminal, history: u32, row:
     if (alternate > 1) return c.HVT_INVALID_ARGUMENT;
     copyBudget(capacity) catch |err| return failure(err);
     const observation = owner.observation(constant(value));
-    completeSize(native.queries.copyHyperlink(observation, history, row, column, columns, alternate == 1, &.{}, required)) catch |err| return failure(err);
+    completeSize(bindings.queries.copyHyperlink(observation, history, row, column, columns, alternate == 1, &.{}, required)) catch |err| return failure(err);
     const buffer = output(ptr, capacity, required.*) catch |err| return failure(err);
-    native.queries.copyHyperlink(observation, history, row, column, columns, alternate == 1, buffer, required) catch |err| return failure(err);
+    bindings.queries.copyHyperlink(observation, history, row, column, columns, alternate == 1, buffer, required) catch |err| return failure(err);
     return c.HVT_OK;
 }
 /// Copies every row shape or reports exact extent without modifying the array.
@@ -288,7 +288,7 @@ pub export fn hvt_copy_row_shapes(raw: ?*const c.hvt_terminal, history: u32, ptr
     // zig-audit: acknowledge discard
     // reason: Check the complete advertised record extent before creating its typed slice.
     _ = address(@intFromPtr(target), bytes) catch |err| return failure(err);
-    const count = native.queries.copyRowShapes(observation, history, target[0..required.*]) catch |err| return failure(err);
+    const count = bindings.queries.copyRowShapes(observation, history, target[0..required.*]) catch |err| return failure(err);
     std.debug.assert(count == required.*);
     return c.HVT_OK;
 }
@@ -297,7 +297,7 @@ pub export fn hvt_get_interaction(raw: ?*const c.hvt_terminal, out: ?*c.hvt_inte
     const result = out orelse return c.HVT_INVALID_ARGUMENT;
     result.* = std.mem.zeroes(c.hvt_interaction);
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    result.* = native.queries.interaction(owner.observation(constant(value)));
+    result.* = bindings.queries.interaction(owner.observation(constant(value)));
     return c.HVT_OK;
 }
 /// Installs an explicit native OSC 7501 consumer, leaving existing
@@ -315,7 +315,7 @@ pub export fn hvt_request_head(raw: ?*const c.hvt_terminal, out: ?*c.hvt_request
     result.* = std.mem.zeroes(c.hvt_request);
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     var request = std.mem.zeroes(c.hvt_request);
-    native.requests.head(owner.observation(constant(value)), &request) catch |err| return failure(err);
+    bindings.requests.head(owner.observation(constant(value)), &request) catch |err| return failure(err);
     result.* = request;
     return c.HVT_OK;
 }
@@ -326,9 +326,9 @@ pub export fn hvt_copy_request_payload(raw: ?*const c.hvt_terminal, id: u64, ptr
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     copyBudget(capacity) catch |err| return failure(err);
     const observation = owner.observation(constant(value));
-    completeSize(native.requests.copyPayload(observation, id, &.{}, required)) catch |err| return failure(err);
+    completeSize(bindings.requests.copyPayload(observation, id, &.{}, required)) catch |err| return failure(err);
     const buffer = output(ptr, capacity, required.*) catch |err| return failure(err);
-    native.requests.copyPayload(observation, id, buffer, required) catch |err| return failure(err);
+    bindings.requests.copyPayload(observation, id, buffer, required) catch |err| return failure(err);
     return c.HVT_OK;
 }
 /// Consumes only an exact non-required FIFO head.
@@ -742,7 +742,7 @@ pub export fn hvt_reply_pointer_shape(raw: ?*c.hvt_terminal, id: u64, ptr: ?[*]c
 /// Validates preference before invoking the exact typed reply.
 pub export fn hvt_reply_color_preference(raw: ?*c.hvt_terminal, id: u64, preference: u8) u32 {
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const selected: native.Terminal.ColorSchemePreference = switch (preference) {
+    const selected: bindings.Terminal.ColorSchemePreference = switch (preference) {
         c.HVT_COLOR_DARK => .dark,
         c.HVT_COLOR_LIGHT => .light,
         else => return c.HVT_INVALID_ARGUMENT,
@@ -753,7 +753,7 @@ pub export fn hvt_reply_color_preference(raw: ?*c.hvt_terminal, id: u64, prefere
 /// Supplies a defined container state, preserving type/identity rejection.
 pub export fn hvt_reply_container_state(raw: ?*c.hvt_terminal, id: u64, state: u8) u32 {
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const reply: native.Terminal.ContainerReply = .{ .state = switch (state) {
+    const reply: bindings.Terminal.ContainerReply = .{ .state = switch (state) {
         c.HVT_CONTAINER_STATE_NORMAL => .normal,
         c.HVT_CONTAINER_STATE_ICONIFIED => .iconified,
         else => return c.HVT_INVALID_ARGUMENT,
@@ -792,7 +792,7 @@ pub export fn hvt_copy_graphics(raw: ?*const c.hvt_terminal, history: u32, image
     const result = out orelse return c.HVT_INVALID_ARGUMENT;
     result.* = std.mem.zeroes(c.hvt_graphics);
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    native.graphics.copyManifest(owner.observation(constant(value)), history, images, image_capacity, placements, placement_capacity, result) catch |err| return failure(err);
+    bindings.graphics.copyManifest(owner.observation(constant(value)), history, images, image_capacity, placements, placement_capacity, result) catch |err| return failure(err);
     return c.HVT_OK;
 }
 /// Copies exact current image bytes, never a terminal-owned pointer.
@@ -800,7 +800,7 @@ pub export fn hvt_copy_image_pixels(raw: ?*const c.hvt_terminal, revision: u64, 
     const required = out orelse return c.HVT_INVALID_ARGUMENT;
     required.* = 0;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    native.graphics.copyPixels(owner.observation(constant(value)), revision, id, generation, bytes, capacity, required) catch |err| return failure(err);
+    bindings.graphics.copyPixels(owner.observation(constant(value)), revision, id, generation, bytes, capacity, required) catch |err| return failure(err);
     return c.HVT_OK;
 }
 
@@ -810,7 +810,7 @@ pub export fn hvt_output_open(version: u32, raw: ?*const c.hvt_terminal, cursor:
     const slot = out orelse return c.HVT_INVALID_ARGUMENT;
     if (slot.* != null) return c.HVT_INVALID_ARGUMENT;
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
-    const result = native.logical_output.create(heap, owner.observation(constant(value)), cursor, max_entries, max_bytes) catch |err| return failure(err);
+    const result = bindings.logical_output.create(heap, owner.observation(constant(value)), cursor, max_entries, max_bytes) catch |err| return failure(err);
     // zig-audit: acknowledge ptr_cast
     // reason: Only the exact VT-owned immutable result is published as its matching C handle.
     slot.* = @ptrCast(result);
@@ -823,7 +823,7 @@ pub export fn hvt_output_read(raw: ?*const c.hvt_output, out: ?*c.hvt_output_vie
     const value = raw orelse return c.HVT_INVALID_ARGUMENT;
     // zig-audit: acknowledge ptr_cast
     // reason: The matching C result handle lends only the exact optional native Owner.
-    result.* = native.logical_output.read(@ptrCast(value));
+    result.* = bindings.logical_output.read(@ptrCast(value));
     return c.HVT_OK;
 }
 /// Clears and releases one result after all immutable borrows end; nulls are no-ops.
@@ -833,7 +833,7 @@ pub export fn hvt_output_release(out: ?*?*c.hvt_output) void {
     slot.* = null;
     // zig-audit: acknowledge ptr_cast
     // reason: Only constructor-owned result handles enter the exact native destructor.
-    native.logical_output.destroy(@ptrCast(value));
+    bindings.logical_output.destroy(@ptrCast(value));
 }
 
 test "C detached clipboard stream allocation rollback preserves the exact request and null slot" {

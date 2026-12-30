@@ -358,7 +358,7 @@ pub const Screen = struct {
     history_loss_generation: u64,
     last_graphic: ?LastGraphic,
     // The negotiated profile changes continuation policy, not cell layout.
-    unicode_core: bool = false,
+    grapheme_clustering: bool = false,
     unicode_origin: ?UnicodeOrigin = null,
     current_attrs: CellAttrs,
     tab_stops: tab_stops_mod.State,
@@ -1337,7 +1337,7 @@ pub const Screen = struct {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows -| 1;
         self.last_graphic = null;
-        self.unicode_core = false;
+        self.grapheme_clustering = false;
         self.unicode_origin = null;
         self.current_attrs = initial_cell_attrs;
         self.blink_presence = .{};
@@ -2813,20 +2813,20 @@ pub const Screen = struct {
     };
 
     /// Selects the negotiated Contour profile without changing existing cells.
-    pub fn setUnicodeCore(self: *Screen, enabled: bool) bool {
-        if (self.unicode_core == enabled) return false;
-        self.unicode_core = enabled;
+    pub fn setGraphemeClustering(self: *Screen, enabled: bool) bool {
+        if (self.grapheme_clustering == enabled) return false;
+        self.grapheme_clustering = enabled;
         self.unicode_origin = null;
         return true;
     }
 
     /// Ends a consecutive graphic stream when a caller addresses another cut.
     pub fn breakUnicodeStream(self: *Screen) void {
-        if (self.unicode_core) self.unicode_origin = null;
+        if (self.grapheme_clustering) self.unicode_origin = null;
     }
 
     fn rememberUnicodeOrigin(self: *Screen, row: u16, col: u16) void {
-        if (!self.unicode_core) return;
+        if (!self.grapheme_clustering) return;
         const generation = self.rowGeneration(row) orelse {
             self.unicode_origin = null;
             return;
@@ -2871,7 +2871,7 @@ pub const Screen = struct {
         const cells = self.cells orelse return 0;
         // Prepend and other non-ASCII clusters must be allowed to join the
         // first ASCII scalar before a fast prefix overwrites the next cell.
-        if (self.unicode_core) {
+        if (self.grapheme_clustering) {
             if (self.unicodeContinuation()) |origin| {
                 const lead = cells[self.rowStart(origin.row) + origin.col];
                 if (lead.codepoint < 0x20 or lead.codepoint > 0x7e or lead.combining_len != 0) return 0;
@@ -3511,7 +3511,7 @@ pub const Screen = struct {
         properties: unicode.Properties,
         comptime grow: bool,
     ) (if (grow) error{ OutOfMemory, ScalarCapacity, HistoryCapacity }!?bool else ?bool) {
-        const pos = (if (self.unicode_core) self.unicodeContinuation() else self.previousLeadCellPos()) orelse return null;
+        const pos = (if (self.grapheme_clustering) self.unicodeContinuation() else self.previousLeadCellPos()) orelse return null;
         const cells = self.cells orelse return null;
         const start = self.rowStart(pos.row);
         const observed = &cells[start + pos.col];
@@ -3567,9 +3567,9 @@ pub const Screen = struct {
             lead_cell.vertical_align == 0 and lead_cell.horizontal_align == 0;
         const presentation_base = if (previous) |last| last.isEmojiPresentationBase() else false;
         const widens = can_widen and lead_cell.width == 1 and
-            ((cp == 0xfe0f and (self.unicode_core or presentation_base)) or
-                (!self.unicode_core and properties.isSpacingMark() and properties.width() > 0));
-        const narrows = !self.unicode_core and !lead_cell.explicit_width and cp == 0xfe0e and
+            ((cp == 0xfe0f and (self.grapheme_clustering or presentation_base)) or
+                (!self.grapheme_clustering and properties.isSpacingMark() and properties.width() > 0));
+        const narrows = !self.grapheme_clustering and !lead_cell.explicit_width and cp == 0xfe0e and
             lead_cell.width == 2 * @as(u16, lead_height) and presentation_base;
         const widening = if (widens)
             self.planGraphicPlacementFrom(2, self.cursorRightBoundaryAt(anchor_row, anchor_col), anchor_row, anchor_col, false) orelse return false

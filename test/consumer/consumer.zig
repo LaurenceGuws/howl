@@ -58,11 +58,11 @@ test "VT exposes its canonical OSC 52 grammar" {
 
 extern fn howl_external_vt_abi() c_int;
 test "root forwards exact standalone VT artifact native owner and header" {
-    const native = @import("howl_vt_native");
-    try std.testing.expect(native.Terminal == vt.Terminal);
-    try std.testing.expect(@typeInfo(native.owner.Owner) == .@"opaque");
-    try std.testing.expect(native.observation.Reader != native.observation.Controller);
-    try std.testing.expect(@TypeOf(native.observation.read) == fn (*const native.observation.Reader) native.observation.ReadError!*const vt.Terminal.Observation);
-    try std.testing.expect(@TypeOf(native.owner.observation) == fn (*const native.owner.Owner) *const vt.Terminal.Observation);
+    const bindings = @import("howl_vt_native");
+    try std.testing.expect(bindings.Terminal == vt.Terminal);
+    try std.testing.expect(@typeInfo(bindings.owner.Owner) == .@"opaque");
+    try std.testing.expect(bindings.observation.Reader != bindings.observation.Controller);
+    try std.testing.expect(@TypeOf(bindings.observation.read) == fn (*const bindings.observation.Reader) bindings.observation.ReadError!*const vt.Terminal.Observation);
+    try std.testing.expect(@TypeOf(bindings.owner.observation) == fn (*const bindings.owner.Owner) *const vt.Terminal.Observation);
     try std.testing.expectEqual(@as(c_int, 0), howl_external_vt_abi());
 }

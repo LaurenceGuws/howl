@@ -1120,16 +1120,16 @@ pub fn resolveUnderlinePatternAtlas(atlas: *Atlas, width: u16, numerator: u16, d
     const step: u32 = if (dashed) 5 else 2;
     const length: u32 = if (dashed) 3 else 1;
     if (phase >= step) return error.InvalidSize;
-    const native = numerator % denominator == 0 or extent > impl.config.width or phase != 0;
-    const n: u16 = if (native) 1 else numerator;
-    const d: u16 = if (native) 1 else denominator;
-    const mask_width: u16 = if (native) width else @intCast(extent);
+    const unscaled = numerator % denominator == 0 or extent > impl.config.width or phase != 0;
+    const n: u16 = if (unscaled) 1 else numerator;
+    const d: u16 = if (unscaled) 1 else denominator;
+    const mask_width: u16 = if (unscaled) width else @intCast(extent);
     if (mask_width > impl.config.width) return error.GlyphTooLarge;
     if (mask_width > raster_scratch.len) return error.BufferTooSmall;
     const key = AtlasKey{ .underline_pattern = .{ .width = width, .numerator = n, .denominator = d, .phase = phase, .dashed = dashed } };
     if (findAtlas(impl, key)) |entry| return atlasRaster(entry);
     const pixels = raster_scratch[0..mask_width];
-    if (native) {
+    if (unscaled) {
         for (pixels, 0..) |*pixel, x| pixel.* = if ((x + phase) % step < length) 255 else 0;
     } else {
         @memset(pixels, 0);

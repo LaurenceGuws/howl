@@ -12,11 +12,8 @@ pub const SelectionRangeInfo = c.hvt_selection_range;
 /// Native observation argument, allocation, context and output-capacity failures.
 pub const Error = Terminal.TextError || error{ InvalidArgument, ContextChanged, BufferTooSmall, CoordinateLimit, Overflow };
 const selection = vt.selection;
-const nativeViewportRow = selection.viewportRow;
-const nativeLastContentColumn = selection.lastContentColumn;
-const nativeViewForStableRow = selection.viewForStableRow;
 
-fn nativeLastSearchColumn(
+fn lastSearchColumn(
     view: *const Terminal.SemanticView,
     row: u16,
 ) ?u16 {
@@ -61,7 +58,7 @@ pub fn expandSelection(
     };
 }
 
-fn nativeSearchRow(
+fn searchRow(
     observation: *const Terminal.Observation,
     allocator: std.mem.Allocator,
     query: []const u8,
@@ -69,11 +66,11 @@ fn nativeSearchRow(
     column_bound: u16,
     reverse: bool,
 ) Error!?struct { start: u16, end: u16 } {
-    const located = nativeViewForStableRow(observation, stable_row) orelse
+    const located = selection.viewForStableRow(observation, stable_row) orelse
         return null;
     const view = located.view;
     const row = located.viewport_row;
-    const last = nativeLastSearchColumn(&view, row) orelse return null;
+    const last = lastSearchColumn(&view, row) orelse return null;
     const maximum_bytes = try std.math.mul(
         usize,
         @as(usize, last) + 1,
@@ -221,7 +218,7 @@ pub fn search(
 
     while (row >= first and row <= last) {
         output.scanned_snapshots += 1;
-        const found = try nativeSearchRow(
+        const found = try searchRow(
             observation,
             allocator,
             query,
@@ -264,7 +261,7 @@ pub fn copyHyperlink(observation: *const Terminal.Observation, history_offset: u
     if (expected_columns == 0) return error.InvalidArgument;
     const view = observation.semanticView(history_offset);
     if (view.cols != expected_columns or view.is_alternate_screen != expected_alternate) return error.ContextChanged;
-    const row = nativeViewportRow(&view, target_row) orelse return error.ContextChanged;
+    const row = selection.viewportRow(&view, target_row) orelse return error.ContextChanged;
     if (target_column >= view.cols) return error.ContextChanged;
     const id = view.cellInfoAt(row, target_column).attrs.link_id;
     const uri = observation.hyperlinkUri(id) orelse return;
@@ -277,7 +274,7 @@ pub fn copyHyperlink(observation: *const Terminal.Observation, history_offset: u
 /// Rejects an out-of-viewport row; no terminal or presentation storage is retained.
 pub fn rowShape(view: *const Terminal.SemanticView, row: u16) error{InvalidArgument}!c.hvt_row_shape {
     if (row >= view.rows) return error.InvalidArgument;
-    const last = nativeLastContentColumn(view, row);
+    const last = selection.lastContentColumn(view, row);
     return .{ .content_end_exclusive = if (last) |column| @intCast(@min(@as(u32, view.cols), @as(u32, column) + 1)) else 0, .wrapped = @intFromBool(view.rowWrapped(row)) };
 }
 
@@ -299,7 +296,7 @@ pub const TextProjection = struct { bytes_written: usize, truncated: bool };
 /// which may split a grapheme. Output beyond bytes_written is untouched.
 pub fn writeVisibleText(view: *const Terminal.SemanticView, output: []u8) error{InvalidScalar}!TextProjection {
     var last_row = view.rows;
-    while (last_row > 0 and nativeLastSearchColumn(view, last_row - 1) == null) last_row -= 1;
+    while (last_row > 0 and lastSearchColumn(view, last_row - 1) == null) last_row -= 1;
     var used: usize = 0;
     for (0..last_row) |row_index| {
         const row: u16 = @intCast(row_index);
@@ -308,7 +305,7 @@ pub fn writeVisibleText(view: *const Terminal.SemanticView, output: []u8) error{
             output[used] = '\n';
             used += 1;
         }
-        const last = nativeLastSearchColumn(view, row) orelse continue;
+        const last = lastSearchColumn(view, row) orelse continue;
         for (0..@as(usize, last) + 1) |column_index| {
             const column: u16 = @intCast(column_index);
             const cell = view.cellInfoAt(row, column);
@@ -443,8 +440,8 @@ test "native row bounds preserve scalar semantics for clusters and history" {
                     expected_content = @intCast(@min(@as(u32, view.cols - 1), @as(u32, column) + @max(@as(u32, cell.width), 1) - 1));
                 if (scalars.len != 0 and !cell.attrs.invisible) expected_search = column;
             }
-            try std.testing.expectEqual(expected_content, nativeLastContentColumn(&view, row));
-            try std.testing.expectEqual(expected_search, nativeLastSearchColumn(&view, row));
+            try std.testing.expectEqual(expected_content, selection.lastContentColumn(&view, row));
+            try std.testing.expectEqual(expected_search, lastSearchColumn(&view, row));
         }
         // zig-audit: acknowledge discard
         // reason: This proof checks canonical scalar/history content; feed summary counters are independently covered by VT.
@@ -464,7 +461,7 @@ test "native row bounds preserve scalar semantics for clusters and history" {
             if (scalars.len != 0 and scalars[0] != ' ')
                 expected = @intCast(@min(@as(u32, history.cols - 1), @as(u32, column) + @max(@as(u32, cell.width), 1) - 1));
         }
-        try std.testing.expectEqual(expected, nativeLastContentColumn(&history, row));
+        try std.testing.expectEqual(expected, selection.lastContentColumn(&history, row));
     }
 }
 

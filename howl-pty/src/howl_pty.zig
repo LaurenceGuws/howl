@@ -144,7 +144,7 @@ pub const Signal = enum(u8) {
     kill = 9,
     terminate = 15,
 
-    fn native(self: Signal) c_int {
+    fn signalNumber(self: Signal) c_int {
         return @intCast(@backingInt(self));
     }
 };
@@ -1329,7 +1329,7 @@ fn sendGroupSignal(pid: posix.pid_t, signal: Signal) SignalResult {
 
 fn sendSignalTarget(target: posix.pid_t, signal: Signal) SignalResult {
     while (true) {
-        const linux_signal = checkedLinuxSignal(signal.native()) orelse return .native_signal_failed;
+        const linux_signal = checkedLinuxSignal(signal.signalNumber()) orelse return .native_signal_failed;
         const res = linux.kill(target, linux_signal);
         if (linux.errno(res) == .SUCCESS) return .delivered;
         switch (linux.errno(res)) {

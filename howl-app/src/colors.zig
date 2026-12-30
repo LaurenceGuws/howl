@@ -140,7 +140,7 @@ test "palette overrides are strict RGB and leave unrelated colors and app roles 
 }
 
 test "family terminal defaults resolve completely while explicit roles override and extended slots remain native" {
-    const native: Terminal.ColorDefaults = .{};
+    const defaults: Terminal.ColorDefaults = .{};
     for (themes.terminal_ids) |id| {
         const baseline = try (TerminalColors{}).resolve(id);
         var overrides: TerminalColors = .{ .foreground = "#123456", .background = "#654321", .cursor = "#abcdef" };
@@ -151,7 +151,7 @@ test "family terminal defaults resolve completely while explicit roles override 
         try std.testing.expectEqual(try parse("#abcdef"), edited.cursor.?);
         try std.testing.expectEqual(try parse("#102030"), edited.palette[4]);
         try std.testing.expectEqual(baseline.palette[3], edited.palette[3]);
-        try std.testing.expectEqualSlices(Terminal.Rgb, native.palette[16..], edited.palette[16..]);
+        try std.testing.expectEqualSlices(Terminal.Rgb, defaults.palette[16..], edited.palette[16..]);
     }
     const solarized = try (TerminalColors{}).resolve("solarized_light");
     try std.testing.expectEqual(try parse("#fdf6e3"), solarized.background);

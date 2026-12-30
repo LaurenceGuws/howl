@@ -329,25 +329,25 @@ test "native OSC 7501 offsets track last admitted fields and no empty bytes leak
     terminal.setProgramStatusConsumer(true);
     const body = "state=working:id=older:id=newer:progress=10:progress=70:app=builder:title=UGxhbg==";
     try std.testing.expect((try terminal.feed("\x1b]7501;" ++ body ++ "\x07")).stateChanged());
-    var native_request: Info = undefined;
-    try head(terminal.observation(), &native_request);
-    try std.testing.expectEqual(@as(u8, c.HVT_REQUEST_PROGRAM_STATUS), native_request.kind);
-    try std.testing.expectEqual(@as(u8, c.HVT_PROGRAM_STATE_WORKING), native_request.data.program_status.state);
-    try std.testing.expectEqual(@as(u8, c.HVT_PROGRAM_STATUS_REPORT), native_request.data.program_status.action);
-    try std.testing.expectEqual(@as(u8, 70), native_request.data.program_status.progress);
-    try std.testing.expectEqual(@as(u8, 1), native_request.data.program_status.has_progress);
-    const descriptor = native_request.data.program_status;
+    var request_info: Info = undefined;
+    try head(terminal.observation(), &request_info);
+    try std.testing.expectEqual(@as(u8, c.HVT_REQUEST_PROGRAM_STATUS), request_info.kind);
+    try std.testing.expectEqual(@as(u8, c.HVT_PROGRAM_STATE_WORKING), request_info.data.program_status.state);
+    try std.testing.expectEqual(@as(u8, c.HVT_PROGRAM_STATUS_REPORT), request_info.data.program_status.action);
+    try std.testing.expectEqual(@as(u8, 70), request_info.data.program_status.progress);
+    try std.testing.expectEqual(@as(u8, 1), request_info.data.program_status.has_progress);
+    const descriptor = request_info.data.program_status;
     var buffer: [256]u8 = @splat(0xa5);
     var needed: usize = 5;
     try std.testing.expectError(error.StaleRequest, copyPayload(
         terminal.observation(),
-        native_request.occurrence_id + 1,
+        request_info.occurrence_id + 1,
         &buffer,
         &needed,
     ));
     try std.testing.expectEqual(@as(usize, 0), needed);
     try std.testing.expectEqual(@as(u8, 0xa5), buffer[0]);
-    try copyPayload(terminal.observation(), native_request.occurrence_id, &buffer, &needed);
+    try copyPayload(terminal.observation(), request_info.occurrence_id, &buffer, &needed);
     try std.testing.expectEqualStrings(body, buffer[0..needed]);
     try std.testing.expectEqualStrings("newer", buffer[descriptor.id_offset..][0..descriptor.id_len]);
     try std.testing.expectEqualStrings("builder", buffer[descriptor.app_offset..][0..descriptor.app_len]);
@@ -355,13 +355,13 @@ test "native OSC 7501 offsets track last admitted fields and no empty bytes leak
     try std.testing.expectEqual(@as(u16, 0), descriptor.msg_len);
     try std.testing.expectEqual(@as(u16, 0), descriptor.msg_offset);
     try std.testing.expectEqual(@as(u8, c.HVT_PROGRAM_KIND_NONE), descriptor.kind);
-    try std.testing.expectEqual(@as(u8, 0), native_request.reply_required);
+    try std.testing.expectEqual(@as(u8, 0), request_info.reply_required);
     for (descriptor.reserved) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
     const copied_len = needed;
-    try terminal.consumeConsequence(native_request.occurrence_id);
+    try terminal.consumeConsequence(request_info.occurrence_id);
     try std.testing.expectError(error.StaleRequest, copyPayload(
         terminal.observation(),
-        native_request.occurrence_id,
+        request_info.occurrence_id,
         &buffer,
         &needed,
     ));

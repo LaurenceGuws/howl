@@ -1,18 +1,18 @@
 //! Native observation authority, teardown, allocation and concurrent-release proofs.
 const std = @import("std");
-const native = @import("howl_vt_native");
-const owner = native.owner;
-const source = native.observation;
+const bindings = @import("howl_vt_native");
+const owner = bindings.owner;
+const source = bindings.observation;
 
 fn create(allocator: std.mem.Allocator) !*owner.Owner {
-    const config = native.c.hvt_config{ .rows = 2, .columns = 8, .history_rows = 0, .reserved = 0, .cell_width = 8, .cell_height = 16 };
+    const config = bindings.c.hvt_config{ .rows = 2, .columns = 8, .history_rows = 0, .reserved = 0, .cell_width = 8, .cell_height = 16 };
     return owner.create(allocator, &config);
 }
 test "native observation exposes Reader and Controller as distinct exact capabilities" {
     try std.testing.expect(source.Reader != source.Controller);
     try std.testing.expect(@TypeOf(source.retire) == fn (*source.Controller) void);
     try std.testing.expect(@TypeOf(source.release) == fn (*source.Reader) void);
-    try std.testing.expect(@TypeOf(source.read) == fn (*const source.Reader) source.ReadError!*const native.Terminal.Observation);
+    try std.testing.expect(@TypeOf(source.read) == fn (*const source.Reader) source.ReadError!*const bindings.Terminal.Observation);
     const value = try create(std.testing.allocator);
     defer owner.destroy(value);
     const before = owner.observe(value, 0);

@@ -2407,7 +2407,7 @@ fn decModeReportView(vt: *const Terminal) mode_report_mod.DecView {
         .report_key_up = vt.modes.report_key_up,
         .bracketed_paste = vt.modes.bracketed_paste,
         .synchronized_output = vt.modes.synchronized_output,
-        .unicode_core = active.unicode_core,
+        .grapheme_clustering = active.grapheme_clustering,
         .inband_resize_notifications = vt.modes.inband_resize_notifications,
         .visibility_reporting = vt.modes.visibility_reporting,
         .color_preference_notifications = vt.modes.color_preference_notifications,
@@ -7848,8 +7848,8 @@ pub const Terminal = struct {
 
         changed = replaceBool(&self.screen_state.primary.insert_mode, false) or changed;
         changed = replaceBool(&self.screen_state.alternate.insert_mode, false) or changed;
-        changed = self.screen_state.primary.setUnicodeCore(false) or changed;
-        changed = self.screen_state.alternate.setUnicodeCore(false) or changed;
+        changed = self.screen_state.primary.setGraphemeClustering(false) or changed;
+        changed = self.screen_state.alternate.setGraphemeClustering(false) or changed;
         changed = self.screen_state.primary.setLeftRightMarginMode(false) or changed;
         changed = self.screen_state.alternate.setLeftRightMarginMode(false) or changed;
         changed = replaceBool(&self.screen_state.primary.cursor.visible, true) or changed;
@@ -8402,8 +8402,8 @@ pub const Terminal = struct {
             2004 => replaceBool(&self.modes.bracketed_paste, enabled),
             2026 => replaceBool(&self.modes.synchronized_output, enabled),
             2027 => result: {
-                var changed = self.screen_state.primary.setUnicodeCore(enabled);
-                changed = self.screen_state.alternate.setUnicodeCore(enabled) or changed;
+                var changed = self.screen_state.primary.setGraphemeClustering(enabled);
+                changed = self.screen_state.alternate.setGraphemeClustering(enabled) or changed;
                 break :result changed;
             },
             2048 => replaceBool(&self.modes.inband_resize_notifications, enabled),

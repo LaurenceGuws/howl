@@ -1,9 +1,9 @@
 //! Native logical-output ownership and canonical-result projection proofs.
 const std = @import("std");
-const native = @import("howl_vt_native");
-const vt = native.owner;
-const output = native.logical_output;
-const c = native.c;
+const bindings = @import("howl_vt_native");
+const vt = bindings.owner;
+const output = bindings.logical_output;
+const c = bindings.c;
 
 fn create(rows: u16, columns: u16, history: u16) !*vt.Owner {
     return vt.create(std.testing.allocator, &.{ .rows = rows, .columns = columns, .history_rows = history, .reserved = 0, .cell_width = 8, .cell_height = 16 });

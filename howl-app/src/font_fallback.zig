@@ -124,7 +124,7 @@ fn destroy(context: output.FallbackContext) void {
 }
 
 /// Lets the presentation owner construct and release this optional lookup.
-pub const factory: output.FallbackFactory = .{
+pub const fontconfig: output.FallbackFactory = .{
     .create = create,
     .find = find,
     .destroy = destroy,
