@@ -2164,29 +2164,34 @@ const Presentation = struct {
         } }) };
         const size = try extent(surface);
         const device = try surface.display.dmabufNode();
-        return .{
-            .renderer = try Renderer.init(allocator, .{
-                .extent = if (FramePool.direct) .{ .width = 1, .height = 1 } else size,
-                .reserve_tile_extent = if (FramePool.direct) .{ .width = 4096, .height = 4096 } else null,
-                .max_targets = 2,
-                .sample_targets = true,
-                .max_textures = 510,
-                // Two descriptors are reserved for the window and optional
-                // active pane target. A texture is one image, not the entire retained VT inventory.
-                // Canonical images are bounded at 16 MiB; the admitted terminal
-                // and UI atlases are smaller. Keep the aggregate device budget.
-                .max_texture_bytes = VT.maximum_image_bytes,
-                .max_commands = 65536,
-                .mapping_coordinates = 2 * 1024 * 1024,
-                .max_allocation_bytes = 256 * 1024 * 1024,
-                .cold_upload_bytes = 4 * 1024 * 1024,
-                .overlap_upload_bytes = canvas.background_upload_bytes,
-                .rounded_geometry = true,
-                .composite = true,
-                .compute_tiles = true,
-                .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = FramePool.capacity },
-            }),
+        const RendererOptions = @typeInfo(@TypeOf(Renderer.init)).@"fn".param_types[1].?;
+        var renderer_options: RendererOptions = .{
+            .extent = size,
+            .max_targets = 2,
+            .sample_targets = true,
+            .max_textures = 510,
+            // Two descriptors are reserved for the window and optional
+            // active pane target. A texture is one image, not the entire retained VT inventory.
+            // Canonical images are bounded at 16 MiB; the admitted terminal
+            // and UI atlases are smaller. Keep the aggregate device budget.
+            .max_texture_bytes = VT.maximum_image_bytes,
+            .max_commands = 65536,
+            .mapping_coordinates = 2 * 1024 * 1024,
+            .max_allocation_bytes = 256 * 1024 * 1024,
+            .cold_upload_bytes = 4 * 1024 * 1024,
+            .overlap_upload_bytes = canvas.background_upload_bytes,
+            .rounded_geometry = true,
+            .composite = true,
+            .compute_tiles = true,
+            .dmabuf = .{ .render_major = device.major, .render_minor = device.minor, .max_images = FramePool.capacity },
         };
+        if (FramePool.direct) {
+            renderer_options.extent = .{ .width = 1, .height = 1 };
+            renderer_options.reserve_tile_extent = .{ .width = 4096, .height = 4096 };
+            renderer_options.reserve_transfer_bytes = 1024 * 1024;
+            renderer_options.grow_transfer = true;
+        }
+        return .{ .renderer = try Renderer.init(allocator, renderer_options) };
     }
 
     fn deinit(self: *Presentation, surface: *W.Surface) void {

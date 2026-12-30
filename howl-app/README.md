@@ -358,7 +358,10 @@ With the local Wattle checkout, try `-Dapp-renderer=compute_direct`
 into the acquired XRGB DMA-BUF. This experimental build requires a
 compatible storage modifier and fails explicitly if none is available.
 It keeps a 1×1 internal target and reserves tile workspace up to 4096×4096.
-The pinned release distribution predates compute export.
+The shared transfer buffer starts at 1 MiB and grows on demand within
+the existing command, texture and allocation limits. It keeps the larger
+allocation for subsequent frames. The pinned release distribution predates
+compute export.
 
 Compute uses Wattle Render to record Vulkan frames and Wattle Window
 to present them as DMA-BUFs. The renderer is fixed for the process lifetime. Terminal content,
