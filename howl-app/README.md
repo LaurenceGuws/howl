@@ -403,7 +403,12 @@ near the initial savings threshold. Geometry/font changes, visibility and target
 invalidate the witness; no hidden-tab target is retained. Optional
 allocation refusal keeps direct replay without retrying on every draw.
 A pre-submission pane texture MemoryBudget refusal returns the
-optional cache before one retry. ContentBudget, TextureLimit,
+optional cache before one retry. If an output image hits MemoryBudget
+before import, Howl evicts optional pane targets and background grids
+across windows sharing that renderer. It retries acquisition once if
+anything was evicted. Held cuts, glyph atlases and published buffers
+survive eviction. A second refusal propagates to the requesting window.
+ContentBudget, TextureLimit,
 TextureBudget and MemoryBudget from pane preparation retire the
 refused cut and its residency, display the exact failure, and leave
 the canonical worker alive. A later worker publication can recover

@@ -2216,12 +2216,17 @@ const Presentation = struct {
     const Slot = if (compute) usize else void;
     const Admission = union(enum) { idle, blocked, ready: Slot };
 
-    fn acquire(self: *Presentation, app: *App) !Admission {
+    fn acquire(self: *Presentation, app: *App, host: *Host) !Admission {
         if (!app.canPaint() or !app.window.dirty) return .idle;
         if (comptime !compute) return .{ .ready = {} };
 
         const size = try extent(app.window);
-        const slot = try self.frames.acquire(app.window, self.renderer, size) orelse return .blocked;
+        const slot = (self.frames.acquire(app.window, self.renderer, size) catch |failure| retry: {
+            // Export allocation hit the shared budget before import.
+            // Recheck the pool once, outside any recording lease.
+            if (failure != error.MemoryBudget or !try host.evictOptional()) return failure;
+            break :retry try self.frames.acquire(app.window, self.renderer, size);
+        }) orelse return .blocked;
         if (!FramePool.direct and !std.meta.eql(self.renderer.extent(), size)) {
             try app.retainOnly(null);
             try self.renderer.resizeWithExecution(size);
@@ -2360,7 +2365,7 @@ const Window = struct {
         app.now = try api.wait.nowNs();
         app.clipboardTurn();
         try Gestures.selectionTick(app);
-        const admission = try self.presentation.acquire(app);
+        const admission = try self.presentation.acquire(app, host);
         self.blocked = admission == .blocked;
         if (admission == .ready) try app.prepare();
         if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
@@ -2454,6 +2459,21 @@ const Host = struct {
         window.* = .{ .configuration = configuration, .selection = selection, .fonts = fonts, .display = display, .fd = fd, .broker = clipboard_broker.Broker.initFocusedWrites(init.io), .startup_deadline = deadline };
         slot.* = window;
         self.count += 1;
+    }
+
+    // All windows share one device budget. No frame is recording here.
+    fn evictOptional(self: *Host) !bool {
+        var evicted = false;
+        for (self.windows) |entry| {
+            const window = entry orelse continue;
+            if (!window.live) continue;
+            const space = &window.app.workspace;
+            for (space.tabs[0..space.tab_count]) |tab| for (tab.?.panes) |pane| if (pane) |p| {
+                if (try p.canvas.evictOptional()) evicted = true;
+            };
+        }
+        if (evicted) try self.renderer.?.flushUploads();
+        return evicted;
     }
 
     fn close(self: *Host, entry: *?*Window) void {

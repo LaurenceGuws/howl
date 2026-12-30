@@ -324,6 +324,16 @@ pub fn CanvasFor(comptime backend: Backend) type {
             }
         }
 
+        /// Give required allocations priority without revoking the held cut.
+        /// The caller drains deferred texture retirement before retrying.
+        pub fn evictOptional(self: *Self) !bool {
+            if (comptime cpu) return false;
+            if (self.retention.target == null and self.grid == null) return false;
+            try self.releaseRetention();
+            self.retention.admission = .denied;
+            return true;
+        }
+
         /// Return GPU residency while retaining the exact immutable cut.
         /// A reveal can prepare that cut again even without new VT output.
         pub fn releaseResidency(self: *Self) !bool {
@@ -555,11 +565,8 @@ pub fn CanvasFor(comptime backend: Backend) type {
                     // admitted canonical resource. MemoryBudget is the
                     // pre-submission allocation refusal; retry once
                     // after returning our exact optional target.
-                    if (failure == error.MemoryBudget and self.retention.target != null) {
-                        try self.releaseRetention();
-                        self.retention.admission = .denied;
+                    if (failure == error.MemoryBudget and try self.evictOptional())
                         break :blk try self.renderer.createTexture(view);
-                    }
                 }
                 return failure;
             };
@@ -1771,7 +1778,7 @@ test "active pane retention follows damage admits one target and returns to repl
     var escaped: [64]u8 = undefined;
     var blocker: ?gpu.TargetId = null;
     var checks: usize = 0;
-    for (0..14) |step| {
+    for (0..15) |step| {
         if (step == 0 or step == 5 or step == 11) {
             try owner.feed("\x1b[2J\x1b[H");
             for (0..24) |row| {
@@ -1833,6 +1840,13 @@ test "active pane retention follows damage admits one target and returns to repl
             try std.testing.expect(candidate.retention.target != null);
         }
         if (step >= 7 and step <= 10) try std.testing.expect(candidate.retention.admission == .denied);
+        if (step == 14) {
+            // Replay this same held cut against the CPU oracle after eviction.
+            try std.testing.expect(try candidate.evictOptional());
+            try std.testing.expect(!try candidate.evictOptional());
+            try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
+            try std.testing.expectEqual(.denied, candidate.retention.admission);
+        }
         candidate.selection_paint = .{ .rows = snap.rows };
         candidate.selection_paint.add(0, 0, 2);
         reference.selection_paint = candidate.selection_paint;
@@ -2378,7 +2392,7 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
     defer starved.deinit();
     try starved.prepareGrid(&snap);
     try std.testing.expect(failing.has_induced_failure and starved.grid == null);
-    for (0..7) |step| {
+    for (0..8) |step| {
         snap.content_revision += 1;
         snap.visual_context += 1;
         row[31].solid.color.g = @intCast(10 + step * 30);
@@ -2400,7 +2414,7 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
             for (row[0..64], 0..) |*cell, i| cell.* = fixtureSolid(@intCast(i * 3), 0, 3, 2, .{ .r = 10, .g = @intCast(i), .b = 90, .a = 255 });
             for (snap.backgrounds[0..snap.rows]) |*r| r.* = row[0..64];
         }
-        if (step == 6) {
+        if (step == 7) {
             try candidate.releaseRetention();
             try std.testing.expect(candidate.grid == null);
             for (snap.backgrounds[0..snap.rows]) |*r| r.* = row[0..1];
@@ -2408,8 +2422,15 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
         try reference.prepareCut(1, &snap);
         try candidate.prepareCut(1, &snap);
         try candidate.prepareGrid(&snap);
-        try std.testing.expectEqual(step != 3 and step != 6, candidate.grid != null);
-        try std.testing.expectEqual(step == 1 or step == 2, candidate.stagesBackground());
+        try std.testing.expectEqual(step != 3 and step != 7, candidate.grid != null);
+        try std.testing.expectEqual(step == 1 or step == 2 or step == 6, candidate.stagesBackground());
+        if (step == 6) {
+            const before = renderer.usage().textures;
+            try std.testing.expect(try candidate.evictOptional());
+            try std.testing.expect(!try candidate.evictOptional());
+            try renderer.flushUploads();
+            try std.testing.expectEqual(before - 1, renderer.usage().textures);
+        }
         const drawing = if (candidate.stagesBackground()) try renderer.beginOverlap(null) else try renderer.begin(null);
         {
             // zig-audit: acknowledge catch_unreachable
