@@ -1,8 +1,8 @@
 # Terminal performance track
 
 The [native app racing runtime](../../howl-app/bench/README.md) owns new
-private Snowman cells trials and the shared configuration pack. The shell
-runner remains available for the historical physical and process-tree tracks.
+private Snowman cells trials and the configuration pack. Historical results
+and their measurement methodology remain below.
 
 [The October race](race.html) and the reports below describe specific historical
 builds. Their SDL results and launch instructions predate the Wattle migration.
@@ -202,31 +202,27 @@ HORSES_HOWL_FAST_ROOT=/absolute/benchmark-output tools/performance/build-howl-fa
 
 ## Historical tracks
 
-The historical `horses.sh` harness uses WMIO's retired `--environment`/`launch`
-interface and needs migration before reuse. Its recipes and old invocations below
-remain evidence context. The recorded private cohorts ran inside kwin-seat under
-Walker. Fleet now owns process and cgroup containment; WMIO owns observation, placement
-and close through an exact attachment.
+The shell harness and its environment recipes were retired with WMIO's
+old `--environment`/`launch` interface. The final source is preserved at
+`92916dec:tools/performance/horses.sh` and the matching track recipes at
+`92916dec:tools/performance/tracks/`. The recorded private cohorts ran
+inside kwin-seat under Walker. Fleet now owns process and cgroup
+containment; WMIO owns observation, placement and close through an exact
+attachment.
 
-Benchmark profiles are separate from daily terminal settings. Current settings
-are documented in [DP1.md](DP1.md). The older KDE recipe used different font sizes
-and Kitty input-delay/synchronization choices; its configs remain in Git and raw
-cohort evidence. Konsole/WezTerm entries are historical and are outside the current
-four-horse calibration.
+Benchmark profiles are separate from daily terminal settings. Historical
+calibrated settings are documented in [DP1.md](DP1.md). The older KDE
+recipe used different font sizes and Kitty input-delay/synchronization
+choices. Its configs remain in Git and raw cohort evidence. Konsole and
+WezTerm were outside that four-horse calibration.
 
-On Home KDE/KWin Wayland, exact 1920x1036 placement currently probes near 378-384 columns and 74-77 rows across the prepared horses. `tracks/kde.env` therefore fixes the common workload lattice at 378x74 (27,972 cells).
-
-Historical invocation (the runner API needs migration before reuse):
-
-```bash
-set -a; source tools/performance/tracks/kde.env; set +a
-./tools/performance/horses.sh doctor
-./tools/performance/horses.sh calibrate
-```
+The historical Home KDE/KWin Wayland calibration used 1920x1036 placement,
+with measured grids of 378–384 columns and 74–77 rows. Its common
+workload lattice was 378x74 (27,972 cells).
 
 Report cadence survival, CPU, memory and topology separately.
 
-CPU summaries cover the complete terminal process tree, including TUI Zoo.
+Historical CPU summaries cover the complete terminal process tree, including TUI Zoo.
 Intervals in which the process set changes have no CPU sample: subtracting
 lifetime ticks across producer exit would create a negative interval. Older
 captures can contain that error; recalculate stable intervals or rerun before
@@ -235,12 +231,11 @@ comparing their average CPU.
 Raw samples also retain per-PID CPU and memory so terminal costs can be separated
 from TUI Zoo and the shell/marshal. Complete-tree summaries remain unchanged.
 
-Each race and calibration probe retains cleanup for its fresh window and process
-identities as soon as they are known. Placement/metadata failures and interrupts
-release the runner, stop the sampler, and clean up only that owned process tree.
-Version output is drained before selecting its first line, so extra diagnostics
-do not introduce a SIGPIPE failure; genuine version-command failures still fail
-the run.
+The retired runner recorded fresh window and process identities as soon as
+they were known. Placement/metadata failures and interrupts released the
+runner, stopped the sampler and cleaned up the owned process tree. It drained
+version output before selecting the first line to avoid SIGPIPE from extra
+diagnostics, while genuine version-command failures failed the run.
 
 ## Historical isolated visual KWin lab
 
@@ -265,27 +260,25 @@ WMIO attaches; it does not provision the seat or launch clients.
 Re-establish the private-seat setup and verify its current containment and attachment
 contracts before running a new cohort; do not replay the retired command above.
 
-Keep private/physical tracks and actual presentation cadence separate. The old
-`tracks/kwin-private-visible.env` geometry and managed-environment API describe
-historical receipts and do not qualify the current owner interface.
+Keep private/physical tracks and actual presentation cadence separate.
+The archived private-visible track recipe describes historical receipts;
+new visible tracks need qualification against the current owner interface.
 
 ## Benchmark Howl build
 
-`build-howl-fast.sh` builds the Local-only Zig app and its proofs in ReleaseFast under `~/.local/state/howl-performance-index/howl-fast`. The app retains its tracked LLVM codegen/selfhost-linker policy. `horses.sh` uses the independent benchmark `app.json`; the normal dogfood binary and user settings are not modified. `HORSES_HOWL_FAST_ROOT` selects a separate artifact directory.
+`build-howl-fast.sh` builds the Local-only Zig app and its proofs in ReleaseFast
+under `~/.local/state/howl-performance-index/howl-fast`. The app retains its
+tracked LLVM codegen/selfhost-linker policy. The native runner accepts the
+resulting executable through `run --binary` and uses its independent benchmark
+`app.json`. `HORSES_HOWL_FAST_ROOT` selects a separate artifact directory.
 
-The `cells` workload accepts doses through 65,536; the default sweep now extends through 8,192, 16,384, 32,768 and 65,536 to find real saturation knees.
-
-Select background and Unicode performance canaries without changing the track:
-
-    HORSES_GLYPH_SET=alnum HORSES_BACKGROUND=1 ./tools/performance/horses.sh run howl 4096
-    HORSES_GLYPH_SET=unicode HORSES_BACKGROUND=1 ./tools/performance/horses.sh run howl 4096
-
-`HORSES_WORKLOAD=rain` selects the diffed Rain canary with the same geometry,
-cadence and duration. The explicit workload selector reaches the terminal-side
-runner even in managed environments.
-
-The run metadata records the workload and both selectors. Producer FPS measures emitted frames
-and stdout backpressure; it does not establish displayed FPS or Unicode rendering
+The historical cells sweep used doses through 65,536, including
+8,192, 16,384 and 32,768 to find saturation knees. Its background-cell
+and Unicode variants used the same geometry as the diffed Rain canary.
+The recorded metadata identifies each workload and its selectors.
+The native runner currently admits the bounded ASCII cells workload;
+the other variants need native qualification. Producer FPS measures emitted
+frames and stdout backpressure; it does not establish displayed FPS or Unicode rendering
 correctness. Keep each configuration in its own dose curve.
 
 ## Private native qualification (2026-10-08)
@@ -417,7 +410,7 @@ A per-call probe rejected a header-text cache: rasterization and texture creatio
 were only about 1–2% of measured app CPU. Temporary instrumentation stays outside
 accepted source.
 
-Use `HORSES_WORKLOAD=cursor` with `HORSES_DOSES=1` to pressure cursor movement over
+The historical cursor cohort used dose 1 to pressure cursor movement over
 a populated retained viewport. TUI Zoo's `cells --cursor-only` primes ASCII cells
 once and then emits cursor moves; its receipt records `cursor_only: true`.
 This isolates presentation cost from bulk glyph/PTY production. Priming can

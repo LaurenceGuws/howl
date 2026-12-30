@@ -25,8 +25,8 @@ a repeated race reverses horse order on alternate repetitions.
 The default 1920×1080 scale-one track runs 120 cells frames at 60 Hz,
 128 writes per frame, using a fixed 60×16 subgrid. `--exact-grid`
 requires the measured full PTY size to equal the requested lattice.
-The workload duration is bounded to ten seconds. The old calibrated
-configuration pack lives here and is shared with the historical shell runner.
+The workload duration is bounded to ten seconds. The calibrated configuration
+pack from the old runner lives here.
 Other horses use their clean private default configuration. The inventory
 distinguishes X11-only st and XTerm, which need a separately qualified track.
 
@@ -56,8 +56,8 @@ cadence is distinct from displayed FPS and the oracle describes emitted
 cells. A common grid, configuration, workload, and repeated trials are needed
 for a qualified ranking.
 
-The existing [historical track](../../tools/performance/README.md) retains
-WMIO physical-track placement, process-tree CPU accounting and the wider
-rain, cursor and Unicode workload methodology. The native private track
-is the initial migration of race ownership; physical and X11 tracks are
-separate qualification work.
+The [historical track](../../tools/performance/README.md) documents physical
+placement, process-tree CPU accounting and the wider rain, cursor and
+Unicode workload methodology. The shell runner was retired with its old
+WMIO interface. Native physical and X11 tracks and the additional workload
+and CPU-accounting capabilities remain qualification work.

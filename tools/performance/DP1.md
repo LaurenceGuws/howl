@@ -83,7 +83,8 @@ the contained experiment. Its scope/notification diagnostics and Foot's missing
 toplevel-icon diagnostic are retained in logs; none covers cells. This isolates
 desktop integration; it is not a claim about ordinary desktop notification cost.
 
-The historical horses.sh uses retired WMIO APIs and must not launch this race.
+The shell harness for this cohort was retired with the old WMIO API. Its
+final source remains in Git at `92916dec:tools/performance/horses.sh`.
 The calibration left existing windows intact and restored focus.
 
 ## Physical race completed
