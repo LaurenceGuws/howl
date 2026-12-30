@@ -200,8 +200,9 @@ HORSES_HOWL_FAST_ROOT=/absolute/benchmark-output tools/performance/build-howl-fa
 
 The historical `horses.sh` harness uses WMIO's retired `--environment`/`launch`
 interface and needs migration before reuse. Its recipes and old invocations below
-remain evidence context. Current private cohorts run inside kwin-seat under
-Walker; WMIO owns observation, placement and close through an exact attachment.
+remain evidence context. The recorded private cohorts ran inside kwin-seat under
+Walker. Fleet now owns process and cgroup containment; WMIO owns observation, placement
+and close through an exact attachment.
 
 Benchmark profiles are separate from daily terminal settings. Current settings
 are documented in [DP1.md](DP1.md). The older KDE recipe used different font sizes
@@ -237,11 +238,13 @@ Version output is drained before selecting its first line, so extra diagnostics
 do not introduce a SIGPIPE failure; genuine version-command failures still fail
 the run.
 
-## Isolated visual KWin lab
+## Historical isolated visual KWin lab
 
-Autonomous work uses kwin-seat under Walker's whole-workload containment.
-The cohort is a caller-supplied executable; it launches its fresh
-clients inside the inherited private environment and uses the exact attachment:
+These cohorts used kwin-seat under Walker's whole-workload containment.
+Walker is retired; Fleet now owns process and cgroup containment.
+The following historical invocation records the old setup, not a supported launch recipe.
+The cohort executable launched its fresh clients inside the inherited private
+environment and used the exact attachment:
 
 ```bash
 walker run --name howl-lab --cwd "$HOME/personal/howl" \
@@ -255,7 +258,8 @@ The seat directory must be new. The cohort owns copied configurations, exact
 binaries, process identities, geometry, workload release and cleanup. kwin-seat
 owns private D-Bus/HOME/XDG/input namespaces and retires with the workload.
 WMIO attaches; it does not provision the seat or launch clients.
-See the kwin-seat owner README for its current contract.
+Re-establish the private-seat setup and verify its current containment and attachment
+contracts before running a new cohort; do not replay the retired command above.
 
 Keep private/physical tracks and actual presentation cadence separate. The old
 `tracks/kwin-private-visible.env` geometry and managed-environment API describe

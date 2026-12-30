@@ -69,7 +69,8 @@ every terminal thread/helper separately from producer/coordinator/compositor CPU
 retain every sample, cold memory peak and producer miss. Keep physical/private
 cohorts and pacing choices separate.
 
-Use Walker delegated cgroup v2 containment with **512 tasks**. The first private
+The recorded race used Walker delegated cgroup v2 containment with **512 tasks**.
+Fleet now owns process and cgroup containment. The first private
 attempt reached the old128-task bound and a Kitty watcher helper aborted. Retain
 that rejected attempt. The accepted private run peaked at140 tasks, physical at75,
 both with zero task-limit, OOM or CPU-throttle events. The earlier32/40-run cohorts
