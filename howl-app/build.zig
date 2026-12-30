@@ -144,7 +144,7 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("howl-bench", bench.getEmittedBin());
     const bench_run = b.addRunArtifact(bench);
     bench_run.addPassthruArgs();
-    b.step("benchmark", "Run the private terminal racing track").dependOn(&bench_run.step);
+    b.step("benchmark", "Run the terminal racing track").dependOn(&bench_run.step);
     const bench_tests = b.addTest(.{ .name = "howl-bench", .root_module = bench_module, .use_llvm = false, .use_lld = false });
     check.dependOn(&bench.step);
     check.dependOn(&bench_tests.step);

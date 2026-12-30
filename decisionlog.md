@@ -1848,3 +1848,11 @@ This is a headless CPU comparison, not a physical refresh-rate claim.
 rather than keeping a second product build path. The NVIDIA driver may
 still load libwayland internally; Howl neither links it directly nor
 creates a Vulkan Wayland WSI surface. Installation stays separate.
+
+## Retire the standalone JSONL logger (30 December 2026)
+
+Captain asked whether `tools/json_logger.zig` still had a consumer during the
+benchmark cleanup. The source and dependent build sweep found only its own
+proof target and the source inventory. The native app benchmark owns its
+structured trial, failure and partial-sample receipts directly. Retire the
+unused standalone logger and its dedicated graph entry.

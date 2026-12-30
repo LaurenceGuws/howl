@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, name, "howl_app")) {
             const race = b.addRunFile(child.namedLazyPath("howl-bench"));
             race.addPassthruArgs();
-            b.step("benchmark:app", "Run the private terminal racing track").dependOn(&race.step);
+            b.step("benchmark:app", "Run the terminal racing track").dependOn(&race.step);
         }
         audit.dependOn(childStep(child, "audit"));
     }
@@ -39,19 +39,6 @@ pub fn build(b: *std.Build) void {
     });
     check.dependOn(childStep(bundled_text, "check"));
     tests.dependOn(childStep(bundled_text, "test"));
-
-    const logger_tests = b.addTest(.{
-        .name = "howl-json-logger",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/json_logger.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-        }),
-        .use_llvm = false,
-        .use_lld = false,
-    });
-    check.dependOn(&logger_tests.step);
-    tests.dependOn(&b.addRunArtifact(logger_tests).step);
 
     // A separate package must resolve this root exactly as an external embedder
     // does. This one nested invocation intentionally crosses that build boundary.

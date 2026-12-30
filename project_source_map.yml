@@ -12,7 +12,6 @@ accepted:
   protocol_specs.yml: evolving VT specification with originating definitions, dispatch lookup keys, scoped reconciliation, separately labeled discovery evidence, and narrow test references
   tools/check_protocol_specs.py: development-only structural validation of specification identities, relations, decision scopes, supersession and test declaration references
   tools/audit_project.sh: Howl-specific core structural, exact package graph, audit coverage and workspace-version checks; no retired-source exceptions
-  tools/json_logger.zig: reusable bounded JSONL evidence writer
 
 experimental:
   howl-vt-output: >-
@@ -92,8 +91,9 @@ experimental:
     Experimental compute_direct shares one renderer and poll loop across
     up to eight independently connected windows with separate frame pools.
     Root app-renderer and child renderer default to CPU.
-    bench/ owns development-only private terminal races and shared horse
-    configurations; its process-mod dependency never enters runtime modules.
+    bench/ owns development-only private and scoped physical terminal races
+    and shared horse configurations; its process-mod dependency never enters
+    runtime modules.
     Rename and Find use the field_policy.zig lifecycle and logical
     key policy. field_presentation.zig borrows the exact Wattle path-backed
     painter, retaining visual lines, source mapping, selection/preedit

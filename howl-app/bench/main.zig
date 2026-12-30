@@ -1,4 +1,4 @@
-//! Owns bounded private terminal races; Snowman owns the display and TUI Zoo owns the workload.
+//! Owns bounded terminal races; Snowman owns the display and TUI Zoo owns the workload.
 const std = @import("std");
 const cli = @import("cli");
 const process = @import("process");
@@ -12,6 +12,7 @@ const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 var interrupted: std.atomic.Value(bool) = .init(false);
+const retirement_ms = 5000;
 
 fn stop(_: linux.SIG) callconv(.c) void {
     interrupted.store(true, .release);
@@ -225,17 +226,41 @@ fn ready(child: *const process.Child, timeout_ms: i32) !bool {
     return result != 0;
 }
 
-fn retire(io: Io, child: *process.Child) !void {
-    if (child.handle == null) return;
-    try child.signal(.TERM);
-    if (try ready(child, 5000)) {
-        const term = try child.wait(io);
-        if (!term.success()) return error.ChildFailed;
-    } else {
-        const term = try child.kill(io);
-        std.log.err("forced child retirement: {f}", .{term});
-        return error.ChildTimeout;
+fn retire(io: Io, child: *process.Child) !?std.process.Child.Term {
+    if (child.handle == null) return null;
+    if (!try ready(child, 0)) {
+        try child.signal(.TERM);
+        if (!try ready(child, retirement_ms)) {
+            const term = try child.kill(io);
+            std.log.err("forced child retirement: {f}", .{term});
+            return error.ChildTimeout;
+        }
     }
+    return try child.wait(io);
+}
+
+fn cancelChild(io: Io, child: *process.Child) void {
+    const term = retire(io, child) catch |err| {
+        std.log.err("child {d} cleanup: {t}", .{ child.pid, err });
+        return;
+    };
+    if (term) |value| std.log.info("child {d} retired: {f}", .{ child.pid, value });
+}
+
+fn retireDisplay(io: Io, child: *process.Child) !void {
+    const term = (try retire(io, child)) orelse return error.ChildRetired;
+    if (!term.success()) return error.ChildFailed;
+}
+
+fn waitRunner(io: Io, child: *const process.Child, target: []const u8, failure: []const u8, iterations: u32) !void {
+    for (0..iterations) |_| {
+        try checkInterrupted();
+        if (exists(io, failure)) return error.RunnerFailed;
+        if (exists(io, target)) return;
+        if (try ready(child, 0)) return error.HorseExited;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    return error.Deadline;
 }
 
 fn digest(io: Io, name: []const u8) ![64]u8 {
@@ -368,6 +393,14 @@ fn gpuMemory(init: std.process.Init, pid: i32, evidence: []const u8) !?u64 {
 }
 
 fn runner(init: std.process.Init, evidence: []const u8, zoo: ?[]const u8) !void {
+    const failure = try path(init.arena.allocator(), evidence, "runner-failure.json");
+    runWorkload(init, evidence, zoo) catch |err| {
+        writeJson(init, failure, .{ .schema = "howl-app-bench/runner-failure-v1", .error_name = @errorName(err) }) catch |write_err| std.log.err("runner failure receipt: {t}", .{write_err});
+        return err;
+    };
+}
+
+fn runWorkload(init: std.process.Init, evidence: []const u8, zoo: ?[]const u8) !void {
     const a = init.arena.allocator();
     const track = try readJson(init, Track, try path(a, evidence, "workload.json"));
     try track.validate();
@@ -389,7 +422,7 @@ fn runner(init: std.process.Init, evidence: []const u8, zoo: ?[]const u8) !void 
         const argv = try track.arguments(a, binary);
         try writeJson(init, try path(a, evidence, "producer-argv.json"), argv);
         var producer = try process.Child.spawn(init.io, .{ .argv = argv, .stderr = .{ .file = stderr } });
-        errdefer retire(init.io, &producer) catch |err| std.log.err("producer cleanup: {t}", .{err});
+        errdefer cancelChild(init.io, &producer);
         if (!try ready(&producer, @intCast(track.deadlineMs()))) return error.ProducerTimeout;
         if (!(try producer.wait(init.io)).success()) return error.ProducerFailed;
     }
@@ -504,15 +537,20 @@ const Activity = struct {
     gpu_memory: ?u64,
 };
 
-fn collect(init: std.process.Init, child: *const process.Child, start: Io.Timestamp, track: Track, evidence: []const u8, done: []const u8, zoo: []const u8) !Activity {
+fn collect(init: std.process.Init, child: *const process.Child, start: Io.Timestamp, track: Track, evidence: []const u8, idle: Sample, zoo: []const u8) !Activity {
     const a = init.arena.allocator();
     const io = init.io;
-    const deadline = track.deadlineMs() + 1000;
+    const deadline = track.deadlineMs() + retirement_ms + 1000;
     const active_start = Io.Clock.awake.now(io);
     const samples = try a.alloc(Sample, deadline / track.sample_ms + 2);
     var count: usize = 0;
+    const partial = try path(a, evidence, "partial-samples.json");
+    errdefer writeJson(init, partial, .{ .schema = "howl-app-bench/partial-samples-v1", .clock_ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK), .idle = idle, .active = samples[0..count] }) catch |write_err| std.log.err("partial sample receipt: {t}", .{write_err});
+    const done = try path(a, evidence, "done");
+    const failure = try path(a, evidence, "runner-failure.json");
     for (samples) |*item| {
         try checkInterrupted();
+        if (exists(io, failure)) return error.RunnerFailed;
         if (exists(io, done)) break;
         if (try ready(child, 0)) return error.HorseExited;
         if (active_start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() >= deadline) return error.ProducerTimeout;
@@ -568,14 +606,14 @@ const Display = struct {
     env: std.process.Environ.Map,
     attachment: ?[]const u8 = null,
     placement: ?live.Placement = null,
-    collected: bool = false,
+    retirement_attempted: bool = false,
 };
 
 fn closeDisplay(init: std.process.Init, display: *Display) !void {
-    if (display.collected) return;
-    try retire(init.io, &display.owner);
+    if (display.retirement_attempted) return;
+    display.retirement_attempted = true;
+    try retireDisplay(init.io, &display.owner);
     try Io.Dir.cwd().deleteTree(init.io, display.runtime);
-    display.collected = true;
 }
 
 fn openDisplay(init: std.process.Init, snowman: []const u8, evidence: []const u8, track: *Track, x11: bool) !Display {
@@ -629,8 +667,8 @@ fn bindX11(init: std.process.Init, snowman: []const u8, evidence: []const u8, at
 }
 
 fn cleanupDisplayOwner(io: Io, child: *process.Child, runtime: []const u8) void {
-    retire(io, child) catch |err| {
-        std.log.err("display cleanup: {t}; retained {s}", .{ err, runtime });
+    retireDisplay(io, child) catch |err| {
+        std.log.err("display cleanup: {t}; runtime {s}", .{ err, runtime });
         return;
     };
     Io.Dir.cwd().deleteTree(io, runtime) catch |err| std.log.err("runtime cleanup: {t}", .{err});
@@ -714,32 +752,40 @@ const Race = struct {
     }
 
     fn run(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: ?[]const u8, track: Track, override: ?[]const u8) !Geometry {
+        if (!std.fs.path.isAbsolute(evidence)) return error.InvalidPath;
+        if (zoo) |binary| {
+            if (!std.fs.path.isAbsolute(binary) or !exists(init.io, binary)) return error.InvalidPath;
+        }
+        if (track.physical != null and horse.x11Only()) return error.PhysicalX11Unavailable;
         var storage = std.heap.ArenaAllocator.init(init.gpa);
         defer storage.deinit();
         var trial_init = init;
         trial_init.arena = &storage;
-        return runTrial(trial_init, horse, evidence, zoo, track, override);
+        const failure = try path(storage.allocator(), evidence, "failure.json");
+        try Io.Dir.cwd().createDir(init.io, evidence, .fromMode(0o700));
+        return runTrial(trial_init, horse, evidence, zoo, track, override) catch |err| {
+            writeJson(trial_init, failure, .{ .schema = "howl-app-bench/failure-v1", .horse = horse, .error_name = @errorName(err), .requested = track }) catch |write_err| std.log.err("trial failure receipt: {t}", .{write_err});
+            return err;
+        };
     }
 
     fn runTrial(init: std.process.Init, horse: Horse, evidence: []const u8, zoo: ?[]const u8, requested: Track, override: ?[]const u8) !Geometry {
         var track = requested;
         const a = init.arena.allocator();
         const io = init.io;
-        if (!std.fs.path.isAbsolute(evidence)) return error.InvalidPath;
-        if (zoo) |binary| {
-            if (!std.fs.path.isAbsolute(binary) or !exists(io, binary)) return error.InvalidPath;
-        }
-        if (track.physical != null and horse.x11Only()) return error.PhysicalX11Unavailable;
         const arguments = horse.arguments();
         const binary = if (override) |name| blk: {
             if (!std.fs.path.isAbsolute(name)) return error.InvalidPath;
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, name, a);
         } else (try executable(init, horse.executable())) orelse return error.HorseUnavailable;
         const snowman = (try executable(init, "snowman")) orelse return error.SnowmanUnavailable;
-        try Io.Dir.cwd().createDir(io, evidence, .fromMode(0o700));
         var display = try openDisplay(init, snowman, evidence, &track, horse.x11Only());
         errdefer closeDisplay(init, &display) catch |err| std.log.err("display cleanup: {t}; retained {s}", .{ err, display.runtime });
         defer display.env.deinit();
+        const workspace_after = try path(a, evidence, "workspace-after.json");
+        errdefer if (track.physical) |scope| {
+            live.empty(init, snowman, scope, display.placement.?, workspace_after) catch |err| std.log.err("physical workspace retirement: {t}", .{err});
+        };
         try writeJson(init, try path(a, evidence, "workload.json"), track);
         const self = try std.process.executablePathAlloc(io, a);
         const config_args = try configure(init, horse, evidence, display.runtime, track.config_root);
@@ -752,14 +798,10 @@ const Race = struct {
         defer horse_log.close(io);
         const start = Io.Clock.awake.now(io);
         var child = try process.Child.spawn(io, .{ .argv = argv, .environ_map = &display.env, .stdin = .ignore, .stdout = .{ .file = horse_log }, .stderr = .{ .file = horse_log } });
-        errdefer retire(io, &child) catch |err| std.log.err("horse cleanup: {t}", .{err});
+        errdefer cancelChild(io, &child);
         const ready_name = try path(a, evidence, "ready.json");
-        for (0..300) |_| {
-            try checkInterrupted();
-            if (exists(io, ready_name)) break;
-            if (try ready(&child, 0)) return error.HorseExited;
-            try io.sleep(.fromMilliseconds(50), .awake);
-        } else return error.Deadline;
+        const runner_failure = try path(a, evidence, "runner-failure.json");
+        try waitRunner(io, &child, ready_name, runner_failure, 300);
         const startup_ms: i64 = @intCast(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds());
 
         try io.sleep(.fromMilliseconds(track.settle_ms), .awake);
@@ -776,8 +818,8 @@ const Race = struct {
         const idle = try metrics.sample(init, child.pid, start);
         const done = try path(a, evidence, "done");
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "go"), .data = "" });
-        const activity = if (zoo) |producer| try collect(init, &child, start, track, evidence, done, producer) else blk: {
-            try waitFile(io, done, 100);
+        const activity = if (zoo) |producer| try collect(init, &child, start, track, evidence, idle, producer) else blk: {
+            try waitRunner(io, &child, done, runner_failure, 100);
             break :blk null;
         };
         const geometry = try readJson(init, Geometry, try path(a, evidence, "geometry.json"));
@@ -794,9 +836,9 @@ const Race = struct {
             try writeJson(init, try path(a, evidence, "gpu-host.json"), gpu_host);
         }
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try path(a, evidence, "release"), .data = "" });
-        if (!try ready(&child, 5000)) return error.HorseDidNotExit;
+        if (!try ready(&child, retirement_ms)) return error.HorseDidNotExit;
         if (!(try child.wait(io)).success()) return error.HorseFailed;
-        if (track.physical) |scope| try live.empty(init, snowman, scope, display.placement.?, try path(a, evidence, "workspace-after.json"));
+        if (track.physical) |scope| try live.empty(init, snowman, scope, display.placement.?, workspace_after);
         try closeDisplay(init, &display);
         if (activity) |work| {
             const resources = metrics.summarize(idle, work.samples, work.loaded, linux.getauxval(std.elf.AT.CLKTCK));

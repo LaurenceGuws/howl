@@ -116,7 +116,11 @@ Each completed trial retains:
 
 Each race emits JSONL results to stdout and retains each trial's JSON and
 logs in its own directory. A failed trial preserves its available receipts
-and returns a failure status for the cohort. Startup measures terminal launch
+and returns a failure status for the cohort. `failure.json` records the
+controller error, `runner-failure.json` identifies a terminal-side failure,
+and `partial-samples.json` retains the idle and active samples gathered before
+an interrupted workload. The controller allows the producer its bounded
+retirement interval before terminating the terminal. Startup measures terminal launch
 to PTY readiness, independently of compositor startup. Fresh application
 state does not establish cold OS or driver caches. Tree RSS sums shared
 pages per process; PSS apportions them. The producer cadence and digests
