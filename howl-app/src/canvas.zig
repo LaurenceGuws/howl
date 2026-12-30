@@ -185,7 +185,7 @@ pub const Backend = @TypeOf(@import("app_options").renderer);
 pub fn drawingModule(comptime backend: Backend) type {
     return switch (backend) {
         .cpu => render,
-        .compute => @import("wattle_render_vulkan_frame"),
+        .compute, .compute_direct => @import("wattle_render_vulkan_frame"),
     };
 }
 
@@ -382,13 +382,13 @@ pub fn CanvasFor(comptime backend: Backend) type {
 
         /// The host admits retention only for its chosen visible pane.
         /// All other panes keep the ordinary checked direct replay.
-        pub fn prepareRetention(self: *Self) !void {
+        pub fn prepareRetention(self: *Self, output_size: render.Extent) !void {
             if (comptime !cpu) {
                 const lease = if (self.lease) |*value| value else {
                     try self.releaseRetention();
                     return;
                 };
-                try self.prepareRetainedCut(&lease.snapshot);
+                try self.prepareRetainedCut(&lease.snapshot, output_size);
                 try self.prepareGrid(&lease.snapshot);
             }
         }
@@ -432,9 +432,9 @@ pub fn CanvasFor(comptime backend: Backend) type {
             return if (self.grid) |grid| grid.refresh else false;
         }
 
-        fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
+        fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent) !void {
             if (comptime cpu) return;
-            self.repairRetainedCut(snapshot) catch |failure| switch (failure) {
+            self.repairRetainedCut(snapshot, output_size) catch |failure| switch (failure) {
                 // Capacity refusal precedes target mutation. The exact
                 // repair lease has aborted and selected output again;
                 // discard optional residency and replay once.
@@ -446,12 +446,11 @@ pub fn CanvasFor(comptime backend: Backend) type {
             };
         }
 
-        fn repairRetainedCut(self: *Self, snapshot: *const Snapshot) !void {
+        fn repairRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent) !void {
             if (comptime cpu) return;
             const state = &self.retention;
             state.drawable = false;
             const size: render.Extent = .{ .width = snapshot.surface.width, .height = snapshot.surface.height };
-            const output_size = self.renderer.extent();
             // A pending worker resize may temporarily exceed the window.
             // Direct replay clips this old cut without creating a new target.
             if (size.width > output_size.width or size.height > output_size.height) {
@@ -1815,7 +1814,7 @@ test "active pane retention follows damage admits one target and returns to repl
         var supplied = cut;
         if (hint.status == .ready) supplied.row_damage = hint.bands;
         try candidate.prepareCut(1, &supplied);
-        try candidate.prepareRetainedCut(&supplied);
+        try candidate.prepareRetainedCut(&supplied, renderer.extent());
         if (step == 0) {
             // One visit short of cold admission still repays a resident target.
             const full = RepairWork.fullReplay(snap);
@@ -1901,7 +1900,7 @@ test "active pane retention follows damage admits one target and returns to repl
         defer owner.release();
         const snap = &cut;
         try small.prepareCut(2, snap);
-        try small.prepareRetainedCut(snap);
+        try small.prepareRetainedCut(snap, small_renderer.extent());
         try std.testing.expectEqual(small_output, small_renderer.currentTarget());
         try std.testing.expectEqual(@as(u32, 1), small_renderer.info().target_count);
         try std.testing.expect(!small.retention.drawable and small.retention.target == null);

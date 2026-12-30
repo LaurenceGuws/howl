@@ -7,8 +7,8 @@ const unicode_build = @import("wattle_unicode");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const renderer_selection = b.option(enum { cpu, compute }, "renderer", "Select CPU or Vulkan compute rendering") orelse .cpu;
-    const gpu_window = renderer_selection == .compute;
+    const renderer_selection = b.option(enum { cpu, compute, compute_direct }, "renderer", "Select CPU, Vulkan compute copy or direct compute export") orelse .cpu;
+    const gpu_window = renderer_selection != .cpu;
     const gpu_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real Vulkan compute pane proof") orelse false;
     const bundled = b.option(bool, "text-bundled", "Build private FreeType and HarfBuzz through Wattle Text") orelse false;
     const headers = b.addWriteFiles();

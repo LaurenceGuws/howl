@@ -4,7 +4,7 @@ const vt_build = @import("howl_vt");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
-    const app_renderer = b.option(enum { cpu, compute }, "app-renderer", "Select CPU or Vulkan compute rendering") orelse .cpu;
+    const app_renderer = b.option(enum { cpu, compute, compute_direct }, "app-renderer", "Select CPU, Vulkan compute copy or direct compute export") orelse .cpu;
     const gpu_pane_proof = b.option(bool, "app-gpu-pane-proof", "Execute the opt-in real Vulkan compute pane proof") orelse false;
     const target = b.standardTargetOptions(.{});
     const check = b.step("check", "Compile every maintained Zig package and audit the workspace");

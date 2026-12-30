@@ -353,6 +353,13 @@ zig build install -Dapp-renderer=compute -Doptimize=ReleaseFast
 ```
 
 Inside howl-app the option is `-Drenderer=compute`. CPU is the default.
+With the local Wattle checkout, try `-Dapp-renderer=compute_direct`
+(`-Drenderer=compute_direct` here) to write the final scene directly
+into the acquired XRGB DMA-BUF. This experimental build requires a
+compatible storage modifier and fails explicitly if none is available.
+It keeps a 1×1 internal target and reserves tile workspace up to 4096×4096.
+The pinned release distribution predates compute export.
+
 Compute uses Wattle Render to record Vulkan frames and Wattle Window
 to present them as DMA-BUFs. The renderer is fixed for the process lifetime. Terminal content,
 chrome, rounded controls, icons and the path-backed UI painter share

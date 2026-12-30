@@ -9,7 +9,7 @@ const options = @import("app_options");
 const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
-const compute = backend == .compute;
+const compute = backend != .cpu;
 const FramePool = if (compute) @import("frame_pool.zig") else void;
 const release_poll_capacity = if (compute) FramePool.capacity else 0;
 const graphics = canvas.drawingModule(backend);
@@ -2166,7 +2166,8 @@ const Presentation = struct {
         const device = try surface.display.dmabufNode();
         return .{
             .renderer = try Renderer.init(allocator, .{
-                .extent = size,
+                .extent = if (FramePool.direct) .{ .width = 1, .height = 1 } else size,
+                .reserve_tile_extent = if (FramePool.direct) .{ .width = 4096, .height = 4096 } else null,
                 .max_targets = 2,
                 .sample_targets = true,
                 .max_textures = 510,
@@ -2197,14 +2198,17 @@ const Presentation = struct {
     // A deterministic scene refusal may occur during recording or the
     // final tile/coordinate admission. This scope owns the abort before
     // the caller releases any referenced resources.
-    fn recordScene(self: Presentation, app: *App, staged: bool) !void {
-        const drawing = if (staged) try self.renderer.beginOverlap(null) else try self.renderer.begin(null);
-        // zig-audit: acknowledge catch_unreachable
-        // reason: Exact recording lease until completion.
-        errdefer drawing.abort() catch unreachable;
-        const colors = try app.uiPalette();
-        try app.paintScene(drawing, colors);
-        try drawing.end();
+    fn recordScene(self: *Presentation, app: *App, index: usize, staged: bool) !graphics.ExportWrite {
+        const drawing = try self.frames.begin(index, self.renderer, staged);
+        {
+            // zig-audit: acknowledge catch_unreachable
+            // reason: Exact recording lease until completion.
+            errdefer drawing.abort() catch unreachable;
+            try app.paintScene(drawing, try app.uiPalette());
+            if (FramePool.direct) return try self.frames.submit(index, app.window, self.renderer, drawing);
+            try drawing.end();
+        }
+        return self.frames.submit(index, app.window, self.renderer, {});
     }
 
     const Slot = if (compute) usize else void;
@@ -2216,7 +2220,7 @@ const Presentation = struct {
 
         const size = try extent(app.window);
         const slot = try self.frames.acquire(app.window, self.renderer, size) orelse return .blocked;
-        if (!std.meta.eql(self.renderer.extent(), size)) {
+        if (!FramePool.direct and !std.meta.eql(self.renderer.extent(), size)) {
             try app.retainOnly(null);
             try self.renderer.resizeWithExecution(size);
         } else {
@@ -2232,10 +2236,10 @@ const Presentation = struct {
         }
         const retained_pane = app.retentionPane();
         try app.retainOnly(retained_pane);
-        if (retained_pane) |pane| try pane.canvas.prepareRetention();
+        if (retained_pane) |pane| try pane.canvas.prepareRetention(self.frames.sizeOf(frame_slot));
         const staged = if (retained_pane) |pane| pane.canvas.stagesBackground() else false;
-        self.recordScene(app, staged) catch |failure| switch (failure) {
-            error.CommandBudget, error.MappingBudget => {
+        const write = self.recordScene(app, frame_slot, staged) catch |failure| switch (failure) {
+            error.CommandBudget, error.MappingBudget => retry: {
                 // All scene commands are refused together. Do not guess
                 // which pane alone exceeded the shared capacity. Retire
                 // exact cuts (and their hit/IME authority), not workers.
@@ -2249,11 +2253,11 @@ const Presentation = struct {
                 };
                 // A single bounded diagnostic attempt uses the same UI
                 // and banner policy. No partial scene or silent fallback.
-                try self.recordScene(app, false);
+                break :retry try self.recordScene(app, frame_slot, false);
             },
             else => return failure,
         };
-        try self.frames.present(frame_slot, app.window, self.renderer);
+        try self.frames.present(frame_slot, app.window, self.renderer, write);
         app.presented();
     }
 };
