@@ -20,6 +20,32 @@ const Slot = struct {
 pub const capacity = 4;
 slots: [capacity]?Slot = @splat(null),
 
+// VGEM exposes a DRM render node for buffer sharing, not a GPU.
+// Unknown devices (including inaccessible sysfs) must still count.
+fn isVgem(io: std.Io, name: []const u8) !bool {
+    var path: [linux.NAME_MAX + 32]u8 = undefined;
+    const device = try std.fmt.bufPrint(&path, "/sys/class/drm/{s}/device", .{name});
+    var resolved: [linux.PATH_MAX]u8 = undefined;
+    const len = std.Io.Dir.cwd().realPathFile(io, device, &resolved) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => return false,
+        else => return err,
+    };
+    return vgemDevice(resolved[0..len]);
+}
+
+fn vgemDevice(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/sys/devices/faux/vgem") or
+        std.mem.eql(u8, path, "/sys/devices/platform/vgem");
+}
+
+test "only VGEM is excluded from automatic render selection" {
+    try std.testing.expect(vgemDevice("/sys/devices/faux/vgem"));
+    try std.testing.expect(vgemDevice("/sys/devices/platform/vgem"));
+    try std.testing.expect(!vgemDevice("/sys/devices/platform/gpu"));
+    try std.testing.expect(!vgemDevice("/sys/devices/pci0000:00/0000:01:00.0"));
+    try std.testing.expect(!vgemDevice("/sys/devices/faux/vgem-other"));
+}
+
 /// Select the sole local DRM renderer, or use an explicit node on a
 /// multi-GPU host. Wattle still validates device identity against compositor feedback.
 pub fn renderNode(io: std.Io, arena: std.mem.Allocator, override: ?[]const u8) ![:0]const u8 {
@@ -37,6 +63,7 @@ pub fn renderNode(io: std.Io, arena: std.mem.Allocator, override: ?[]const u8) !
         if (entry.kind != .character_device or !std.mem.startsWith(u8, entry.name, prefix)) continue;
         const suffix = entry.name[prefix.len..];
         if (suffix.len == 0 or std.mem.indexOfNone(u8, suffix, "0123456789") != null) continue;
+        if (try isVgem(io, entry.name)) continue;
         if (selected != null) return error.ExplicitRenderNodeRequired;
         selected = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, entry.name }, 0);
     }

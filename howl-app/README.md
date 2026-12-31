@@ -386,9 +386,10 @@ Wattle imports the Vulkan exports and publishes an explicit acquire point
 with each frame. A buffer cannot be reused until the compositor releases
 that exact write. The compositor must expose DMA-BUF feedback and DRM
 syncobj; the selected device must support timeline sync-file import/export.
-A sole local render node is selected automatically. With several devices,
-set `HOWL_RENDER_NODE` to an absolute render-node path; it must match
-compositor feedback. Deterministic pane preparation refusals stay pane-local.
+Automatic selection ignores Linux VGEM buffer-sharing nodes. If multiple
+render nodes remain, set `HOWL_RENDER_NODE` to the matching device's
+`/dev/dri/renderD…` path, not a `by-path` alias. Wattle validates the
+selected device against compositor feedback. Deterministic pane preparation refusals stay pane-local.
 The copy path reserves two target descriptors and 510 ordinary textures.
 Direct compute reserves nine targets (one internal and one per window),
 503 ordinary textures and up to 32 exported images (four per window).
