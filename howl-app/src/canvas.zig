@@ -186,6 +186,7 @@ pub fn drawingModule(comptime backend: Backend) type {
     return switch (backend) {
         .cpu => render,
         .compute, .compute_direct => @import("wattle_render_vulkan_frame"),
+        .gles => @import("wattle_render_gles"),
     };
 }
 
@@ -199,6 +200,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
     const Owner = api.Renderer;
     const DrawingCanvas = api.Canvas;
     const cpu = backend == .cpu;
+    const gles = backend == .gles;
     return struct {
         const Self = @This();
         const TargetId = if (cpu) void else api.TargetId;
@@ -386,19 +388,19 @@ pub fn CanvasFor(comptime backend: Backend) type {
             // zig-audit: acknowledge discard
             // reason: The returned bool is useful for hidden-pane scans only.
             _ = try self.releaseResidency();
-            try self.renderer.flushUploads();
+            if (comptime !gles) try self.renderer.flushUploads();
             self.invalidateContent();
         }
 
         /// The host admits retention only for its chosen visible pane.
         /// All other panes keep the ordinary checked direct replay.
-        pub fn prepareRetention(self: *Self, output_size: render.Extent) !void {
+        pub fn prepareRetention(self: *Self, output_size: render.Extent, modifier: if (gles) u64 else void) !void {
             if (comptime !cpu) {
                 const lease = if (self.lease) |*value| value else {
                     try self.releaseRetention();
                     return;
                 };
-                try self.prepareRetainedCut(&lease.snapshot, output_size);
+                try self.prepareRetainedCut(&lease.snapshot, output_size, modifier);
                 try self.prepareGrid(&lease.snapshot);
             }
         }
@@ -412,8 +414,8 @@ pub fn CanvasFor(comptime backend: Backend) type {
             self.grid = null;
         }
 
-        /// Cold creation outside a frame uploads once. Later cuts stage
-        /// all pixels, including after an aborted recording.
+        /// Cold creation uploads once. Later cuts refresh the complete
+        /// lattice before or during the next frame, according to execution.
         fn prepareGrid(self: *Self, snapshot: *const Snapshot) !void {
             const size: commands.Size = .{ .width = snapshot.cols, .height = snapshot.rows };
             if (self.grid) |grid| {
@@ -422,14 +424,18 @@ pub fn CanvasFor(comptime backend: Backend) type {
             if (self.retention.drawable or !denseBackground(snapshot, self.grid != null)) return self.releaseGrid();
             if (self.grid) |*grid| {
                 if (!packBackground(snapshot, grid.pixels)) return self.releaseGrid();
-                grid.refresh = true;
+                if (comptime gles) {
+                    try self.renderer.updateTexture(grid.texture, .{ .x = 0, .y = 0 }, try grid.view());
+                } else {
+                    grid.refresh = true;
+                }
                 return;
             }
             const pixels = self.allocator.alloc(Texel, @as(usize, size.width) * size.height) catch return;
             defer if (self.grid == null) self.allocator.free(pixels);
             if (!packBackground(snapshot, pixels)) return;
             const view = try pixelView(std.mem.sliceAsBytes(pixels), size, .rgba8);
-            const texture = self.renderer.createTexture(view) catch |failure| switch (failure) {
+            const texture = self.renderer.createTexture(view) catch |failure| switch (@as(@TypeOf(failure) || error{ HostMemoryExhausted, DeviceMemoryExhausted, FormatUnavailable }, failure)) {
                 error.MemoryBudget, error.TextureLimit, error.TextureBudget, error.OutOfMemory, error.HostMemoryExhausted, error.DeviceMemoryExhausted, error.FormatUnavailable => return,
                 else => return failure,
             };
@@ -438,13 +444,13 @@ pub fn CanvasFor(comptime backend: Backend) type {
 
         /// Only the sole direct pane can use Wattle's single staged upload.
         pub fn stagesBackground(self: *const Self) bool {
-            if (comptime cpu) return false;
+            if (comptime cpu or gles) return false;
             return if (self.grid) |grid| grid.refresh else false;
         }
 
-        fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent) !void {
+        fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent, modifier: if (gles) u64 else void) !void {
             if (comptime cpu) return;
-            self.repairRetainedCut(snapshot, output_size) catch |failure| switch (failure) {
+            self.repairRetainedCut(snapshot, output_size, modifier) catch |failure| switch (failure) {
                 // Capacity refusal precedes target mutation. The exact
                 // repair lease has aborted and selected output again;
                 // discard optional residency and replay once.
@@ -456,7 +462,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
             };
         }
 
-        fn repairRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent) !void {
+        fn repairRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent, modifier: if (gles) u64 else void) !void {
             if (comptime cpu) return;
             const state = &self.retention;
             state.drawable = false;
@@ -496,8 +502,9 @@ pub fn CanvasFor(comptime backend: Backend) type {
                     return;
                 }
                 self.releaseGrid();
-                state.target = self.renderer.createTarget(size) catch |failure| switch (failure) {
-                    error.MemoryBudget, error.MappingBudget, error.TargetLimit, error.OutOfMemory, error.DeviceMemoryExhausted, error.HostMemoryExhausted, error.FormatUnavailable => {
+                const allocation = if (gles) self.renderer.createTarget(size, modifier) else self.renderer.createTarget(size);
+                state.target = allocation catch |failure| switch (@as(@TypeOf(failure) || error{ AllocationRefused, HostMemoryExhausted, DeviceMemoryExhausted, FormatUnavailable }, failure)) {
+                    error.MemoryBudget, error.MappingBudget, error.TargetLimit, error.AllocationRefused, error.OutOfMemory, error.DeviceMemoryExhausted, error.HostMemoryExhausted, error.FormatUnavailable => {
                         state.admission = .denied;
                         state.witness = next;
                         return;
@@ -506,9 +513,9 @@ pub fn CanvasFor(comptime backend: Backend) type {
                 };
                 state.witness.invalidate();
             }
-            const window_target = self.renderer.currentTarget();
-            try self.renderer.selectTarget(state.target.?);
-            errdefer self.renderer.selectTarget(window_target) catch |failure| switch (failure) {
+            const window_target = if (gles) {} else self.renderer.currentTarget();
+            if (comptime !gles) try self.renderer.selectTarget(state.target.?);
+            errdefer if (comptime !gles) self.renderer.selectTarget(window_target) catch |failure| switch (failure) {
                 error.GpuBusy, error.BackendFailed => {},
                 else => std.debug.panic("restore window target: {t}", .{failure}),
             };
@@ -517,7 +524,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
             errdefer state.witness.invalidate();
             var repaired = state.witness;
             {
-                const drawing = try self.renderer.begin(null);
+                const drawing = if (gles) try self.renderer.begin(state.target.?, null) else try self.renderer.begin(null);
                 // zig-audit: acknowledge catch_unreachable
                 // reason: This scope owns the exact repair recording until end.
                 errdefer drawing.abort() catch unreachable;
@@ -525,7 +532,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
                 try repaired.repair(snapshot, Repair{ .work = &work, .owner = self, .canvas = try drawing.canvas(), .snapshot = snapshot });
                 try drawing.end();
             }
-            try self.renderer.selectTarget(window_target);
+            if (comptime !gles) try self.renderer.selectTarget(window_target);
             state.witness = repaired;
             state.drawable = true;
         }
@@ -698,7 +705,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
             pub fn drawGrid(self: Sink) !bool {
                 if (comptime cpu) return false;
                 const grid = self.grid orelse return false;
-                if (grid.refresh) try self.canvas.frame.stageTexture(grid.texture, try grid.view());
+                if (comptime !gles) if (grid.refresh) try self.canvas.frame.stageTexture(grid.texture, try grid.view());
                 try self.canvas.drawTexture(grid.texture, .{
                     .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.owner.size.width), .height = @floatFromInt(self.owner.size.height) },
                     .filter = .nearest,
@@ -1535,9 +1542,37 @@ test "Wattle full canonical image inventory retires stale high identities withou
     try std.testing.expectEqual(atlas, pane.atlas[0].?.texture);
 }
 
-test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
-    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = drawingModule(.compute);
+fn glesProofRenderer(max_commands: u32, max_textures: u32) !struct { renderer: *drawingModule(.gles).Renderer, modifier: u64 } {
+    const gpu = drawingModule(.gles);
+    const linux = std.os.linux;
+    const node = std.testing.environ.getPosix("WATTLE_GLES_RENDER_NODE") orelse return error.RenderNodeUnavailable;
+    const read = std.testing.environ.getPosix("WATTLE_GLES_READ") orelse return error.GlesReadRequired;
+    const value = std.testing.environ.getPosix("WATTLE_GLES_MODIFIER") orelse return error.ModifierUnavailable;
+    const modifier = try std.fmt.parseInt(u64, value, 0);
+    const destination_read = std.meta.stringToEnum(gpu.DestinationRead, read) orelse return error.InvalidGlesRead;
+    const opened = linux.openat(linux.AT.FDCWD, node, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.RenderNodeUnavailable;
+    const fd: i32 = @intCast(opened);
+    defer @import("host_wake.zig").close(fd);
+    return .{
+        .modifier = modifier,
+        .renderer = try gpu.Renderer.init(std.testing.allocator, .{
+            .device = .{ .render_fd = fd, .destination_read = destination_read },
+            .max_extent = .{ .width = 4096, .height = 4096 },
+            .max_targets = 2,
+            .max_target_bytes = 128 * 1024 * 1024,
+            .limits = .{ .max_textures = max_textures, .max_texture_bytes = 16 * 1024 * 1024, .max_total_texture_bytes = 64 * 1024 * 1024 },
+            .max_commands = max_commands,
+            .max_coordinates = 2 * 1024 * 1024,
+        }),
+    };
+}
+
+test "opt-in GPU pane replays canonical cuts with exact CPU pixels" {
+    const gles = @import("app_options").gles_proof;
+    if (comptime !@import("app_options").vulkan_proof and !gles) return error.SkipZigTest;
+    const backend: Backend = if (gles) .gles else .compute;
+    const gpu = drawingModule(backend);
     const a = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 15 } });
     defer font.deinit();
@@ -1548,7 +1583,9 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
     try owner.resize(4, 10);
     const cpu_renderer = try testRenderer(a, 32 * 1024 * 1024);
     defer cpu_renderer.deinit();
-    const renderer = try gpu.Renderer.init(a, .{
+    const proof = if (gles) try glesProofRenderer(65536, 512) else {};
+    const modifier = if (gles) proof.modifier else {};
+    const renderer = if (gles) proof.renderer else try gpu.Renderer.init(a, .{
         .extent = .{ .width = 320, .height = 200 },
         .max_commands = 65536,
         .max_textures = 512,
@@ -1560,7 +1597,9 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
         .max_allocation_bytes = 256 * 1024 * 1024,
     });
     defer renderer.deinit() catch |failure| std.debug.panic("GPU proof retirement: {t}", .{failure});
-    const Direct = CanvasFor(.compute);
+    const target = if (gles) try renderer.createTarget(.{ .width = 320, .height = 200 }, modifier) else {};
+    defer if (gles) renderer.destroyTarget(target) catch |failure| std.debug.panic("GPU proof target retirement: {t}", .{failure});
+    const Direct = CanvasFor(backend);
     var cpu = Canvas.init(a, cpu_renderer, 4 * 1024 * 1024);
     defer cpu.deinit();
     var direct = Direct.init(a, renderer, 4 * 1024 * 1024);
@@ -1606,7 +1645,7 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
         cpu.selection_paint.add(0, 0, 1);
         direct.selection_paint = cpu.selection_paint;
         const extent: render.Extent = .{ .width = snap.surface.width + 16, .height = snap.surface.height + 12 };
-        try renderer.resize(extent);
+        if (gles) try renderer.resizeTarget(target, extent) else try renderer.resize(extent);
         const byte_count = @as(usize, extent.width) * extent.height * 4;
         const expected = try a.alloc(u8, byte_count);
         defer a.free(expected);
@@ -1631,14 +1670,14 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
                 try c.clear(surround);
                 try cpu.drawCut(try c.canvas(), rect, snap, mode, 1, null);
                 try c.end();
-                const g = try renderer.begin(null);
+                const g = if (gles) try renderer.begin(target, null) else try renderer.begin(null);
                 // zig-audit: acknowledge catch_unreachable
                 // reason: Exact GPU recording lease until successful end.
                 errdefer g.abort() catch unreachable;
                 try g.clear(surround);
                 try direct.drawCut(try g.canvas(), rect, snap, mode, 1, null);
                 try g.end();
-                try renderer.capture(try render.Target.init(actual, options));
+                if (gles) try renderer.capture(target, try render.Target.init(actual, options)) else try renderer.capture(try render.Target.init(actual, options));
                 try std.testing.expectEqualSlices(u8, expected, actual);
                 checks += 1;
             }
@@ -1672,7 +1711,7 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
             try owner.feed(row_bytes[0..width]);
         }
         try owner.flush();
-        try renderer.resize(extent);
+        if (gles) try renderer.resizeTarget(target, extent) else try renderer.resize(extent);
         const byte_count = @as(usize, extent.width) * extent.height * 4;
         const expected = try a.alloc(u8, byte_count);
         defer a.free(expected);
@@ -1700,19 +1739,21 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
             try cpu.drawCut(try c.canvas(), rect, snap, .shown, 1, null);
             try c.end();
             try direct.prepareCut(4 + lane, snap);
-            const g = try renderer.begin(null);
+            const g = if (gles) try renderer.begin(target, null) else try renderer.begin(null);
             // zig-audit: acknowledge catch_unreachable
             // reason: Exact GPU recording lease.
             errdefer g.abort() catch unreachable;
             try g.clear(black);
             try direct.drawCut(try g.canvas(), rect, snap, .shown, 1, null);
             try g.end();
-            try renderer.capture(try render.Target.init(actual, options));
+            if (gles) try renderer.capture(target, try render.Target.init(actual, options)) else try renderer.capture(try render.Target.init(actual, options));
             try std.testing.expectEqualSlices(u8, expected, actual);
             checks += 1;
         }
         const usage = renderer.info();
-        std.debug.print("GPU_PANE_EXTENT {d}x{d} rows={d} cols={d} text_cols={d} cpu_pane_bytes={d} gpu_target_bytes={d} gpu_transfer_bytes={d} gpu_texture_bytes={d}\n", .{
+        if (gles) {
+            std.debug.print("GLES_PANE_EXTENT {d}x{d} rows={d} cols={d} target_bytes={d} texture_bytes={d}\n", .{ extent.width, extent.height, rows, cols, usage.target_bytes, usage.textures.texture_bytes });
+        } else std.debug.print("GPU_PANE_EXTENT {d}x{d} rows={d} cols={d} text_cols={d} cpu_pane_bytes={d} gpu_target_bytes={d} gpu_transfer_bytes={d} gpu_texture_bytes={d}\n", .{
             extent.width, extent.height, rows, cols, text_width, cpu.pixels.len, usage.image_bytes, usage.transfer_bytes, usage.texture_bytes,
         });
     }
@@ -1726,14 +1767,18 @@ test "opt-in compute pane replays canonical cuts with exact CPU pixels" {
     try direct.prepareCut(3, &bad);
     try std.testing.expectEqual(@as(usize, 0), direct.pixels.len);
     const info = renderer.info();
-    std.debug.print("GPU_PANE checks={d} device={s} textures={d} target_bytes={d} transfer_bytes={d} texture_bytes={d} cpu_pane_bytes={d}\n", .{
+    if (gles) {
+        std.debug.print("GLES_PANE checks={d} target_bytes={d} texture_bytes={d}\n", .{ checks, info.target_bytes, info.textures.texture_bytes });
+    } else std.debug.print("GPU_PANE checks={d} device={s} textures={d} target_bytes={d} transfer_bytes={d} texture_bytes={d} cpu_pane_bytes={d}\n", .{
         checks, std.mem.sliceTo(&info.name, 0), info.texture_count, info.image_bytes, info.transfer_bytes, info.texture_bytes, direct.pixels.len,
     });
 }
 
 test "active pane retention follows damage admits one target and returns to replay" {
-    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = drawingModule(.compute);
+    const gles = @import("app_options").gles_proof;
+    if (comptime !@import("app_options").vulkan_proof and !gles) return error.SkipZigTest;
+    const backend: Backend = if (gles) .gles else .compute;
+    const gpu = drawingModule(backend);
     const a = std.testing.allocator;
     const font = try @import("wattle_text").FontSet.init(a, .{ .primary = @import("test_fonts").primary_font, .size = .{ .pixels = 10 } });
     defer font.deinit();
@@ -1743,7 +1788,9 @@ test "active pane retention follows damage admits one target and returns to repl
     defer if (owner.leased) owner.release();
     try owner.resize(24, 80);
     const extent: render.Extent = .{ .width = 1000, .height = 650 };
-    const renderer = try gpu.Renderer.init(a, .{
+    const proof = if (gles) try glesProofRenderer(65536, 512) else {};
+    const modifier = if (gles) proof.modifier else {};
+    const renderer = if (gles) proof.renderer else try gpu.Renderer.init(a, .{
         .extent = extent,
         .max_targets = 2,
         .sample_targets = true,
@@ -1757,8 +1804,9 @@ test "active pane retention follows damage admits one target and returns to repl
         .rounded_geometry = true,
     });
     defer renderer.deinit() catch |failure| std.debug.panic("adaptive proof retirement: {t}", .{failure});
-    const window_target = renderer.currentTarget();
-    const Direct = CanvasFor(.compute);
+    const window_target = if (gles) try renderer.createTarget(extent, modifier) else renderer.currentTarget();
+    defer if (gles) renderer.destroyTarget(window_target) catch |failure| std.debug.panic("retained proof target retirement: {t}", .{failure});
+    const Direct = CanvasFor(backend);
     var candidate = Direct.init(a, renderer, 64 * 1024 * 1024);
     defer candidate.deinit();
     const reference_renderer = try testRenderer(a, 64 * 1024 * 1024);
@@ -1796,7 +1844,7 @@ test "active pane retention follows damage admits one target and returns to repl
         } else {
             try owner.feed(try std.fmt.bufPrint(&escaped, "\x1b[{d};1H{s}", .{ step + 1, if (step % 2 == 0) "UPDATED" else "changed" }));
         }
-        if (step == 6) blocker = try renderer.createTarget(.{ .width = 1, .height = 1 });
+        if (step == 6) blocker = if (gles) try renderer.createTarget(.{ .width = 1, .height = 1 }, modifier) else try renderer.createTarget(.{ .width = 1, .height = 1 });
         if (step == 9) {
             try renderer.destroyTarget(blocker.?);
             blocker = null;
@@ -1821,7 +1869,7 @@ test "active pane retention follows damage admits one target and returns to repl
         var supplied = cut;
         if (hint.status == .ready) supplied.row_damage = hint.bands;
         try candidate.prepareCut(1, &supplied);
-        try candidate.prepareRetainedCut(&supplied, renderer.extent());
+        try candidate.prepareRetainedCut(&supplied, extent, modifier);
         if (step == 0) {
             // One visit short of cold admission still repays a resident target.
             const full = RepairWork.fullReplay(snap);
@@ -1831,7 +1879,7 @@ test "active pane retention follows damage admits one target and returns to repl
             try std.testing.expectEqual(.favorable, work.assess(true));
         }
         try reference.prepareCut(1, snap);
-        try std.testing.expectEqual(window_target, renderer.currentTarget());
+        if (!gles) try std.testing.expectEqual(window_target, renderer.currentTarget());
         // At least two favorable cuts are required for cold admission.
         if (step == 0 or step == 1 or step == 5 or step == 6 or step == 7 or step == 8 or step == 9 or step == 10 or step == 11 or step == 12) {
             try std.testing.expect(candidate.retention.target == null);
@@ -1844,7 +1892,7 @@ test "active pane retention follows damage admits one target and returns to repl
             // Replay this same held cut against the CPU oracle after eviction.
             try std.testing.expect(try candidate.evictOptional());
             try std.testing.expect(!try candidate.evictOptional());
-            try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
+            try std.testing.expectEqual(@as(u32, 1), if (gles) renderer.info().targets else renderer.info().target_count);
             try std.testing.expectEqual(.denied, candidate.retention.admission);
         }
         candidate.selection_paint = .{ .rows = snap.rows };
@@ -1859,30 +1907,31 @@ test "active pane retention follows damage admits one target and returns to repl
         try cpu_frame.clear(surround);
         try reference.drawCut(try cpu_frame.canvas(), pane, snap, mode, 1, null);
         try cpu_frame.end();
-        const gpu_frame = try renderer.begin(null);
+        const gpu_frame = if (gles) try renderer.begin(window_target, null) else try renderer.begin(null);
         // zig-audit: acknowledge catch_unreachable
         // reason: Exact recording is owned until successful end.
         errdefer gpu_frame.abort() catch unreachable;
         try gpu_frame.clear(surround);
         try candidate.drawCut(try gpu_frame.canvas(), pane, snap, mode, 1, null);
         try gpu_frame.end();
-        try renderer.capture(try render.Target.init(actual, opts));
+        if (gles) try renderer.capture(window_target, try render.Target.init(actual, opts)) else try renderer.capture(try render.Target.init(actual, opts));
         try std.testing.expectEqualSlices(u8, expected, actual);
         try std.testing.expectEqual(@as(usize, 0), candidate.pixels.len);
         checks += 1;
     }
     owner.release();
     try candidate.releaseRetention();
-    try std.testing.expectEqual(@as(u32, 1), renderer.info().target_count);
-    try renderer.resizeWithExecution(.{ .width = 1920, .height = 1080 });
-    try std.testing.expectEqual(window_target, renderer.currentTarget());
-    try renderer.resizeWithExecution(extent);
-    std.debug.print("ADAPTIVE_PANE checks={d} targets={d} cpu_pane_bytes={d}\n", .{ checks, renderer.info().target_count, candidate.pixels.len });
+    try std.testing.expectEqual(@as(u32, 1), if (gles) renderer.info().targets else renderer.info().target_count);
+    if (gles) try renderer.resizeTarget(window_target, .{ .width = 1920, .height = 1080 }) else try renderer.resizeWithExecution(.{ .width = 1920, .height = 1080 });
+    if (!gles) try std.testing.expectEqual(window_target, renderer.currentTarget());
+    if (gles) try renderer.resizeTarget(window_target, extent) else try renderer.resizeWithExecution(extent);
+    std.debug.print("ADAPTIVE_PANE checks={d} targets={d} cpu_pane_bytes={d}\n", .{ checks, if (gles) renderer.info().targets else renderer.info().target_count, candidate.pixels.len });
 
     // A favorable cut can still be too expensive to seed the optional
     // full target. Qualify real command admission with a small limit,
     // then replay a clipped portion of the exact same accepted cut.
-    const small_renderer = try gpu.Renderer.init(a, .{
+    const small_proof = if (gles) try glesProofRenderer(64, 512) else {};
+    const small_renderer = if (gles) small_proof.renderer else try gpu.Renderer.init(a, .{
         .extent = extent,
         .max_targets = 2,
         .sample_targets = true,
@@ -1896,7 +1945,8 @@ test "active pane retention follows damage admits one target and returns to repl
         .rounded_geometry = true,
     });
     defer small_renderer.deinit() catch |failure| std.debug.panic("capacity proof retirement: {t}", .{failure});
-    const small_output = small_renderer.currentTarget();
+    const small_output = if (gles) try small_renderer.createTarget(extent, small_proof.modifier) else small_renderer.currentTarget();
+    defer if (gles) small_renderer.destroyTarget(small_output) catch |failure| std.debug.panic("capacity proof target retirement: {t}", .{failure});
     var small = Direct.init(a, small_renderer, 64 * 1024 * 1024);
     defer small.deinit();
     for (0..4) |step| {
@@ -1914,9 +1964,9 @@ test "active pane retention follows damage admits one target and returns to repl
         defer owner.release();
         const snap = &cut;
         try small.prepareCut(2, snap);
-        try small.prepareRetainedCut(snap, small_renderer.extent());
-        try std.testing.expectEqual(small_output, small_renderer.currentTarget());
-        try std.testing.expectEqual(@as(u32, 1), small_renderer.info().target_count);
+        try small.prepareRetainedCut(snap, extent, if (gles) small_proof.modifier else {});
+        if (!gles) try std.testing.expectEqual(small_output, small_renderer.currentTarget());
+        try std.testing.expectEqual(@as(u32, 1), if (gles) small_renderer.info().targets else small_renderer.info().target_count);
         try std.testing.expect(!small.retention.drawable and small.retention.target == null);
         try std.testing.expectEqual(step >= 2, small.retention.admission == .denied);
         if (step == 1) try std.testing.expectEqual(.favorable, small.retention.admission);
@@ -1930,21 +1980,21 @@ test "active pane retention follows damage admits one target and returns to repl
         try c.clear(surround);
         try reference.drawCut(try c.canvas(), pane, snap, .hidden, 1, null);
         try c.end();
-        const g = try small_renderer.begin(null);
+        const g = if (gles) try small_renderer.begin(small_output, null) else try small_renderer.begin(null);
         // zig-audit: acknowledge catch_unreachable
         // reason: Exact comparison recording.
         errdefer g.abort() catch unreachable;
         try g.clear(surround);
         try small.drawCut(try g.canvas(), pane, snap, .hidden, 1, null);
         try g.end();
-        try small_renderer.capture(try render.Target.init(actual, opts));
+        if (gles) try small_renderer.capture(small_output, try render.Target.init(actual, opts)) else try small_renderer.capture(try render.Target.init(actual, opts));
         try std.testing.expectEqualSlices(u8, expected, actual);
     }
-    std.debug.print("ADAPTIVE_CAPACITY checks=4 denied=true output_restored=true targets={d}\n", .{small_renderer.info().target_count});
+    std.debug.print("ADAPTIVE_CAPACITY checks=4 denied=true output_restored=true targets={d}\n", .{if (gles) small_renderer.info().targets else small_renderer.info().target_count});
 }
 
 test "GPU visible pane retires refused residency and recovers the same worker" {
-    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
+    if (comptime !@import("app_options").vulkan_proof) return error.SkipZigTest;
     const gpu = drawingModule(.compute);
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
@@ -2344,11 +2394,14 @@ test "grid admission uses separate creation and reuse densities" {
 }
 
 test "dense background grid survives aborted refresh, clipped layers and canonical texture pressure" {
-    if (comptime !@import("app_options").gpu_proof) return error.SkipZigTest;
-    const gpu = drawingModule(.compute);
+    const gles = @import("app_options").gles_proof;
+    if (comptime !@import("app_options").vulkan_proof and !gles) return error.SkipZigTest;
+    const backend: Backend = if (gles) .gles else .compute;
+    const gpu = drawingModule(backend);
     const a = std.testing.allocator;
     const extent: render.Extent = .{ .width = 198, .height = 200 };
-    const renderer = try gpu.Renderer.init(a, .{
+    const proof = if (gles) try glesProofRenderer(8192, 3) else {};
+    const renderer = if (gles) proof.renderer else try gpu.Renderer.init(a, .{
         .extent = extent,
         .max_commands = 8192,
         .max_textures = 3,
@@ -2361,11 +2414,13 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
         .rounded_geometry = true,
     });
     defer renderer.deinit() catch |failure| std.debug.panic("grid retirement: {t}", .{failure});
+    const target = if (gles) try renderer.createTarget(extent, proof.modifier) else {};
+    defer if (gles) renderer.destroyTarget(target) catch |failure| std.debug.panic("grid proof target retirement: {t}", .{failure});
     const cpu_renderer = try testRenderer(a, 1024 * 1024);
     defer cpu_renderer.deinit();
     var reference = Canvas.init(a, cpu_renderer, 1024 * 1024);
     defer reference.deinit();
-    var candidate = CanvasFor(.compute).init(a, renderer, 1024 * 1024);
+    var candidate = CanvasFor(backend).init(a, renderer, 1024 * 1024);
     defer candidate.deinit();
     const bytes = extent.width * extent.height * 4;
     const expected = try a.alloc(u8, bytes);
@@ -2388,7 +2443,7 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
     for (snap.backgrounds[0..snap.rows]) |*r| r.* = &row;
     const pane: render.Rect = .{ .x = -3, .y = 5, .width = 192, .height = 192 };
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var starved = CanvasFor(.compute).init(failing.allocator(), renderer, 1024 * 1024);
+    var starved = CanvasFor(backend).init(failing.allocator(), renderer, 1024 * 1024);
     defer starved.deinit();
     try starved.prepareGrid(&snap);
     try std.testing.expect(failing.has_induced_failure and starved.grid == null);
@@ -2423,15 +2478,15 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
         try candidate.prepareCut(1, &snap);
         try candidate.prepareGrid(&snap);
         try std.testing.expectEqual(step != 3 and step != 7, candidate.grid != null);
-        try std.testing.expectEqual(step == 1 or step == 2 or step == 6, candidate.stagesBackground());
+        try std.testing.expectEqual(!gles and (step == 1 or step == 2 or step == 6), candidate.stagesBackground());
         if (step == 6) {
             const before = renderer.usage().textures;
             try std.testing.expect(try candidate.evictOptional());
             try std.testing.expect(!try candidate.evictOptional());
-            try renderer.flushUploads();
+            if (!gles) try renderer.flushUploads();
             try std.testing.expectEqual(before - 1, renderer.usage().textures);
         }
-        const drawing = if (candidate.stagesBackground()) try renderer.beginOverlap(null) else try renderer.begin(null);
+        const drawing = if (gles) try renderer.begin(target, null) else if (candidate.stagesBackground()) try renderer.beginOverlap(null) else try renderer.begin(null);
         {
             // zig-audit: acknowledge catch_unreachable
             // reason: Exact GPU lease until abort or completion.
@@ -2453,10 +2508,10 @@ test "dense background grid survives aborted refresh, clipped layers and canonic
             try reference.drawCut(try cpu_frame.canvas(), pane, &snap, .hidden, 1, null);
             try cpu_frame.end();
         }
-        try renderer.capture(try render.Target.init(actual, opts));
+        if (gles) try renderer.capture(target, try render.Target.init(actual, opts)) else try renderer.capture(try render.Target.init(actual, opts));
         try std.testing.expectEqualSlices(u8, expected, actual);
     }
     try std.testing.expect(try candidate.releaseResidency());
-    try renderer.flushUploads();
+    if (!gles) try renderer.flushUploads();
     try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
 }

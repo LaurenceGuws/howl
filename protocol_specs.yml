@@ -36507,7 +36507,7 @@ reconciliation:
     - file: howl-app/src/canvas.zig
       test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
     - file: howl-app/src/canvas.zig
-      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+      test: "opt-in GPU pane replays canonical cuts with exact CPU pixels"
     verified_subset: >-
       The indexed ECMA-48 SGR parameter 21 choice and preserved xterm ctlseqs
       snapshot (SHA-256 8c62d6c9f72af9f53c4744526132fee39630f465fd8d431766929faf1454e47f,
@@ -38796,7 +38796,7 @@ reconciliation:
     - file: howl-app/src/canvas.zig
       test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
     - file: howl-app/src/canvas.zig
-      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+      test: "opt-in GPU pane replays canonical cuts with exact CPU pixels"
     verified_subset: >-
       The original coordinate-only defect remains repaired; historical red evidence
       and Captain's accepted decision are retained below. Pinned Kitty
@@ -42179,7 +42179,7 @@ reconciliation:
     - file: howl-app/src/canvas.zig
       test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
     - file: howl-app/src/canvas.zig
-      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+      test: "opt-in GPU pane replays canonical cuts with exact CPU pixels"
     verified_subset: >-
       Retain the selected ECMA RIS history and graphics retirement contract and the
       recorded xterm, Foot, Kitty and Ghostty reference distinctions. Pinned xterm
@@ -42306,7 +42306,7 @@ reconciliation:
     - file: howl-app/src/canvas.zig
       test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
     - file: howl-app/src/canvas.zig
-      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+      test: "opt-in GPU pane replays canonical cuts with exact CPU pixels"
     verified_subset: >-
       Pinned Kitty a79f376b85fd95e3dfd0589877123996bacd4184 graphics-protocol.rst
       1320-1337, screen.c 3188-3251, graphics.c 2535-2589 and 2626-2645 establish
@@ -42453,7 +42453,7 @@ reconciliation:
       test: "Wattle retained content repairs match full repaint for actual VT cuts and selection cursor overlays"
       relation: protocol-family
     - file: howl-app/src/canvas.zig
-      test: "opt-in compute pane replays canonical cuts with exact CPU pixels"
+      test: "opt-in GPU pane replays canonical cuts with exact CPU pixels"
       relation: protocol-family
     verified_subset: >-
       Preserve the prior wave01-15 per-clause evidence. Additional bounded

@@ -1,18 +1,21 @@
-//! Owns the window’s bounded pool of Vulkan images and Wattle buffer imports.
+//! Owns the window’s bounded pool of GPU images and Wattle buffer imports.
 //! A slot is reusable only after the compositor releases its exact write.
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("wattle_window");
 const W = api.Window;
-const gpu = @import("wattle_render_vulkan_frame");
+const backend = @import("app_options").renderer;
+const gles = backend == .gles;
+const gpu = @import("canvas.zig").drawingModule(backend);
+const ImageId = if (gles) gpu.TargetId else gpu.ExportId;
 const render = @import("wattle_render");
 const Self = @This();
 /// Direct storage writes and transfer copies have different modifier requirements.
-pub const direct = @import("app_options").renderer == .compute_direct;
+pub const direct = gles or backend == .compute_direct;
 
 const Slot = struct {
     size: render.Extent,
-    image: gpu.ExportId,
+    image: ImageId,
     buffer: W.DmaBufId,
 };
 
@@ -76,7 +79,7 @@ fn close(fd: i32) void {
     if (fd >= 0) _ = linux.close(fd);
 }
 
-fn source(image: gpu.ExportId) W.DmaBufSource {
+fn source(image: ImageId) W.DmaBufSource {
     return .{ .owner_identity = image.owner_identity, .slot = image.slot, .generation = image.generation };
 }
 
@@ -86,7 +89,7 @@ fn release(value: ?W.DmaBufRelease) ?gpu.ExportRelease {
     return .{ .fd = r.fd, .write = .{ .image = .{ .owner_identity = id.owner_identity, .slot = id.slot, .generation = id.generation }, .serial = r.write.serial } };
 }
 
-/// The selected Vulkan device must match both compositor feedback sets.
+/// The selected GPU device must match both compositor feedback sets.
 pub fn offer(surface: *W.Surface, renderer: *gpu.Renderer) !W.DmaBufOffer {
     const id = try renderer.dmabufDevice();
     return surface.dmabufOffer(.{ .render = id.render, .primary = id.primary });
@@ -95,13 +98,16 @@ pub fn offer(surface: *W.Surface, renderer: *gpu.Renderer) !W.DmaBufOffer {
 fn import(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, size: render.Extent, offered: W.DmaBufOffer) !void {
     var mods: [256]u64 = undefined;
     const candidates = try surface.dmabufModifiers(offered, &mods);
-    const supports = if (direct) gpu.Renderer.supportsRenderExport else gpu.Renderer.supportsExport;
-    const create = if (direct) gpu.Renderer.createRenderExport else gpu.Renderer.createExport;
+    const supports = if (gles) gpu.Renderer.supportsTargetModifier else if (direct) gpu.Renderer.supportsRenderExport else gpu.Renderer.supportsExport;
+    const create = if (gles) gpu.Renderer.createTarget else if (direct) gpu.Renderer.createRenderExport else gpu.Renderer.createExport;
     const chosen = for (candidates) |modifier| {
         if (try supports(renderer, size, modifier)) break modifier;
     } else return error.ModifierUnavailable;
     const image = try create(renderer, size, chosen);
-    errdefer renderer.destroyExport(image, null) catch |err| std.debug.panic("unused export retirement: {t}", .{err});
+    errdefer {
+        const retirement = if (gles) renderer.destroyTarget(image) else renderer.destroyExport(image, null);
+        retirement catch |err| std.debug.panic("unused export retirement: {t}", .{err});
+    }
     const memory = try renderer.exportMemory(image);
     defer close(memory.fd);
     const buffer = try surface.importDmaBuf(offered, .{
@@ -116,12 +122,26 @@ fn import(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Rendere
     self.slots[index] = .{ .size = size, .image = image, .buffer = buffer };
 }
 
+// The synchronous lane must reclaim its target before any recording.
+fn reclaim(slot: Slot, surface: *W.Surface, renderer: *gpu.Renderer, deadline: u64) !void {
+    if (!(try renderer.targetInfo(slot.image)).published) return;
+    const receipt = (try surface.dmabufRelease(slot.buffer, deadline)) orelse return error.ExportReleaseRequired;
+    defer close(receipt.fd);
+    try renderer.release(release(receipt).?);
+}
+
 fn retire(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, deadline: u64) !void {
     const slot = self.slots[index].?;
-    const receipt = try surface.dmabufRelease(slot.buffer, deadline);
-    defer if (receipt) |r| close(r.fd);
-    try surface.destroyDmaBuf(slot.buffer);
-    try renderer.destroyExport(slot.image, release(receipt));
+    if (gles) {
+        try reclaim(slot, surface, renderer, deadline);
+        try surface.destroyDmaBuf(slot.buffer);
+        try renderer.destroyTarget(slot.image);
+    } else {
+        const receipt = try surface.dmabufRelease(slot.buffer, deadline);
+        defer if (receipt) |r| close(r.fd);
+        try surface.destroyDmaBuf(slot.buffer);
+        try renderer.destroyExport(slot.image, release(receipt));
+    }
     self.slots[index] = null;
 }
 
@@ -145,6 +165,7 @@ pub fn acquire(self: *Self, surface: *W.Surface, renderer: *gpu.Renderer, size: 
             }
             if (!try surface.dmabufReleaseReady(slot.buffer)) continue;
             if (matching) {
+                if (gles) try reclaim(slot, surface, renderer, try api.wait.nowNs());
                 ready = i;
                 continue;
             }
@@ -183,8 +204,14 @@ pub fn sizeOf(self: *const Self, index: usize) render.Extent {
     return self.slots[index].?.size;
 }
 
+/// Modifier actually admitted for this imported target.
+pub fn modifierOf(self: *const Self, index: usize, renderer: *gpu.Renderer) !u64 {
+    return (try renderer.targetInfo(self.slots[index].?.image)).modifier;
+}
+
 /// Record into the exact acquired export or into the retained copy source.
 pub fn begin(self: *const Self, index: usize, renderer: *gpu.Renderer, staged: bool) !gpu.Frame {
+    if (gles) return renderer.begin(self.slots[index].?.image, null);
     if (direct) return renderer.beginExport(self.slots[index].?.image, null);
     return if (staged) renderer.beginOverlap(null) else renderer.begin(null);
 }
@@ -192,6 +219,10 @@ pub fn begin(self: *const Self, index: usize, renderer: *gpu.Renderer, staged: b
 /// Reuse requires a release for this exact buffer's last published write.
 pub fn submit(self: *const Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, drawing: if (direct) gpu.Frame else void) !gpu.ExportWrite {
     const slot = self.slots[index].?;
+    if (gles) {
+        try drawing.end();
+        return renderer.completedWrite(slot.image);
+    }
     const receipt = try surface.dmabufRelease(slot.buffer, try api.wait.nowNs());
     defer if (receipt) |r| close(r.fd);
     if (direct) return drawing.submitExport(slot.image, release(receipt));
@@ -202,7 +233,7 @@ pub fn submit(self: *const Self, index: usize, surface: *W.Surface, renderer: *g
 pub fn present(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, write: gpu.ExportWrite) !void {
     const slot = self.slots[index].?;
     var published = false;
-    errdefer if (!published) renderer.cancelExport(write) catch |err| std.debug.panic("unpublished export retirement: {t}", .{err});
+    errdefer if (!gles and !published) renderer.cancelExport(write) catch |err| std.debug.panic("unpublished export retirement: {t}", .{err});
     const offered = try offer(surface, renderer);
     const completion = try renderer.exportCompletion(write);
     defer close(completion);
@@ -212,7 +243,7 @@ pub fn present(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Re
     switch (try surface.display.flushSome()) {
         .idle, .transferred, .blocked, .interrupted => {},
     }
-    try renderer.finishExport(write);
+    if (!gles) try renderer.finishExport(write);
 }
 
 /// No export is freed until its exact committed writer has been released.

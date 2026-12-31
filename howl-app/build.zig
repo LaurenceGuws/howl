@@ -7,14 +7,17 @@ const unicode_build = @import("wattle_unicode");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const renderer_selection = b.option(enum { cpu, compute, compute_direct }, "renderer", "Select CPU, Vulkan compute copy or direct compute export") orelse .cpu;
+    const renderer_selection = b.option(enum { cpu, compute, compute_direct, gles }, "renderer", "Select CPU, Vulkan compute copy, direct compute export or GLES") orelse .cpu;
     const gpu_window = renderer_selection != .cpu;
-    const gpu_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real Vulkan compute pane proof") orelse false;
+    const gles_window = renderer_selection == .gles;
+    const vulkan_window = gpu_window and !gles_window;
+    const pane_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real GPU pane proof") orelse false;
+    const vulkan_proof = pane_proof and !gles_window;
     const bundled = b.option(bool, "text-bundled", "Build private FreeType and HarfBuzz through Wattle Text") orelse false;
     const headers = b.addWriteFiles();
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-line-layout" = false, .backends = @as(enum { cpu, vulkan_raster, all }, if (gpu_proof or gpu_window) .all else .cpu), .@"vulkan-dmabuf" = gpu_window, .@"text-bundled" = bundled });
+    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-line-layout" = false, .backends = @as(enum { cpu, vulkan_raster, all, gles }, if (gles_window) .gles else if (vulkan_proof or vulkan_window) .all else .cpu), .@"vulkan-dmabuf" = vulkan_window, .@"text-bundled" = bundled });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
@@ -98,9 +101,11 @@ pub fn build(b: *std.Build) void {
     const version = @import("build.zig.zon").version;
     options.addOption([]const u8, "version", version);
     options.addOption(@TypeOf(renderer_selection), "renderer", renderer_selection);
-    options.addOption(bool, "gpu_proof", gpu_proof);
+    options.addOption(bool, "vulkan_proof", vulkan_proof);
+    options.addOption(bool, "gles_proof", pane_proof and gles_window);
     root.addOptions("app_options", options);
-    if (gpu_window or gpu_proof) root.addImport("wattle_render_vulkan_frame", ui.module("wattle_render_vulkan_frame"));
+    if (vulkan_window or vulkan_proof) root.addImport("wattle_render_vulkan_frame", ui.module("wattle_render_vulkan_frame"));
+    if (gles_window) root.addImport("wattle_render_gles", ui.module("wattle_render_gles"));
 
     // LLVM keeps publication CPU bounded on this compiler. Use the self-hosted linker.
     const app = b.addExecutable(.{ .name = "howl-app", .root_module = root, .use_llvm = optimize != .debug, .use_lld = false });

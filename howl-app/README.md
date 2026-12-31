@@ -350,8 +350,8 @@ See the Home dogfood rule under desktop installation below.
 
 ## Rendering
 
-From the repository root, stage the CPU or Vulkan compute executable.
-Both commands write `zig-out/bin/howl-app`. Neither registers a desktop entry.
+From the repository root, stage the selected executable.
+These commands write `zig-out/bin/howl-app`. Neither registers a desktop entry.
 
 ```sh
 zig build install -Doptimize=ReleaseSafe
@@ -369,20 +369,35 @@ the existing command, texture and allocation limits. It keeps the larger
 allocation for subsequent frames. The pinned release distribution predates
 compute export.
 
-Compute uses Wattle Render to record Vulkan frames and Wattle Window
+With the local Wattle checkout, the experimental headless GLES renderer is
+available through `-Dapp-renderer=gles` (`-Drenderer=gles` here).
+Set `HOWL_GLES_READ=texture_barrier` or `HOWL_GLES_READ=framebuffer_fetch`
+according to the selected driver's admitted extensions. Wattle owns one
+surfaceless EGL context and renders directly into the acquired DMA-BUF.
+Up to eight windows may each own four output images and one retained pane target.
+All windows share 192 MiB of target backing and 64 MiB of retained texture
+payload, with 65536 commands, 2 Mi mapping coordinates and a maximum
+4096×4096 extent. Window buffer release is checked before recording;
+each completed synchronous write supplies its exact acquire fence. To
+run the CPU-matched hardware pane proof, use
+`-Dapp-gpu-pane-proof=true -Dapp-renderer=gles` with the explicit
+`WATTLE_GLES_RENDER_NODE`, `WATTLE_GLES_MODIFIER` and `WATTLE_GLES_READ`
+device settings described in Wattle Render.
+
+The GPU builds use Wattle Render to record frames and Wattle Window
 to present them as DMA-BUFs. The renderer is fixed for the process lifetime. Terminal content,
 chrome, rounded controls, icons and the path-backed UI painter share
 the window GPU scene. With a sole visible pane, the host may retain one
 additional completed content target, repairing only the damage ranges
 and sampling it directly before selection/cursor/IME/chrome composition.
 Splits use direct replay; zoomed single-pane layouts may retain.
-Compute replay skips glyphs outside narrow repairs before grouping up to
+GPU replay skips glyphs outside narrow repairs before grouping up to
 64 consecutive one-to-one alpha masks from one atlas. A texture change,
 an ineligible command or the end of a row flushes the run in painter
 order. Cropped ink, scaled glyphs and intrinsic colour images retain
 their individual sampling and clipping rules.
 No CPU-rasterized pane or header upload.
-Wattle imports the Vulkan exports and publishes an explicit acquire point
+Wattle imports the GPU exports and publishes an explicit acquire point
 with each frame. A buffer cannot be reused until the compositor releases
 that exact write. The compositor must expose DMA-BUF feedback and DRM
 syncobj; the selected device must support timeline sync-file import/export.

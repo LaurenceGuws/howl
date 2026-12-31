@@ -1,4 +1,4 @@
-//! Howl on Wattle Window with CPU or Vulkan compute panes.
+//! Howl on Wattle Window with CPU or explicitly selected GPU panes.
 //! Workspace, chrome, terminal input and gestures remain app-owned.
 const std = @import("std");
 const api = @import("wattle_window");
@@ -9,10 +9,10 @@ const options = @import("app_options");
 const cli = @import("cli.zig");
 // Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
-const compute = backend != .cpu;
-const window_limit = if (backend == .compute_direct) 8 else 1;
-const FramePool = if (compute) @import("frame_pool.zig") else void;
-const release_poll_capacity = if (compute) FramePool.capacity else 0;
+const gpu_window = backend != .cpu;
+const window_limit = if (backend == .compute_direct or backend == .gles) 8 else 1;
+const FramePool = if (gpu_window) @import("frame_pool.zig") else void;
+const release_poll_capacity = if (gpu_window) FramePool.capacity else 0;
 const graphics = canvas.drawingModule(backend);
 const Renderer = graphics.Renderer;
 const DrawingCanvas = graphics.Canvas;
@@ -181,7 +181,7 @@ pub const Chrome = struct {
             size = candidate;
         };
         const sample: render.Sample = .{ .destination = physical(square, self.scale), .filter = .linear };
-        if (comptime compute) {
+        if (comptime gpu_window) {
             const index = std.mem.indexOfScalar(icons.Name, Catalog.included, asset) orelse return error.NotIncluded;
             const density = std.mem.indexOfScalar(u16, &icons.sizes, size) orelse return error.UnsupportedSize;
             const slot = &self.app.icon_textures[index][density];
@@ -200,7 +200,7 @@ const HeaderCache = struct {
         self.* = .{};
     }
     fn prepare(self: *HeaderCache, app: *App) !void {
-        if (comptime compute) return; // Direct chrome; no raster header upload.
+        if (comptime gpu_window) return; // Direct chrome; no raster header upload.
         if (app.headerHeight() == 0) {
             self.deinit();
             return;
@@ -229,7 +229,7 @@ const HeaderCache = struct {
     }
     fn draw(self: *const HeaderCache, app: *App, sink: Chrome) !void {
         if (app.headerHeight() == 0) return;
-        if (comptime !compute) {
+        if (comptime !gpu_window) {
             if (self.picture != null) {
                 const view = try render.PixelView.init(self.pixels, .{ .extent = .{ .width = self.width, .height = self.height }, .stride_bytes = @as(usize, self.width) * 4, .max_bytes = self.pixels.len, .format = .xrgb8888 });
                 try sink.canvas.drawImage(view, .{ .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.width), .height = @floatFromInt(self.height) }, .filter = .nearest });
@@ -388,7 +388,7 @@ pub const App = struct {
     toast_last_summary: host_status.Summary = .{},
     toast_done_until: u64 = 0,
     header: HeaderCache = .{},
-    icon_textures: if (compute) [Catalog.included.len][icons.sizes.len]?render.Texture else void = if (compute) @splat(@splat(null)) else {},
+    icon_textures: if (gpu_window) [Catalog.included.len][icons.sizes.len]?render.Texture else void = if (gpu_window) @splat(@splat(null)) else {},
     /// Borrow the current active tab.
     pub const tab = workspace.tab;
     /// Borrow the current active pane.
@@ -1889,7 +1889,7 @@ pub const App = struct {
     // Splits retain direct replay, so no optional cache can interfere
     // with another visible pane's canonical texture admission.
     fn retentionPane(self: *App) ?*Pane {
-        if (comptime !compute) return null;
+        if (comptime !gpu_window) return null;
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
@@ -1899,14 +1899,14 @@ pub const App = struct {
     // Return hidden GPU residency before admission or output resize.
     // The worker and immutable cut remain independently owned.
     fn retainOnly(self: *App, keep: ?*Pane) !void {
-        if (comptime compute) {
+        if (comptime gpu_window) {
             var retired = false;
             for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |t, index| for (t.?.panes, 0..) |maybe, slot| if (maybe) |p| {
                 if (!workspace.panePotentiallyVisible(self, index, slot)) {
                     if (try p.canvas.releaseResidency()) retired = true;
                 } else if (p != keep) try p.canvas.releaseRetention();
             };
-            if (retired) try self.renderer.flushUploads();
+            if (comptime backend != .gles) if (retired) try self.renderer.flushUploads();
         }
     }
 
@@ -1918,7 +1918,7 @@ pub const App = struct {
         for (places[0..result.panes]) |place| {
             const p = self.tab().panes[place.pane].?;
             if (p.owner) |owner| {
-                if (comptime compute) {
+                if (comptime gpu_window) {
                     switch (try p.canvas.prepareVisible(owner)) {
                         .waiting => {},
                         .ready => p.graphics_failure = null,
@@ -1992,7 +1992,7 @@ pub const App = struct {
                 const bounds = render.Rect{ .x = @intFromFloat(@round(placed.x * self.scale)), .y = @intFromFloat(@round(placed.y * self.scale)), .width = @intFromFloat(@floor(placed.width * self.scale)), .height = @intFromFloat(@floor(placed.height * self.scale)) };
                 if (p.graphics_failure == null and bounds.width != 0 and bounds.height != 0)
                     p.canvas.draw(root, bounds, mode, workspace.cursorStroke(@intFromFloat(@round(@as(f32, @floatFromInt(p.font_size)) * self.scale)), cfg.cursor_outline_pixels), visual) catch |failure| {
-                        if (comptime compute) return failure;
+                        if (comptime gpu_window) return failure;
                         p.graphics_failure = failure;
                     };
                 if (p.graphics_failure == null) if (scrollbar.Bar.fromFrame(placed, cut, self.scale)) |bar| {
@@ -2072,7 +2072,7 @@ pub const App = struct {
         for (self.tab().panes, 0..) |maybe, i| if (maybe) |p| {
             // A GPU admission banner earns normal credit for subsequent
             // canonical changes. The worker only publishes pending output.
-            if (workspace.panePotentiallyVisible(self, self.workspace.active, i) and (compute or p.graphics_failure == null)) if (p.owner) |owner| owner.requestFrame();
+            if (workspace.panePotentiallyVisible(self, self.workspace.active, i) and (gpu_window or p.graphics_failure == null)) if (p.owner) |owner| owner.requestFrame();
         };
     }
     fn publishOsc52(self: *App, owner: *terminal.Terminal, sets: terminal.ClipboardSets) void {
@@ -2108,7 +2108,7 @@ pub const App = struct {
         }
     }
     fn canPaint(self: *const App) bool {
-        if (comptime compute) return !self.window.closed and self.window.logical != null and self.window.callback == null;
+        if (comptime gpu_window) return !self.window.closed and self.window.logical != null and self.window.callback == null;
         return self.window.canDraw();
     }
     fn deadline(self: *const App, buffer_blocked: bool) u64 {
@@ -2139,7 +2139,7 @@ pub const App = struct {
         self.header.deinit();
         self.retireWorkspace();
         self.ui_painter.deinit();
-        if (comptime compute) for (&self.icon_textures) |*sizes| for (sizes) |texture| {
+        if (comptime gpu_window) for (&self.icon_textures) |*sizes| for (sizes) |texture| {
             if (texture) |value| {
                 // zig-audit: acknowledge catch_unreachable
                 // reason: Each cache slot owns exactly one live texture identity.
@@ -2152,7 +2152,7 @@ pub const App = struct {
 // Each surface owns its own export pool and borrows the process renderer.
 const Presentation = struct {
     renderer: *Renderer,
-    frames: FramePool = if (compute) .{} else {},
+    frames: FramePool = if (gpu_window) .{} else {},
 
     fn extent(surface: *W.Surface) !render.Extent {
         const dimensions = (try surface.dmabufLayout()).extent;
@@ -2160,12 +2160,29 @@ const Presentation = struct {
         return .{ .width = dimensions.width, .height = dimensions.height };
     }
 
-    fn openRenderer(surface: *W.Surface) !*Renderer {
-        if (comptime !compute) return Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
+    fn openRenderer(surface: *W.Surface, host: *Host) !*Renderer {
+        if (comptime !gpu_window) return Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
             .max_textures = 64 * 260 + 256,
             .max_texture_bytes = 64 * 1024 * 1024,
             .max_total_texture_bytes = 256 * 1024 * 1024,
         } });
+        if (comptime backend == .gles) {
+            const read = host.init.environ_map.get("HOWL_GLES_READ") orelse return error.GlesReadRequired;
+            const destination_read = std.meta.stringToEnum(graphics.DestinationRead, read) orelse return error.InvalidGlesRead;
+            const opened = linux.openat(linux.AT.FDCWD, host.render_node.?, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            if (linux.errno(opened) != .SUCCESS) return error.RenderNodeUnavailable;
+            const fd: i32 = @intCast(opened);
+            defer wake.close(fd);
+            return Renderer.init(allocator, .{
+                .device = .{ .render_fd = fd, .destination_read = destination_read },
+                .max_extent = .{ .width = 4096, .height = 4096 },
+                .max_targets = (FramePool.capacity + 1) * window_limit,
+                .max_target_bytes = 192 * 1024 * 1024,
+                .limits = .{ .max_textures = 512, .max_texture_bytes = VT.maximum_image_bytes, .max_total_texture_bytes = 64 * 1024 * 1024 },
+                .max_commands = 65536,
+                .max_coordinates = 2 * 1024 * 1024,
+            });
+        }
         const size = try extent(surface);
         const device = try surface.display.dmabufNode();
         const RendererOptions = @typeInfo(@TypeOf(Renderer.init)).@"fn".param_types[1].?;
@@ -2211,12 +2228,12 @@ const Presentation = struct {
         return self.frames.submit(index, app.window, self.renderer, {});
     }
 
-    const Slot = if (compute) usize else void;
+    const Slot = if (gpu_window) usize else void;
     const Admission = union(enum) { idle, blocked, ready: Slot };
 
     fn acquire(self: *Presentation, app: *App, host: *Host) !Admission {
         const paint = app.canPaint() and app.window.dirty;
-        if (comptime !compute) return if (paint) .{ .ready = {} } else .idle;
+        if (comptime !gpu_window) return if (paint) .{ .ready = {} } else .idle;
 
         const size = try extent(app.window);
         const acquired = self.frames.acquire(app.window, self.renderer, size, paint) catch |failure| retry: {
@@ -2237,13 +2254,13 @@ const Presentation = struct {
     }
 
     fn draw(self: *Presentation, app: *App, frame_slot: Slot) !void {
-        if (comptime !compute) {
+        if (comptime !gpu_window) {
             if (try app.window.draw(app, App.paint) == .presented) app.presented();
             return;
         }
         const retained_pane = app.retentionPane();
         try app.retainOnly(retained_pane);
-        if (retained_pane) |pane| try pane.canvas.prepareRetention(self.frames.sizeOf(frame_slot));
+        if (retained_pane) |pane| try pane.canvas.prepareRetention(self.frames.sizeOf(frame_slot), if (backend == .gles) try self.frames.modifierOf(frame_slot, self.renderer) else {});
         const staged = if (retained_pane) |pane| pane.canvas.stagesBackground() else false;
         const write = self.recordScene(app, frame_slot, staged) catch |failure| switch (failure) {
             error.CommandBudget, error.MappingBudget => retry: {
@@ -2291,7 +2308,7 @@ const Window = struct {
         if (self.live) self.app.deinit();
         self.broker.deinit();
         if (self.surface) |surface| {
-            if (compute) {
+            if (gpu_window) {
                 if (self.live) {
                     self.presentation.frames.deinit(surface, self.app.renderer) catch |failure| std.debug.panic("frame pool retirement: {t}", .{failure});
                 } else {
@@ -2314,12 +2331,12 @@ const Window = struct {
         const display = self.display;
         if (!display.ready()) return;
         if (self.surface == null) {
-            const create = if (compute) W.Surface.createDmaBuf else W.Surface.create;
+            const create = if (gpu_window) W.Surface.createDmaBuf else W.Surface.create;
             self.surface = try create(display, .{ .width = 1000, .height = 650 }, .{ .toplevel = .{ .title = "Howl", .app_id = "io.github.laurenceguws.howl" } });
         }
         const surface = self.surface.?;
-        if (surface.closed or (compute and surface.logical == null)) return;
-        if (host.renderer == null) host.renderer = try Presentation.openRenderer(surface);
+        if (surface.closed or (gpu_window and surface.logical == null)) return;
+        if (host.renderer == null) host.renderer = try Presentation.openRenderer(surface, host);
         const renderer = host.renderer.?;
         self.presentation = .{ .renderer = renderer };
         const app = &self.app;
@@ -2394,7 +2411,7 @@ const Pending = struct {
             fds[1] = .{ .fd = window.fd, .events = linux.POLL.IN, .revents = 0 };
             if (app.clipboard) |*channel| try channel.interests(fds[2..][0..selection_fds], &self.deadline);
             if (app.primary) |*channel| try channel.interests(fds[2 + selection_fds ..][0..selection_fds], &self.deadline);
-            if (compute and !app.window.closed and try window.presentation.frames.interests(app.window, try Presentation.extent(app.window), window.blocked, fds[2 + 2 * selection_fds ..])) window.scheduled = true;
+            if (gpu_window and !app.window.closed and try window.presentation.frames.interests(app.window, try Presentation.extent(app.window), window.blocked, fds[2 + 2 * selection_fds ..])) window.scheduled = true;
         }
         if (window.scheduled) return;
         self.interest = try display.interest();
@@ -2435,7 +2452,7 @@ const Host = struct {
     fn deinit(self: *Host) void {
         for (self.windows) |entry| if (entry) |window| window.destroy();
         if (self.renderer) |renderer| {
-            if (compute) renderer.deinit() catch |failure| std.debug.panic("renderer retirement: {t}", .{failure}) else renderer.deinit();
+            if (gpu_window) renderer.deinit() catch |failure| std.debug.panic("renderer retirement: {t}", .{failure}) else renderer.deinit();
         }
         self.domain.deinit() catch |failure| std.debug.panic("display domain retirement: {t}", .{failure});
     }
@@ -2448,7 +2465,7 @@ const Host = struct {
         var configuration = try config.Config.load(allocator, init.io, init.environ_map);
         errdefer configuration.deinit();
         const selection = try cli.select(init.arena.allocator(), init.io, init.environ_map, &configuration, request);
-        if (compute and self.render_node == null) {
+        if (gpu_window and self.render_node == null) {
             self.render_node = try FramePool.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE"));
         }
         var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
@@ -2458,7 +2475,7 @@ const Host = struct {
         const window = try allocator.create(Window);
         errdefer allocator.destroy(window);
         const deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
-        const display = try W.Display.open(allocator, &self.domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) FramePool.capacity else 2, .dmabuf = if (compute) .{ .render_node = self.render_node.?, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
+        const display = try W.Display.open(allocator, &self.domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (gpu_window) FramePool.capacity else 2, .dmabuf = if (gpu_window) .{ .render_node = self.render_node.?, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
         window.* = .{ .configuration = configuration, .selection = selection, .fonts = fonts, .display = display, .fd = fd, .broker = clipboard_broker.Broker.initFocusedWrites(init.io), .startup_deadline = deadline };
         slot.* = window;
         self.count += 1;
@@ -2475,7 +2492,7 @@ const Host = struct {
                 if (try p.canvas.evictOptional()) evicted = true;
             };
         }
-        if (evicted) try self.renderer.?.flushUploads();
+        if (comptime backend != .gles) if (evicted) try self.renderer.?.flushUploads();
         return evicted;
     }
 
