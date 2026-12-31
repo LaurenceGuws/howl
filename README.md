@@ -146,7 +146,7 @@ zig build sim -- scrollback 42 --events-max 64
 Replace the positional seed and event limit with those from the failed
 trial. The seed accepts an unsigned decimal 64-bit integer or a full
 40-digit hexadecimal Git hash (its low 64 bits). The smoke workload uses
-fixed seeds and ignores seed and event-limit overrides; select protocol or
+fixed seeds and rejects seed and event-limit overrides; select protocol or
 scrollback for a parameterized replay.
 
 The development-only app benchmark is available through `zig build benchmark:app -- doctor`.

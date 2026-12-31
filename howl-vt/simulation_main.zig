@@ -75,10 +75,12 @@ fn parseArgs(argv: []const [:0]const u8) !CLIArgs {
     while (i < argc) : (i += 1) {
         const arg = argv[@intCast(i)];
         if (std.mem.startsWith(u8, arg, "--events-max=")) {
+            if (result.events_max != null) return error.DuplicateEventsMax;
             result.events_max = std.fmt.parseUnsigned(EventMax, arg["--events-max=".len..], 10) catch return error.InvalidEventsMax;
             continue;
         }
         if (std.mem.eql(u8, arg, "--events-max")) {
+            if (result.events_max != null) return error.DuplicateEventsMax;
             i += 1;
             if (i >= argc) return error.MissingEventsMax;
             result.events_max = std.fmt.parseUnsigned(EventMax, argv[@intCast(i)], 10) catch return error.InvalidEventsMax;
@@ -89,9 +91,12 @@ fn parseArgs(argv: []const [:0]const u8) !CLIArgs {
         positional_len += 1;
     }
 
-    if (positional_len == 0) return result;
-
-    result.simulation = std.meta.stringToEnum(Simulation, positional[0]) orelse return error.UnknownSimulation;
+    if (positional_len > 0) {
+        result.simulation = std.meta.stringToEnum(Simulation, positional[0]) orelse return error.UnknownSimulation;
+    }
+    if (result.simulation == .smoke and (positional_len > 1 or result.events_max != null)) {
+        return error.SmokeUsesFixedWorkload;
+    }
     if (positional_len >= 2) {
         result.seed = try scrollback.parseSeed(positional[1]);
     }
