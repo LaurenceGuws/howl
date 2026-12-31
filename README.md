@@ -133,6 +133,22 @@ consumer graph. The root forwards those child gates and the independent
 VT embedding example and howl-app. The root does not compile or
 install historical Flutter, and does not build any moved Server product.
 
+The VT simulation runner defaults to its deterministic smoke workload. To
+replay one workload with an exact seed and event limit, use the owning
+package:
+
+```sh
+cd howl-vt
+zig build sim -- protocol 42 --events-max 64
+zig build sim -- scrollback 42 --events-max 64
+```
+
+Replace the positional seed and event limit with those from the failed
+trial. The seed accepts an unsigned decimal 64-bit integer or a full
+40-digit hexadecimal Git hash (its low 64 bits). The smoke workload uses
+fixed seeds and ignores seed and event-limit overrides; select protocol or
+scrollback for a parameterized replay.
+
 The development-only app benchmark is available through `zig build benchmark:app -- doctor`.
 See [the racing track](howl-app/bench/README.md) for workloads and receipts.
 
