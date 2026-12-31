@@ -2427,7 +2427,7 @@ const Pending = struct {
 const Host = struct {
     init: std.process.Init,
     domain: api.Domain = api.Domain.init(window_limit),
-    render_node: [:0]const u8,
+    render_node: ?[:0]const u8 = null,
     renderer: ?*Renderer = null,
     windows: [window_limit]?*Window = @splat(null),
     count: usize = 0,
@@ -2448,6 +2448,9 @@ const Host = struct {
         var configuration = try config.Config.load(allocator, init.io, init.environ_map);
         errdefer configuration.deinit();
         const selection = try cli.select(init.arena.allocator(), init.io, init.environ_map, &configuration, request);
+        if (compute and self.render_node == null) {
+            self.render_node = try FramePool.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE"));
+        }
         var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
         errdefer fonts.deinit();
         const fd = try wake.open();
@@ -2455,7 +2458,7 @@ const Host = struct {
         const window = try allocator.create(Window);
         errdefer allocator.destroy(window);
         const deadline = try api.wait.nowNs() + 5 * std.time.ns_per_s;
-        const display = try W.Display.open(allocator, &self.domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) FramePool.capacity else 2, .dmabuf = if (compute) .{ .render_node = self.render_node, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
+        const display = try W.Display.open(allocator, &self.domain, init.environ_map, .{ .surfaces = 1, .buffers_per_surface = if (compute) FramePool.capacity else 2, .dmabuf = if (compute) .{ .render_node = self.render_node.?, .max_import_bytes = 128 * 1024 * 1024, .bridge = .timeline } else null, .max_side = 8192, .max_buffer_bytes = 128 * 1024 * 1024, .mapped_bytes = 256 * 1024 * 1024, .seat_name = init.environ_map.get("HOWL_SEAT") orelse "seat0", .extended_keyboard = true, .compose_locale = "C.UTF-8", .cursor_mode = .prefer_shape, .ime = true, .clipboard = true, .primary_selection = true, .activation = true });
         window.* = .{ .configuration = configuration, .selection = selection, .fonts = fonts, .display = display, .fd = fd, .broker = clipboard_broker.Broker.initFocusedWrites(init.io), .startup_deadline = deadline };
         slot.* = window;
         self.count += 1;
@@ -2573,10 +2576,7 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     defer threaded.deinit();
     init.minimal.environ = inherited;
     init.io = threaded.io();
-    var host: Host = .{
-        .init = init,
-        .render_node = if (compute) try FramePool.renderNode(init.io, init.arena.allocator(), init.environ_map.get("HOWL_RENDER_NODE")) else "",
-    };
+    var host: Host = .{ .init = init };
     defer host.deinit();
     host.open(request) catch |failure| return cli.writeError(init, @errorName(failure));
     try host.serve();
