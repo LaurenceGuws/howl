@@ -7,6 +7,7 @@ const live = @import("live.zig");
 const Track = workload.Track;
 const Producer = workload.Producer;
 const metrics = @import("metrics.zig");
+const evidence_file = @import("debug").evidence;
 const Sample = metrics.Sample;
 const linux = std.os.linux;
 const Io = std.Io;
@@ -161,10 +162,7 @@ fn exists(io: Io, name: []const u8) bool {
 // zig-audit: acknowledge anytype
 // reason: Each call writes a statically typed benchmark receipt.
 fn writeJson(init: std.process.Init, name: []const u8, value: anytype) !void {
-    const bytes = try std.json.Stringify.valueAlloc(init.arena.allocator(), value, .{});
-    const temporary = try std.fmt.allocPrint(init.arena.allocator(), "{s}.new", .{name});
-    try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = temporary, .data = bytes });
-    try Io.Dir.renameAbsolute(temporary, name, init.io);
+    try evidence_file.dump(init.io, Io.Dir.cwd(), name, value);
 }
 
 fn readJson(init: std.process.Init, comptime T: type, name: []const u8) !T {
@@ -264,17 +262,7 @@ fn waitRunner(io: Io, child: *const process.Child, target: []const u8, failure: 
 }
 
 fn digest(io: Io, name: []const u8) ![64]u8 {
-    const file = try Io.Dir.cwd().openFile(io, name, .{});
-    defer file.close(io);
-    var stream = file.readerStreaming(io, &.{});
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var buffer: [64 * 1024]u8 = undefined;
-    for (0..8192) |_| {
-        const len = try stream.interface.readSliceShort(&buffer);
-        hash.update(buffer[0..len]);
-        if (len < buffer.len) return std.fmt.bytesToHex(hash.finalResult(), .lower);
-    }
-    return error.ExecutableTooLarge;
+    return evidence_file.digest(io, Io.Dir.cwd(), name);
 }
 
 const ProducerBuild = struct {

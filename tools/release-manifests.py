@@ -50,9 +50,10 @@ def validate(root, stage):
                 url = re.fullmatch(rf'{re.escape(WATTLE)}/{package}-v([0-9A-Za-z.+-]+)/{package}-\1\.tar\.gz', pin[1])
                 require(url and re.fullmatch(rf'{name}-{re.escape(url[1])}-[A-Za-z0-9_-]+', pin[2]),
                         f"{directory}: {name} release URL and Zig hash must identify the same package version")
-            elif name in {"cli_mod", "process_mod"}:
+            elif name in {"cli_mod", "process_mod", "debug_mod"}:
                 package = name.replace("_", "-")
-                require(dev[name] == f'.path = "../../{package}"', f"{directory}: use local {package} in dev")
+                expected = source if name == "debug_mod" else f'.path = "../../{package}"'
+                require(dev[name] == expected, f"{directory}: {name} dev dependency must match its ownership")
                 require(re.fullmatch(rf'\.url = "git\+https://github\.com/LaurenceGuws/{package}\.git#[0-9a-f]{{40}}", '
                                      rf'\.hash = "{name}-[0-9A-Za-z._+-]+"', source),
                         f"{directory}: {name} needs an exact commit and hash")

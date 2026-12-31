@@ -140,6 +140,9 @@ pub fn build(b: *std.Build) void {
     const bench_module = b.createModule(.{ .root_source_file = b.path("bench/main.zig"), .target = b.graph.host, .optimize = optimize });
     bench_module.addImport("cli", b.dependency("cli_mod", .{ .target = b.graph.host, .optimize = optimize }).module("cli"));
     bench_module.addImport("process", b.dependency("process_mod", .{ .target = b.graph.host, .optimize = optimize }).module("process"));
+    const debug_dep = b.dependency("debug_mod", .{ .target = b.graph.host, .optimize = optimize });
+    bench_module.addImport("debug", debug_dep.module("debug"));
+    test_step.dependOn(&debug_dep.builder.top_level_steps.get("test").?.step);
     const bench = b.addExecutable(.{ .name = "howl-bench", .root_module = bench_module, .use_llvm = false, .use_lld = false });
     b.addNamedLazyPath("howl-bench", bench.getEmittedBin());
     const bench_run = b.addRunArtifact(bench);

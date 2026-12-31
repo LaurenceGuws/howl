@@ -1,8 +1,10 @@
 # Terminal racing
 
 The development-only Zig runtime uses cli-mod for command admission and
-process-mod for exact child ownership and bounded command receipts. Snowman
-owns each private headless display; TUI Zoo owns deterministic terminal input.
+process-mod for exact child ownership and bounded command receipts. Debug-mod
+owns Linux resource observations, stable CPU intervals, file identities and
+atomic evidence. Snowman owns each private headless display; TUI Zoo owns
+deterministic terminal input.
 
 From the workspace root:
 
