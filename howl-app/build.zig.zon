@@ -4,7 +4,7 @@
     .fingerprint = 0xf47649779279c0da,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .debug_mod = .{ .url = "git+https://github.com/LaurenceGuws/debug-mod.git#8618fc06bc6a2d03689c3a05185a94274b1d8c75", .hash = "debug_mod-0.1.0-KU3RcoqvAACkGF-g5VsG9JcQGE70DIycfdlGy2GUhiWC" },
+        .debug_mod = .{ .url = "git+https://github.com/LaurenceGuws/debug-mod.git#ad6f1691177717bab9c34840e329ad00d10c317f", .hash = "debug_mod-0.1.0-KU3RclGwAACICIOZ2zk6CYrwOpxdxIG-uQTjQy5d6A2x" },
         .process_mod = .{ .path = "../../process-mod" },
         .cli_mod = .{ .path = "../../cli-mod" },
         .howl_pty = .{ .path = "../howl-pty" },
