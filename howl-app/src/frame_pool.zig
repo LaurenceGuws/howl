@@ -219,31 +219,31 @@ pub fn begin(self: *const Self, index: usize, renderer: *gpu.Renderer, staged: b
 /// Reuse requires a release for this exact buffer's last published write.
 pub fn submit(self: *const Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, drawing: if (direct) gpu.Frame else void) !gpu.ExportWrite {
     const slot = self.slots[index].?;
-    if (gles) {
-        try drawing.end();
-        return renderer.completedWrite(slot.image);
-    }
+    if (gles) return drawing.submitExport();
     const receipt = try surface.dmabufRelease(slot.buffer, try api.wait.nowNs());
     defer if (receipt) |r| close(r.fd);
     if (direct) return drawing.submitExport(slot.image, release(receipt));
     return renderer.queueExport(slot.image, release(receipt));
 }
 
-/// Publish the queued write or cancel it before any external use.
+/// Queue and flush the external commit. The caller still owns producer retirement.
 pub fn present(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Renderer, write: gpu.ExportWrite) !void {
     const slot = self.slots[index].?;
     var published = false;
-    errdefer if (!gles and !published) renderer.cancelExport(write) catch |err| std.debug.panic("unpublished export retirement: {t}", .{err});
+    errdefer if (published) {
+        renderer.finishExport(write) catch |err| std.debug.panic("published producer retirement: {t}", .{err});
+    } else {
+        renderer.cancelExport(write) catch |err| std.debug.panic("unpublished export retirement: {t}", .{err});
+    };
     const offered = try offer(surface, renderer);
     const completion = try renderer.exportCompletion(write);
     defer close(completion);
     try surface.presentDmaBuf(offered, slot.buffer, .{ .source = source(write.image), .serial = write.serial }, completion);
     published = true;
-    try renderer.publishExport(write);
+    renderer.publishExport(write) catch |err| std.debug.panic("committed export publication: {t}", .{err});
     switch (try surface.display.flushSome()) {
         .idle, .transferred, .blocked, .interrupted => {},
     }
-    if (!gles) try renderer.finishExport(write);
 }
 
 /// No export is freed until its exact committed writer has been released.

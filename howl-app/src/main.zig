@@ -2282,7 +2282,11 @@ const Presentation = struct {
             else => return failure,
         };
         try self.frames.present(frame_slot, app.window, self.renderer, write);
+        errdefer self.renderer.finishExport(write) catch |failure| std.debug.panic("producer retirement: {t}", .{failure});
         app.presented();
+        // Publication gives the independent terminal worker its next credit.
+        // The shared renderer must retire this exact write before reuse.
+        try self.renderer.finishExport(write);
     }
 };
 

@@ -377,9 +377,11 @@ surfaceless EGL context and renders directly into the acquired DMA-BUF.
 Up to eight windows may each own four output images and one retained pane target.
 All windows share 192 MiB of target backing and 64 MiB of retained texture
 payload, with 65536 commands, 2 Mi mapping coordinates and a maximum
-4096×4096 extent. Window buffer release is checked before recording;
-each completed synchronous write supplies its exact acquire fence. To
-run the CPU-matched hardware pane proof, use
+4096×4096 extent. Window buffer release is checked before recording.
+Each GPU lane queues its exact write, publishes the acquire fence with the
+Wayland commit, and grants the terminal worker its next frame credit.
+The shared renderer retires the producer fence before subsequent GPU work.
+To run the CPU-matched hardware pane proof, use
 `-Dapp-gpu-pane-proof=true -Dapp-renderer=gles` with the explicit
 `WATTLE_GLES_RENDER_NODE`, `WATTLE_GLES_MODIFIER` and `WATTLE_GLES_READ`
 device settings described in Wattle Render.
