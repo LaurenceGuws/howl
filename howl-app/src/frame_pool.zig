@@ -99,11 +99,15 @@ fn import(self: *Self, index: usize, surface: *W.Surface, renderer: *gpu.Rendere
     var mods: [256]u64 = undefined;
     const candidates = try surface.dmabufModifiers(offered, &mods);
     const supports = if (gles) gpu.Renderer.supportsTargetModifier else if (direct) gpu.Renderer.supportsRenderExport else gpu.Renderer.supportsExport;
-    const create = if (gles) gpu.Renderer.createTarget else if (direct) gpu.Renderer.createRenderExport else gpu.Renderer.createExport;
     const chosen = for (candidates) |modifier| {
         if (try supports(renderer, size, modifier)) break modifier;
     } else return error.ModifierUnavailable;
-    const image = try create(renderer, size, chosen);
+    const image = if (gles)
+        try renderer.createTarget(size, chosen)
+    else if (direct)
+        try renderer.createRenderExport(size, chosen)
+    else
+        try renderer.createExport(size, .{ .modifier = chosen });
     errdefer {
         const retirement = if (gles) renderer.destroyTarget(image) else renderer.destroyExport(image, null);
         retirement catch |err| std.debug.panic("unused export retirement: {t}", .{err});
