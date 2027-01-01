@@ -183,6 +183,18 @@ const VtDigest = struct {
     cursor_col: u16,
 };
 
+// A replay compares host-visible consequences and replies as well as the screen.
+// JSON lines encode the typed values, including borrowed binary payloads as byte
+// arrays, before the next terminal mutation invalidates those borrows.
+const TerminalRun = struct {
+    digest: VtDigest,
+    effects: std.Io.Writer.Allocating,
+
+    fn deinit(self: *TerminalRun) void {
+        self.effects.deinit();
+    }
+};
+
 const ParserOutput = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -339,23 +351,35 @@ fn eventsEqual(a: []const Event, b: []const Event) bool {
 }
 
 fn assertTerminalDeterminism(gpa: std.mem.Allocator, bytes: []const u8, rand: std.Random, max_chunk_len: ChunkLen) !void {
-    const whole = try runTerminal(gpa, bytes, .whole_slice, rand, max_chunk_len);
-    const bytewise = try runTerminal(gpa, bytes, .bytewise, rand, max_chunk_len);
-    const chunked = try runTerminal(gpa, bytes, .chunked, rand, max_chunk_len);
+    var whole = try runTerminal(gpa, bytes, .whole_slice, rand, max_chunk_len);
+    defer whole.deinit();
+    var bytewise = try runTerminal(gpa, bytes, .bytewise, rand, max_chunk_len);
+    defer bytewise.deinit();
+    var chunked = try runTerminal(gpa, bytes, .chunked, rand, max_chunk_len);
+    defer chunked.deinit();
 
-    if (!std.meta.eql(whole, bytewise) or !std.meta.eql(whole, chunked)) {
+    if (!std.meta.eql(whole.digest, bytewise.digest) or !std.meta.eql(whole.digest, chunked.digest)) {
         std.log.err("protocol terminal mismatch whole_hash={} bytewise_hash={} chunked_hash={} whole_cursor={d},{d} bytewise_cursor={d},{d} chunked_cursor={d},{d}", .{
-            whole.hash,
-            bytewise.hash,
-            chunked.hash,
-            whole.cursor_row,
-            whole.cursor_col,
-            bytewise.cursor_row,
-            bytewise.cursor_col,
-            chunked.cursor_row,
-            chunked.cursor_col,
+            whole.digest.hash,
+            bytewise.digest.hash,
+            chunked.digest.hash,
+            whole.digest.cursor_row,
+            whole.digest.cursor_col,
+            bytewise.digest.cursor_row,
+            bytewise.digest.cursor_col,
+            chunked.digest.cursor_row,
+            chunked.digest.cursor_col,
         });
         return error.TerminalDeterminismMismatch;
+    }
+    const effects = whole.effects.written();
+    for ([_]FeedMode{ .bytewise, .chunked }, [_][]const u8{ bytewise.effects.written(), chunked.effects.written() }) |mode, actual| {
+        if (std.mem.findDiff(u8, effects, actual)) |offset| {
+            std.log.err("protocol host-effect mismatch feed_mode={t} first_difference={d} whole_bytes={d} actual_bytes={d}", .{
+                mode, offset, effects.len, actual.len,
+            });
+            return error.HostEffectDeterminismMismatch;
+        }
     }
 }
 
@@ -373,17 +397,16 @@ fn runParser(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: st
     return harness;
 }
 
-fn runTerminal(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: std.Random, max_chunk_len: ChunkLen) !VtDigest {
+fn runTerminal(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: std.Random, max_chunk_len: ChunkLen) !TerminalRun {
     errdefer std.debug.print("protocol terminal replay failed feed_mode={t}\n", .{mode});
     var terminal = try Terminal.initWithHistory(gpa, 24, 80, 256);
     defer terminal.deinit();
 
-    feedBytesToTerminal(&terminal, bytes, mode, rand, max_chunk_len) catch |err| {
-        if (err == error.ConsequencePressure)
-            std.debug.print("undrained terminal consequence queue full; terminal comparison incomplete\n", .{});
-        return err;
-    };
-    return digestTerminal(&terminal);
+    var effects: std.Io.Writer.Allocating = .init(gpa);
+    errdefer effects.deinit();
+
+    try feedBytesToTerminal(&terminal, &effects.writer, bytes, mode, rand, max_chunk_len);
+    return .{ .digest = digestTerminal(&terminal), .effects = effects };
 }
 
 fn feedBytesToParser(
@@ -424,15 +447,16 @@ fn feedBytesToParser(
 
 fn feedBytesToTerminal(
     terminal: *Terminal,
+    effects: *std.Io.Writer,
     bytes: []const u8,
     mode: FeedMode,
     rand: std.Random,
     max_chunk_len: ChunkLen,
-) error{ ConsequenceLimit, ConsequencePressure, OutOfMemory, ParsedEventLimit, PropertyLimit, ReplyLimit, ScalarCapacity, HistoryCapacity }!void {
+) !void {
     switch (mode) {
-        .whole_slice => try feedChecked(terminal, bytes),
+        .whole_slice => try feedServiced(terminal, effects, bytes),
         .bytewise => {
-            for (bytes) |byte| try feedChecked(terminal, &.{byte});
+            for (bytes) |byte| try feedServiced(terminal, effects, &.{byte});
         },
         .chunked => {
             const bytes_len = byteCount(bytes);
@@ -440,19 +464,88 @@ fn feedBytesToTerminal(
             while (offset < bytes_len) {
                 const remaining = bytes_len - offset;
                 const count = chunkLen(rand, remaining, max_chunk_len);
-                try feedChecked(terminal, bytes[@intCast(offset)..][0..@intCast(count)]);
+                try feedServiced(terminal, effects, bytes[@intCast(offset)..][0..@intCast(count)]);
                 offset += count;
             }
         },
     }
 }
 
-fn feedChecked(
-    terminal: *Terminal,
-    bytes: []const u8,
-) error{ ConsequenceLimit, ConsequencePressure, OutOfMemory, ParsedEventLimit, PropertyLimit, ReplyLimit, ScalarCapacity, HistoryCapacity }!void {
-    const summary = try terminal.feed(bytes);
-    std.debug.assert(!summary.historyLost() or summary.stateChanged());
+// Service at protocol-defined cuts, not the caller's arbitrary read boundaries.
+fn feedServiced(terminal: *Terminal, effects: *std.Io.Writer, bytes: []const u8) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const progress = try terminal.feedAtServiceBoundary(bytes[offset..], 0);
+        if (progress.input_blocked) |failure| return failure;
+        if (progress.consumed == 0) return error.TerminalFeedStalled;
+        std.debug.assert(progress.consumed <= bytes.len - offset);
+        std.debug.assert(!progress.summary.historyLost() or progress.summary.stateChanged());
+        offset += progress.consumed;
+        if (progress.summary.synchronized_output.ended)
+            try recordEffect(effects, .{ .synchronized_release = true });
+        try serviceEffects(terminal, effects);
+    }
+}
+
+const HostEffect = union(enum) {
+    synchronized_release: bool,
+    reply: []const u8,
+    consequence: Terminal.Consequence,
+};
+
+fn recordEffect(effects: *std.Io.Writer, value: HostEffect) !void {
+    try std.json.Stringify.value(value, .{ .emit_strings_as_arrays = true }, effects);
+    try effects.writeByte('\n');
+}
+
+// The simulation has no real host. Answer queries deterministically using the
+// public typed VT operations; record all requests but perform no external work.
+fn serviceEffects(terminal: *Terminal, effects: *std.Io.Writer) !void {
+    while (true) {
+        const replies = terminal.replyBytes();
+        if (replies.len != 0) {
+            try recordEffect(effects, .{ .reply = replies });
+            try terminal.consumeReplyBytes(replies.len);
+        }
+        const head = terminal.consequenceHead() orelse break;
+        const id = head.id();
+        try recordEffect(effects, .{ .consequence = head });
+        switch (head) {
+            .clipboard => |request| switch (request.kind) {
+                .query => {
+                    if (!try terminal.replyClipboard(id, "")) return error.UnhandledClipboardQuery;
+                    continue;
+                },
+                .packet => {
+                    try terminal.declineKittyClipboard(id);
+                    continue;
+                },
+                .set => {},
+            },
+            .pointer_shape => |request| if (request.payload.len != 0 and request.payload[0] == '?') {
+                try terminal.replyPointerShape(id, "default");
+                continue;
+            },
+            .color_preference_query => {
+                try terminal.replyColorPreference(id, .dark);
+                continue;
+            },
+            .container => |request| switch (request.request) {
+                .report_screen_cells => {
+                    const view = terminal.semanticView(0);
+                    try terminal.replyContainer(id, .{ .screen_cells = .{ .rows = view.rows, .cols = view.cols } });
+                    continue;
+                },
+                .report_state, .report_position, .report_icon_title => {
+                    try terminal.declineContainerQuery(id);
+                    continue;
+                },
+                else => {},
+            },
+            else => {},
+        }
+        try terminal.consumeConsequence(id);
+    }
 }
 
 fn digestTerminal(terminal: *Terminal) VtDigest {
@@ -498,7 +591,8 @@ fn verifyCursorObservation(gpa: std.mem.Allocator) !void {
     defer terminal.deinit();
     const before = digestTerminal(&terminal);
     if (before.cursor_row != 0 or before.cursor_col != 0) return error.CursorOracleInvalidInitialPosition;
-    try feedChecked(&terminal, "\x1b[2;3H");
+    const summary = try terminal.feed("\x1b[2;3H");
+    std.debug.assert(!summary.historyLost() or summary.stateChanged());
     const after = digestTerminal(&terminal);
     if (after.cursor_row != 1 or after.cursor_col != 2 or after.hash != before.hash or std.meta.eql(before, after))
         return error.CursorOracleMissedMovement;
@@ -693,4 +787,38 @@ fn cloneOscAction(osc: parser_mod.OscAction, payload: []u8) parser_mod.OscAction
         .kitty_file_transfer => .{ .kitty_file_transfer = .{ .payload = payload, .term = osc.term() } },
         .kitty_clipboard => .{ .kitty_clipboard = .{ .payload = payload, .term = osc.term() } },
     };
+}
+
+test "terminal replay preserves a serviced burst beyond the retained queue capacity" {
+    const allocator = std.testing.allocator;
+    const packet = "\x1b^opaque\x1b\\";
+    const queries = "\x1b]52;c;?\x07\x1b]22;?\x07\x1b[?996n\x1b[19t\x1b[6n";
+    const tail = queries ++ "\x1b[?2026hA\x1b[?2026l";
+    var bytes: [40 * packet.len + tail.len]u8 = undefined;
+    for (0..40) |index| @memcpy(bytes[index * packet.len ..][0..packet.len], packet);
+    @memcpy(bytes[40 * packet.len ..], tail);
+
+    var prng = std.Random.DefaultPrng.init(42);
+    const rand = prng.random();
+
+    var unserviced = try Terminal.initWithHistory(allocator, 24, 80, 256);
+    defer unserviced.deinit();
+    try std.testing.expectError(error.ConsequencePressure, unserviced.feed(bytes[0 .. 40 * packet.len]));
+
+    try assertTerminalDeterminism(allocator, &bytes, rand, 32);
+    var whole = try runTerminal(allocator, &bytes, .whole_slice, rand, 32);
+    defer whole.deinit();
+    const effects = whole.effects.written();
+    try std.testing.expectEqual(40, std.mem.count(u8, effects, "\"string_control\""));
+    try std.testing.expectEqual(40, std.mem.count(u8, effects, "\"payload\":[111,112,97,113,117,101]"));
+    try std.testing.expectEqual(5, std.mem.count(u8, effects, "\"reply\""));
+    try std.testing.expectEqual(1, std.mem.count(u8, effects, "\"synchronized_release\""));
+
+    // The transcript detects a changed host payload even with unchanged cells.
+    bytes[2] = 'q';
+    var distinct = try runTerminal(allocator, &bytes, .whole_slice, rand, 32);
+    defer distinct.deinit();
+    try std.testing.expectEqualDeep(whole.digest, distinct.digest);
+    try std.testing.expectEqual(effects.len, distinct.effects.written().len);
+    try std.testing.expect(std.mem.findDiff(u8, effects, distinct.effects.written()) != null);
 }

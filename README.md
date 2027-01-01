@@ -152,10 +152,12 @@ scrollback for a parameterized replay.
 Both `--events-max N` and `--events-max=N` reject out-of-range counts before
 running. Protocol accepts 1–4096 operations **per case** (32 cases, default
 64). Scrollback accepts 1–512 churn steps after warmup (default 400).
-These are replay budgets, not guarantees of success: protocol deliberately
-feeds the terminal without a host draining its consequence queue.
-`ConsequencePressure` stops the comparison with a nonzero exit; it does not
-mean the feed modes produced different terminal states.
+These are replay budgets, not guarantees of success. Protocol compares parser
+events, terminal screen/history/cursor state, and the exact ordered host-effect
+transcript across whole, bytewise and randomly chunked input. Each input slice
+uses the VT service-boundary contract, with deterministic query replies and no
+external host actions. Independent VT unit tests verify unserviced consequence
+queue pressure; service or comparison failures remain nonzero replay failures.
 
 The development-only app benchmark is available through `zig build benchmark:app -- doctor`.
 See [the racing track](howl-app/bench/README.md) for workloads and receipts.

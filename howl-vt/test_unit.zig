@@ -3,6 +3,9 @@ test {
     // reason: Register the simulation command boundary proofs without running a workload.
     _ = @import("simulation_main.zig");
     // zig-audit: acknowledge discard
+    // reason: Register the protocol replay's serviced and unserviced queue proofs.
+    _ = @import("simulation/protocol.zig");
+    // zig-audit: acknowledge discard
     // reason: The test root imports this module only to register its tests; the imported namespace itself is intentionally unused.
     _ = @import("src/howl_vt.zig");
     // zig-audit: acknowledge discard
