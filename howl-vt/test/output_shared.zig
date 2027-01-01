@@ -312,6 +312,103 @@ test "shared init and replacement wait for the real native claim outside transfe
     try owner.flush();
 }
 
+test "release spare projection storage preserves held and current publication" {
+    const font = try shaped_text.FontSet.init(a, .{
+        .primary = @import("test_fonts").primary_font,
+        .fallbacks = &.{@import("test_fonts").colour_font},
+        .size = .{ .pixels = 20 },
+    });
+    defer font.deinit();
+    const direct = try state.State(false).initConfig(a, font, .{
+        .atlas = .{ .width = 256, .height = 256, .color_height = 256, .entry_capacity = 128 },
+    });
+    defer direct.deinit();
+    try direct.vt.resize(2, 8);
+    try std.testing.expect((try direct.vt.feed("A😀\x1b_Ga=T,f=32,s=1,v=1,i=56,C=1,q=2;/wAA/w==\x1b\\")).stateChanged());
+    try direct.flush();
+    const held = try direct.hold();
+    var pinned = true;
+    defer if (pinned) direct.release();
+    const alpha = try a.dupe(u8, held.atlas_pixels);
+    defer a.free(alpha);
+    const color = try a.dupe(u8, held.color_atlas_pixels);
+    defer a.free(color);
+    const commands = try a.dupe(output.commands.Command, held.glyphs[0]);
+    defer a.free(commands);
+    try std.testing.expect(color.len != 0 and commands.len != 0);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, held.graphics.images[0].pixels);
+
+    try direct.resetAtlas();
+    try std.testing.expect((try direct.vt.feed("\x1b[HB😀\x1b_Ga=d,d=A,q=2\x1b\\\x1b_Ga=T,f=32,s=1,v=1,i=57,C=1,q=2;AP8A/w==\x1b\\")).stateChanged());
+    try direct.flush();
+    try direct.resetAtlas();
+    try std.testing.expect((try direct.vt.feed("\x1b[HC😀\x1b_Ga=d,d=A,q=2\x1b\\\x1b_Ga=T,f=32,s=1,v=1,i=58,C=1,q=2;AAD//w==\x1b\\")).stateChanged());
+    try direct.flush();
+
+    const row = &direct.slots[direct.origin];
+    var spare: usize = 0;
+    for (row.blocks, 0..) |block, index| {
+        const id: u2 = @intCast(index);
+        if (id != row.current and id != row.held) spare += block.commands.len;
+    }
+    try std.testing.expect(spare != 0);
+    for (0..direct.resources.len) |index| {
+        const id: u2 = @intCast(index);
+        if (id != direct.resource_current and id != direct.resource_held)
+            try std.testing.expect(direct.resources[index].pixels.len != 0);
+        if (id != direct.color_current and id != direct.color_held)
+            try std.testing.expect(direct.color_resources[index].pixels.len != 0);
+        if (id != direct.graphics_current and id != direct.graphics_held)
+            try std.testing.expect(direct.graphics_cuts[index].pixels.len != 0);
+    }
+    const current_alpha = direct.resources[direct.resource_current].pixels;
+    const current_color = direct.color_resources[direct.color_current].pixels;
+    const current_graphics = direct.graphics_cuts[direct.graphics_current].images;
+    const current_commands = row.blocks[row.current].commands;
+    direct.releaseSpareStorage();
+    direct.releaseSpareStorage();
+    try std.testing.expectEqualSlices(u8, alpha, held.atlas_pixels);
+    try std.testing.expectEqualSlices(u8, color, held.color_atlas_pixels);
+    try std.testing.expectEqualDeep(commands, held.glyphs[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, held.graphics.images[0].pixels);
+    try std.testing.expectEqual(current_alpha.ptr, direct.resources[direct.resource_current].pixels.ptr);
+    try std.testing.expectEqual(current_color.ptr, direct.color_resources[direct.color_current].pixels.ptr);
+    try std.testing.expectEqual(current_graphics.ptr, direct.graphics_cuts[direct.graphics_current].images.ptr);
+    try std.testing.expectEqual(current_commands.ptr, row.blocks[row.current].commands.ptr);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, current_graphics[0].pixels);
+    for (row.blocks, 0..) |block, index| {
+        const id: u2 = @intCast(index);
+        if (id != row.current and id != row.held) try std.testing.expectEqual(@as(usize, 0), block.commands.len);
+    }
+    for (0..direct.resources.len) |index| {
+        const id: u2 = @intCast(index);
+        if (id != direct.resource_current and id != direct.resource_held)
+            try std.testing.expectEqual(@as(usize, 0), direct.resources[index].pixels.len);
+        if (id != direct.color_current and id != direct.color_held)
+            try std.testing.expectEqual(@as(usize, 0), direct.color_resources[index].pixels.len);
+        if (id != direct.graphics_current and id != direct.graphics_held)
+            try std.testing.expectEqual(@as(usize, 0), direct.graphics_cuts[index].pixels.len);
+    }
+
+    // A fresh publication may reuse the released storage even while the old
+    // immutable cut remains pinned.
+    try direct.resetAtlas();
+    try std.testing.expect((try direct.vt.feed("\x1b[HD😀\x1b_Ga=d,d=A,q=2\x1b\\\x1b_Ga=T,f=32,s=1,v=1,i=59,C=1,q=2;AP8A/w==\x1b\\")).stateChanged());
+    try direct.flush();
+    try std.testing.expectEqualSlices(u8, color, held.color_atlas_pixels);
+    try std.testing.expectEqualDeep(commands, held.glyphs[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, held.graphics.images[0].pixels);
+    direct.release();
+    pinned = false;
+    direct.releaseSpareStorage();
+    const fresh = try direct.hold();
+    defer direct.release();
+    try std.testing.expect(fresh.content_revision > held.content_revision);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, fresh.graphics.images[0].pixels);
+    direct.releaseSpareStorage();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, fresh.graphics.images[0].pixels);
+}
+
 test "direct output borrows one canonical VT and survives producer resize" {
     const vt = @import("howl_vt");
     const Candidate = @import("output_state").State(false);

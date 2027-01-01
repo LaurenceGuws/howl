@@ -127,6 +127,15 @@ const Slot = struct {
     held: ?u2 = null,
     generation: u64 = 0,
     damage: ?RowDamage = null,
+
+    fn releaseSpareStorage(self: *Slot, allocator: std.mem.Allocator) void {
+        for (&self.blocks, 0..) |*block, index| {
+            const id: u2 = @intCast(index);
+            if (id == self.current or id == self.held) continue;
+            allocator.free(block.commands);
+            block.* = .{};
+        }
+    }
 };
 // Only identity not already retained by the pin's resource/block indices.
 // Visual context changes on accepted geometry, view, presentation, graphics,
@@ -589,6 +598,26 @@ pub fn State(comptime instrumented: bool) type {
             self.config_pending = true;
             destroyWorking(self.allocator, old_atlas, old_shapes, old_raster, old_shared);
         }
+        /// Free unpublished staging storage. Current and held cuts retain
+        /// their exact identities and contents; subsequent flushes grow on demand.
+        pub fn releaseSpareStorage(self: *Candidate) void {
+            for (&self.slots) |*slot| slot.releaseSpareStorage(self.allocator);
+            self.cursor_slot.releaseSpareStorage(self.allocator);
+            for (0..self.resources.len) |index| {
+                const id: u2 = @intCast(index);
+                if (id != self.resource_current and id != self.resource_held) {
+                    self.allocator.free(self.resources[index].pixels);
+                    self.resources[index] = .{};
+                }
+                if (id != self.color_current and id != self.color_held) {
+                    self.allocator.free(self.color_resources[index].pixels);
+                    self.color_resources[index] = .{};
+                }
+                if (id != self.graphics_current and id != self.graphics_held)
+                    self.graphics_cuts[index].deinit(self.allocator);
+            }
+        }
+
         /// Destroys unleased state and its private allocations, never borrowed fonts.
         pub fn deinit(self: *Candidate) void {
             std.debug.assert(!self.leased);

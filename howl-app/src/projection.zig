@@ -76,6 +76,11 @@ pub const Projection = struct {
         try self.direct.flush();
     }
 
+    /// Release unused staging under the same serialization as prepare.
+    pub fn releaseSpareStorage(self: *Projection) void {
+        self.direct.releaseSpareStorage();
+    }
+
     /// Retain the old Text/output owner until all fallible work succeeds.
     /// Font staging can wait on a shared Text claim, matching the current app contract.
     /// The caller serializes this with canonical service and output preparation.

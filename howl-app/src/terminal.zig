@@ -277,9 +277,9 @@ pub const Terminal = opaque {
         owned.frame_mutex.lockUncancelable(owned.io);
         defer {
             owned.frame_mutex.unlock(owned.io);
-            // A producer may have skipped this short transfer mutex while credit was ready.
-            // Retiring the pin must not strand a pending projection in the idle poll.
-            if (owned.credit.load(.acquire) == .available) owned.wake();
+            // A worker may have skipped preparation or hidden storage retirement
+            // while this transfer mutex was held. Wake its pending turn.
+            if (owned.credit.load(.acquire) == .available or !owned.visible.load(.acquire)) owned.wake();
         }
         try owned.projection.release(lease);
     }
@@ -397,6 +397,9 @@ const State = struct {
     color_preference: vt.Terminal.ColorSchemePreference = .dark,
     preference_pending: bool = false,
     visible: std.atomic.Value(bool) = .init(true),
+    // A prepare attempt can allocate unpublished storage. Retire that
+    // storage once while hidden, without waiting on a GUI transfer.
+    projection_spares_pending: bool = false,
     // Last admitted protocol fact and capacity-notification latch. Both are
     // protected by the existing intent FIFO mutex, not the projection flag.
     visibility_admitted: bool = true,
@@ -515,7 +518,7 @@ const State = struct {
         self.frame_mutex.lockUncancelable(self.io);
         defer {
             self.frame_mutex.unlock(self.io);
-            if (self.credit.load(.acquire) == .available) self.wake();
+            if (self.credit.load(.acquire) == .available or !self.visible.load(.acquire)) self.wake();
         }
         if (!self.new_frame.load(.acquire)) return null;
         const lease = try self.projection.replaceWithDamage(if (previous) |lease| lease.* else null, hint, budget);
@@ -1159,6 +1162,11 @@ const State = struct {
         // Only this turn's failed text claim earns a retry deadline.
         self.store_busy = false;
         var published = false;
+        if (!self.visible.load(.acquire) and self.projection_spares_pending and self.frame_mutex.tryLock()) {
+            self.projection.releaseSpareStorage();
+            self.projection_spares_pending = false;
+            self.frame_mutex.unlock(self.io);
+        }
         const blocked = if (self.blocked_presentation) |failed|
             failed.content_sequence == observation.contentSequence() and failed.history_offset == self.viewport.offset
         else
@@ -1170,6 +1178,7 @@ const State = struct {
             if (!self.frame_mutex.tryLock()) return result;
             defer self.frame_mutex.unlock(self.io);
             std.debug.assert(self.credit.swap(.spent, .acq_rel) == .available);
+            self.projection_spares_pending = true;
             self.projection.prepare(self.viewport.offset) catch |failure| {
                 if (failure == error.PresentationBusy) {
                     self.store_busy = true;
@@ -2119,18 +2128,22 @@ test "canonical failure rejects or releases borrowed configuration before its ca
     try std.testing.expect(owner.snapshot().failure != null);
 }
 
-test "releasing a held cut wakes an idle producer that skipped the transfer mutex" {
+test "releasing a held cut wakes idle publication and hidden storage retirement" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
         .shell = "/bin/sh",
-        .command = "stty -echo; printf 'A\\033]0;READY\\007'; read line; printf 'B\\033]0;DONE\\007'; sleep 30",
+        .command = "stty -echo; printf 'A\\033]0;READY\\007'; read line; printf 'B\\033]0;DONE\\007'; read line; printf 'C\\033]0;HIDDEN\\007'; sleep 30",
         .rows = 4,
         .columns = 20,
     }, testPresentation(), null, true);
     defer owner.destroy();
     try waitTitle(owner, "READY");
     const held = try waitFrame(owner, null, null);
+    var held_live = true;
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This test must retire its initial pin even if a later proof fails.
+    defer if (held_live) owner.releaseFrame(held) catch unreachable;
     const before = held.snapshot.terminal_revision;
     owner.state().frame_mutex.lockUncancelable(threaded.io());
     var locked = true;
@@ -2147,11 +2160,37 @@ test "releasing a held cut wakes an idle producer that skipped the transfer mute
     // The release itself supplies the only post-content wake. No test-only wake
     // and no new canonical input may rescue a missed producer turn.
     try owner.releaseFrame(held);
+    held_live = false;
     const next = try waitFrame(owner, null, null);
+    var next_live = true;
     // zig-audit: acknowledge catch_unreachable
     // reason: This test owns the sole new pin and releases it before teardown.
-    defer owner.releaseFrame(next) catch unreachable;
+    defer if (next_live) owner.releaseFrame(next) catch unreachable;
     try std.testing.expect(next.snapshot.terminal_revision > before);
+
+    // Hide while the transfer lock excludes projection mutation. Canonical
+    // progress must continue, and releasing the pin must wake retirement
+    // even though there is no new visible-frame credit.
+    const worker = owner.state();
+    {
+        worker.frame_mutex.lockUncancelable(threaded.io());
+        defer worker.frame_mutex.unlock(threaded.io());
+        try owner.setVisible(false);
+        try owner.submit(.{ .input = .{ .bytes = "GO\n" } });
+        try waitTitle(owner, "HIDDEN");
+        try std.testing.expect(worker.projection_spares_pending);
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(20), .awake);
+    }
+    try owner.releaseFrame(next);
+    next_live = false;
+    for (0..5000) |_| {
+        worker.frame_mutex.lockUncancelable(threaded.io());
+        const pending = worker.projection_spares_pending;
+        worker.frame_mutex.unlock(threaded.io());
+        if (!pending) return;
+        try std.Io.sleep(threaded.io(), .fromMilliseconds(1), .awake);
+    }
+    return error.HiddenStorageNotRetired;
 }
 
 test "a stalled backend lease transfer cannot pace canonical output; no-frame preserves the accepted lease" {
