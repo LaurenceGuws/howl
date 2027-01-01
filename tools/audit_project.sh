@@ -33,6 +33,8 @@ for root_public in "${root_publics[@]}"; do
     fi
 done
 
+# Process substitution would hide a failed traversal from the audit.
+sources=$(find howl-vt/src howl-pty/src -type f -name '*.zig' -print | sort)
 while IFS= read -r file; do
     if ! head -n 1 "$file" | grep -q '^//!'; then
         printf '%s:1: missing file owner contract\n' "$file"
@@ -71,15 +73,17 @@ while IFS= read -r file; do
         { previous = $0 }
         END { exit failed }
     ' "$file" || status=1
-done < <(find howl-vt/src howl-pty/src -type f -name '*.zig' -print | sort)
+done <<< "$sources"
 
 # Empty lifecycle names preserve no behavior or ownership and therefore add no contract.
 empty_lifecycle_pattern='^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+(deinit|reset|clear)'
 empty_lifecycle_pattern+='[[:space:]]*\([^)]*\)[^{]*\{[[:space:]]*\}[[:space:]]*$'
-while IFS=: read -r file line _; do
-    printf '%s:%s: empty lifecycle hook\n' "$file" "$line"
+if grep -rnE "$empty_lifecycle_pattern" howl-vt/src --include='*.zig'; then
+    printf 'empty lifecycle hook in howl-vt/src\n' >&2
     status=1
-done < <(grep -RnE "$empty_lifecycle_pattern" howl-vt/src --include='*.zig' || true)
+else
+    [[ $? == 1 ]] || { echo 'lifecycle scan failed' >&2; exit 1; }
+fi
 
 # Canonical machinery never imports Server communications or client ownership.
 # The workspace may build every consumer; each core package remains independent.
