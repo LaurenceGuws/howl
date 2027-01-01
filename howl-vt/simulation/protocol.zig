@@ -378,7 +378,11 @@ fn runTerminal(gpa: std.mem.Allocator, bytes: []const u8, mode: FeedMode, rand: 
     var terminal = try Terminal.initWithHistory(gpa, 24, 80, 256);
     defer terminal.deinit();
 
-    try feedBytesToTerminal(&terminal, bytes, mode, rand, max_chunk_len);
+    feedBytesToTerminal(&terminal, bytes, mode, rand, max_chunk_len) catch |err| {
+        if (err == error.ConsequencePressure)
+            std.debug.print("undrained terminal consequence queue full; terminal comparison incomplete\n", .{});
+        return err;
+    };
     return digestTerminal(&terminal);
 }
 

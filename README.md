@@ -149,6 +149,14 @@ trial. The seed accepts an unsigned decimal 64-bit integer or a full
 fixed seeds and rejects seed and event-limit overrides; select protocol or
 scrollback for a parameterized replay.
 
+Both `--events-max N` and `--events-max=N` reject out-of-range counts before
+running. Protocol accepts 1–4096 operations **per case** (32 cases, default
+64). Scrollback accepts 1–512 churn steps after warmup (default 400).
+These are replay budgets, not guarantees of success: protocol deliberately
+feeds the terminal without a host draining its consequence queue.
+`ConsequencePressure` stops the comparison with a nonzero exit; it does not
+mean the feed modes produced different terminal states.
+
 The development-only app benchmark is available through `zig build benchmark:app -- doctor`.
 See [the racing track](howl-app/bench/README.md) for workloads and receipts.
 

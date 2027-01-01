@@ -19,11 +19,6 @@ const CLIArgs = struct {
     events_max: ?EventMax = null,
 };
 
-fn argCount(argv: []const [:0]const u8) u16 {
-    std.debug.assert(argv.len <= std.math.maxInt(u16));
-    return @intCast(argv.len);
-}
-
 /// Runs the selected deterministic VT simulation.
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -68,37 +63,54 @@ fn mainScrollback(gpa: std.mem.Allocator, cli_args: CLIArgs) !void {
 fn parseArgs(argv: []const [:0]const u8) !CLIArgs {
     var result = CLIArgs{ .simulation = .smoke };
     var positional: [2][]const u8 = undefined;
-    var positional_len: u8 = 0;
-    const argc = argCount(argv);
+    var positional_len: usize = 0;
 
-    var i: u16 = 1;
-    while (i < argc) : (i += 1) {
-        const arg = argv[@intCast(i)];
-        if (std.mem.startsWith(u8, arg, "--events-max=")) {
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--events-max") or std.mem.startsWith(u8, arg, "--events-max=")) {
             if (result.events_max != null) return error.DuplicateEventsMax;
-            result.events_max = std.fmt.parseUnsigned(EventMax, arg["--events-max=".len..], 10) catch return error.InvalidEventsMax;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--events-max")) {
-            if (result.events_max != null) return error.DuplicateEventsMax;
-            i += 1;
-            if (i >= argc) return error.MissingEventsMax;
-            result.events_max = std.fmt.parseUnsigned(EventMax, argv[@intCast(i)], 10) catch return error.InvalidEventsMax;
+            const value = if (arg.len == "--events-max".len) separate: {
+                i += 1;
+                if (i >= argv.len) return error.MissingEventsMax;
+                break :separate argv[i];
+            } else arg["--events-max=".len..];
+            result.events_max = std.fmt.parseUnsigned(EventMax, value, 10) catch return error.InvalidEventsMax;
             continue;
         }
         if (positional_len >= positional.len) return error.InvalidArguments;
-        positional[@intCast(positional_len)] = arg;
+        positional[positional_len] = arg;
         positional_len += 1;
     }
 
     if (positional_len > 0) {
         result.simulation = std.meta.stringToEnum(Simulation, positional[0]) orelse return error.UnknownSimulation;
     }
-    if (result.simulation == .smoke and (positional_len > 1 or result.events_max != null)) {
-        return error.SmokeUsesFixedWorkload;
+    if (result.simulation == .smoke and positional_len > 1) return error.SmokeUsesFixedWorkload;
+    if (result.events_max) |count| {
+        // Protocol reserves 16 bytes per op in each of 32 cases. Scrollback
+        // reflows and hashes the warmed history on every churn step.
+        const limit: EventMax = switch (result.simulation) {
+            .smoke => return error.SmokeUsesFixedWorkload,
+            .protocol => 4096,
+            .scrollback => 512,
+        };
+        if (count == 0 or count > limit) return error.InvalidEventsMax;
     }
-    if (positional_len >= 2) {
-        result.seed = try scrollback.parseSeed(positional[1]);
-    }
+    if (positional_len == 2) result.seed = try scrollback.parseSeed(positional[1]);
     return result;
+}
+
+test "simulation accepts exact workload boundaries without clamping" {
+    const expectError = std.testing.expectError;
+    try std.testing.expectEqual(@as(?EventMax, 4096), (try parseArgs(&.{ "sim", "protocol", "--events-max=4096" })).events_max);
+    try std.testing.expectEqual(@as(?EventMax, 512), (try parseArgs(&.{ "sim", "scrollback", "--events-max", "512" })).events_max);
+    try expectError(error.InvalidEventsMax, parseArgs(&.{ "sim", "protocol", "--events-max", "4097" }));
+    try expectError(error.InvalidEventsMax, parseArgs(&.{ "sim", "scrollback", "--events-max=513" }));
+    for ([_][:0]const u8{ "protocol", "scrollback" }) |lane| {
+        try expectError(error.InvalidEventsMax, parseArgs(&.{ "sim", lane, "--events-max=0" }));
+        try expectError(error.InvalidEventsMax, parseArgs(&.{ "sim", lane, "--events-max", "4294967295" }));
+    }
+    try expectError(error.SmokeUsesFixedWorkload, parseArgs(&.{ "sim", "smoke", "--events-max=1" }));
+    try expectError(error.DuplicateEventsMax, parseArgs(&.{ "sim", "protocol", "--events-max=1", "--events-max", "2" }));
 }
