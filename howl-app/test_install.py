@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Run with a disposable parent directory: python3 test_install.py PATH."""
+if not __debug__:
+    raise SystemExit("This test requires Python assertions; disable optimization")
+
 import os
 import re
 from pathlib import Path

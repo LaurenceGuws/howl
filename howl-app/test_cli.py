@@ -1,4 +1,7 @@
 """Exercise the actual executable with no desktop or user configuration access."""
+if not __debug__:
+    raise SystemExit("This test requires Python assertions; disable optimization")
+
 import json
 import os
 from pathlib import Path
