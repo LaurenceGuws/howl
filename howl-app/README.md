@@ -336,8 +336,9 @@ queries/opt-in notifications follow the configured terminal background.
 The worker queues bounded desktop replies. The application owns clipboard,
 drop, hyperlink, attention and input-method effects as described below.
 
-The desktop artifact and its proofs use LLVM code generation with the selfhost
-linker. On Zig 0.17.0-dev.1980+e78ea8f2c, matched live btop work reproduced similar
+Optimized Linux desktop artifacts use LLVM code generation with the selfhost
+linker. Linux tests use native Zig code generation and linking. On Zig
+0.17.0-dev.1980+e78ea8f2c, matched live btop work reproduced similar
 publication/presentation counts in app and Odin; switching app code generation
 reduced worker CPU substantially. Standalone core package build policies remain
 unchanged. ReleaseSafe retains bounds and safety checks.
@@ -347,6 +348,20 @@ zig build install check test -Doptimize=ReleaseSafe
 
 This is a qualification mode, not Home's accepted interactive dogfood mode.
 See the Home dogfood rule under desktop installation below.
+
+The Windows terminal worker proof runs the actual shared worker, ConPTY shell,
+host notification and borrowed Text frame lifecycle independently of a window.
+Cross-build it from this package with the tracked compiler.
+
+```sh
+zig build test-build:input -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+```
+
+Copy the installed `bin` tree to Windows and run `howl-worker-win32.exe` from
+that directory so the tracked `testdata/primary.ttf` fixture resolves. The
+font-linked worker proof uses Wattle Text's scoped LLVM/LLD exception for the
+native COFF linker's `NAME_EXPORTAS` limitation. The Win32 CPU window host is
+the next application qualification gate.
 
 ## Rendering
 

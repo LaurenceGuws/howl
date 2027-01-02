@@ -7,13 +7,14 @@ const unicode_build = @import("wattle_unicode");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const win32 = target.result.os.tag == .windows;
     const renderer_selection = b.option(enum { cpu, compute, compute_direct, gles }, "renderer", "Select CPU, Vulkan compute copy, direct compute export or GLES") orelse .cpu;
     const gpu_window = renderer_selection != .cpu;
     const gles_window = renderer_selection == .gles;
     const vulkan_window = gpu_window and !gles_window;
     const pane_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real GPU pane proof") orelse false;
     const vulkan_proof = pane_proof and !gles_window;
-    const bundled = b.option(bool, "text-bundled", "Build private FreeType and HarfBuzz through Wattle Text") orelse false;
+    const bundled = b.option(bool, "text-bundled", "Build private FreeType and HarfBuzz through Wattle Text") orelse win32;
     const headers = b.addWriteFiles();
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
@@ -68,13 +69,25 @@ pub fn build(b: *std.Build) void {
     const output_tests = b.addTest(.{ .name = "howl-app-direct-output-ownership", .root_module = output_proof, .use_llvm = false, .use_lld = false });
     // Compile the independent no-window proof in check; run it on explicit
     // request. The application test root already runs these same test bodies.
-    const input_proof = b.createModule(.{ .root_source_file = b.path("src/input.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const input_proof = b.createModule(.{ .root_source_file = b.path(if (win32) "src/terminal.zig" else "src/input.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "test_fonts" }) |name|
         input_proof.addImport(name, root.import_table.get(name).?);
-    const input_tests = b.addTest(.{ .name = "howl-input", .root_module = input_proof, .use_llvm = false, .use_lld = false });
+    const font_linker = text_build.fontProofNeedsLlvm(target);
+    const input_tests = b.addTest(.{
+        .name = if (win32) "howl-worker-win32" else "howl-input",
+        .root_module = input_proof,
+        .filters = if (win32) &.{"Win32 terminal worker"} else &.{},
+        .use_llvm = font_linker,
+        .use_lld = font_linker,
+    });
     const input_run = b.addRunArtifact(input_tests);
     b.step("test:input", "Prove terminal worker and shared input ownership without a GUI library").dependOn(&input_run.step);
-    const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle }, .wattle), .dmabuf = gpu_window, .input = true });
+    if (win32) {
+        const input_build = b.step("test-build:input", "Build the Windows terminal worker proof and its font fixture");
+        input_build.dependOn(&b.addInstallArtifact(input_tests, .{}).step);
+        input_build.dependOn(&b.addInstallFileWithDir(text.namedLazyPath("wattle_text_test_font"), .bin, "testdata/primary.ttf").step);
+    }
+    const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle, win32 }, if (win32) .win32 else .wattle), .dmabuf = gpu_window, .input = !win32 });
     // Settings accepts 4095 committed bytes and the app preedit limit is
     // 1024. The exact same VT Unicode and low-level Text identities
     // compose the bounded visual presentation for every renderer.
@@ -90,9 +103,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(unicode_build.addBidiProof(b, bidi));
     test_step.dependOn(text_build.addLineProof(b, text.path("."), target, optimize, line, text.module("wattle_text"), text.module("wattle_text_test_fonts")));
     test_step.dependOn(text_build.addVisualProof(b, text.path("."), target, optimize, visual, text.module("wattle_text_test_fonts")));
-    root.addImport("wattle_window", window.module("wattle_window"));
+    root.addImport("wattle_window", window.module(if (win32) "wattle_window_win32" else "wattle_window"));
     const platform = b.dependency("wattle_platform", .{ .target = target, .optimize = optimize });
-    root.addImport("wattle_platform", platform.module("wattle_platform"));
+    root.addImport("wattle_platform", platform.module(if (win32) "wattle_platform_win32" else "wattle_platform"));
     root.addImport("wattle_render", ui.module("wattle_render"));
     root.addImport("wattle_ui", presentation);
     root.addImport("wattle_text_visual", visual);

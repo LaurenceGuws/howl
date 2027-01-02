@@ -14,6 +14,8 @@ const selection = @import("selection.zig");
 const find = @import("find.zig");
 const desktop = @import("desktop.zig");
 const posix = std.posix;
+const win32 = @import("builtin").os.tag == .windows;
+const WaitError = if (win32) error{WaitFailed} else posix.PollError;
 
 /// Host-owned text after the terminal worker releases its lock.
 pub const ClipboardSets = struct {
@@ -71,7 +73,7 @@ const Copy = struct {
 
 /// Exact failures produced by this terminal worker's owned operations.
 pub const Failure = pty_vt.InputError || pty_vt.ResizeError ||
-    pty_vt.ServiceError || std.posix.PollError || consequences.Error;
+    pty_vt.ServiceError || WaitError || consequences.Error;
 
 /// Projection failure stays separate from canonical I/O and never stops PTY/VT service.
 pub const PresentationFailure = @import("output_state").State(false).FlushError || error{HostNotification};
@@ -134,7 +136,7 @@ pub const Status = struct {
 // zig-audit: acknowledge opaque_type
 // reason: The terminal worker's canonical PTY/VT and queue ownership must be inaccessible to the graphical consumer.
 pub const Terminal = opaque {
-    /// Borrow the optional nonblocking display eventfd through worker shutdown.
+    /// Borrow the optional nonblocking display notification through worker shutdown.
     /// Roll back partial PTY, VT and presentation construction on failure.
     pub fn create(
         allocator: std.mem.Allocator,
@@ -142,7 +144,7 @@ pub const Terminal = opaque {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        notification: ?std.posix.fd_t,
+        notification: ?host_wake.Descriptor,
         initially_visible: bool,
     ) !*Terminal {
         return createSelected(allocator, io, environ, launch, presentation, notification, initially_visible, null);
@@ -156,7 +158,7 @@ pub const Terminal = opaque {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        notification: ?std.posix.fd_t,
+        notification: ?host_wake.Descriptor,
         initially_visible: bool,
         broker: ?*clipboard_broker.Broker,
     ) !*Terminal {
@@ -170,7 +172,7 @@ pub const Terminal = opaque {
         return self.state().occurrence_identity;
     }
 
-    /// Wake the worker's existing eventfd after a main-thread broker decision.
+    /// Wake the worker after a main-thread broker decision.
     pub fn wakeClipboard(self: *Terminal) void {
         self.state().wake();
     }
@@ -372,8 +374,8 @@ const State = struct {
     pty_vt: *pty_vt.PtyVt,
     projection: *projection.Projection,
     history_capacity: u16,
-    wake_fd: posix.fd_t,
-    notification: ?std.posix.fd_t,
+    wake_descriptor: host_wake.Descriptor,
+    notification: ?host_wake.Descriptor,
     thread: ?std.Thread = null,
     mutex: std.Io.Mutex = .init,
     request_completed: std.Io.Condition = .init,
@@ -440,7 +442,7 @@ const State = struct {
         environ: std.process.Environ,
         launch: pty_vt.Launch,
         presentation: app_presentation.Config,
-        notification: ?std.posix.fd_t,
+        notification: ?host_wake.Descriptor,
         initially_visible: bool,
         broker: ?*clipboard_broker.Broker,
     ) !*State {
@@ -480,7 +482,7 @@ const State = struct {
             .history_capacity = launch.history_rows,
             .program_status_index = host_status.Index.init(allocator),
             .color_preference = desktop.colorPreference(launch.color_defaults.background),
-            .wake_fd = fd,
+            .wake_descriptor = fd,
             .notification = notification,
             .visible = .init(initially_visible),
             .visibility_admitted = initially_visible,
@@ -499,7 +501,7 @@ const State = struct {
         if (self.thread) |thread| thread.join();
         self.cancelPending();
         self.program_status_index.deinit();
-        host_wake.close(self.wake_fd);
+        host_wake.close(self.wake_descriptor);
         if (self.clipboard) |set| self.allocator.free(set.bytes);
         if (self.primary) |set| self.allocator.free(set.bytes);
         self.projection.destroy();
@@ -1286,7 +1288,7 @@ const State = struct {
             const retry_after_scalar_recovery = scalar_was_blocked and !self.pty_vt.inputBlocked();
             const retry_preference = self.preference_pending and
                 (self.pty_vt.terminal.replyBytes().len < replies_before or self.consequence_worked);
-            var timeout: i32 = if (result.stream_closed and result.child_exit == null) 50 else -1;
+            var timeout: i32 = if (!win32 and result.stream_closed and result.child_exit == null) 50 else -1;
             for ([_]?i32{
                 self.output_gate.waitMs(now),
                 self.clipboardWaitMs(now),
@@ -1312,13 +1314,19 @@ const State = struct {
             // A blocked clipboard head does not admit more child bytes,
             // but a PTY hangup must still revoke its pending host authority.
             const watch_clipboard = self.broker != null and !self.clipboard_retired;
+            if (win32) {
+                const readiness = try self.waitWindows(can_read, can_write, watch_clipboard, result.child_exit == null, timeout);
+                readable = readiness.readable;
+                writable = readiness.writable;
+                continue;
+            }
             var fds = [_]posix.pollfd{
                 .{
                     .fd = if (!can_read and !can_write and !watch_clipboard) -1 else try self.pty_vt.descriptor(),
                     .events = (if (can_read) @as(i16, posix.POLL.IN | posix.POLL.HUP) else 0) | (if (can_write) @as(i16, posix.POLL.OUT) else 0),
                     .revents = 0,
                 },
-                .{ .fd = self.wake_fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake_descriptor, .events = posix.POLL.IN, .revents = 0 },
             };
             // zig-audit: acknowledge discard
             // reason: Readiness is consumed from each exact revents mask below; the aggregate ready count adds no authority.
@@ -1331,6 +1339,57 @@ const State = struct {
         }
     }
 
+    fn waitWindows(self: *State, can_read: bool, can_write: bool, watch_clipboard: bool, child_running: bool, timeout_ms: i32) !struct { readable: bool, writable: bool } {
+        var handles: [3]std.os.windows.HANDLE = undefined;
+        handles[0] = self.wake_descriptor;
+        var count: usize = 1;
+        var timeout = timeout_ms;
+        if (can_read) {
+            handles[count] = try self.pty_vt.descriptor();
+            count += 1;
+        } else if (watch_clipboard) {
+            // An already buffered chunk cannot prove closure. Wait for a
+            // pending completion once, then omit it until read admission.
+            const readiness = self.pty_vt.transport.outputReadiness() catch |failure| switch (failure) {
+                error.Interrupted => .pending,
+                else => return failure,
+            };
+            switch (readiness) {
+                .pending => {
+                    handles[count] = try self.pty_vt.descriptor();
+                    count += 1;
+                },
+                .closed => timeout = 0,
+                .readable => {},
+            }
+        }
+        if (child_running) {
+            handles[count] = try self.pty_vt.transport.childDescriptor();
+            count += 1;
+        }
+        // ConPTY input admits exact nonblocking byte counts. Only pending
+        // input earns a one-shot retry; an idle pane has no recurring timer.
+        if (can_write) timeout = if (timeout < 0) 1 else @min(timeout, 1);
+        const selected = try host_wake.waitWindows(handles[0..count], timeout);
+        // The wake event is auto-reset. No second drain can consume a newer
+        // notification between this wait and the next worker turn.
+        const readiness = if (can_read or watch_clipboard)
+            self.pty_vt.transport.outputReadiness() catch |failure| switch (failure) {
+                error.Interrupted => .pending,
+                else => return failure,
+            }
+        else
+            .pending;
+        if (readiness == .closed) {
+            self.pty_vt.markWriteClosed();
+            if (watch_clipboard) self.retireClipboard();
+        }
+        return .{
+            .readable = (can_read and readiness != .pending) or self.pty_vt.bufferedOutputRunnable(),
+            .writable = can_write or selected == 0,
+        };
+    }
+
     fn notify(self: *State) void {
         const notification = self.notification orelse return;
         if (!host_wake.signal(notification)) {
@@ -1341,9 +1400,9 @@ const State = struct {
     }
 
     fn wake(self: *State) void {
-        if (!host_wake.signal(self.wake_fd)) {
+        if (!host_wake.signal(self.wake_descriptor)) {
             // zig-audit: acknowledge panic
-            // reason: This live State exclusively owns the eventfd until join; unexpected failure violates descriptor ownership.
+            // reason: This live State exclusively owns the notification target until join; failure violates ownership.
             @panic("terminal wake descriptor failed");
         }
     }
@@ -1351,9 +1410,9 @@ const State = struct {
     fn drainWake(self: *State) void {
         // zig-audit: acknowledge discard
         // reason: Readiness is coalesced; the accumulated counter value carries no semantic work.
-        _ = host_wake.drain(self.wake_fd) catch {
+        _ = host_wake.drain(self.wake_descriptor) catch {
             // zig-audit: acknowledge panic
-            // reason: The worker exclusively reads its live eventfd until join.
+            // reason: The worker exclusively consumes its live notification until join.
             @panic("terminal wake drain failed");
         };
     }
@@ -1407,6 +1466,116 @@ fn waitTitle(owner: *Terminal, title: []const u8) !void {
         try std.Io.sleep(owner.state().io, .fromMilliseconds(1), .awake);
     }
     return error.Timeout;
+}
+
+fn waitWindowsStatus(owner: *Terminal, notification: host_wake.Descriptor, title: ?[]const u8) !Status {
+    const io = owner.state().io;
+    const deadline = std.Io.Clock.awake.now(io).toNanoseconds() + 10 * std.time.ns_per_s;
+    while (true) {
+        const status = owner.snapshot();
+        if (status.failure) |failure| return failure;
+        if (title) |expected| {
+            if (std.mem.indexOf(u8, status.title[0..status.title_len], expected) != null) return status;
+            if (status.closed) return error.ChildExited;
+        } else if (status.closed and status.child_exit != null) return status;
+        const remaining = deadline - std.Io.Clock.awake.now(io).toNanoseconds();
+        if (remaining <= 0) return error.Timeout;
+        const ms = @divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        // The event is a coalesced notification; the next snapshot owns the facts.
+        if (try host_wake.waitWindows(&.{notification}, @intCast(ms)) == null) return error.Timeout;
+    }
+}
+
+extern "kernel32" fn GetThreadTimes(thread: std.os.windows.HANDLE, creation: *std.os.windows.FILETIME, exit: *std.os.windows.FILETIME, kernel: *std.os.windows.FILETIME, user: *std.os.windows.FILETIME) callconv(.winapi) std.os.windows.BOOL;
+
+fn windowsThreadTime(thread: std.Thread) !u64 {
+    var creation: std.os.windows.FILETIME = undefined;
+    var exit: std.os.windows.FILETIME = undefined;
+    var kernel: std.os.windows.FILETIME = undefined;
+    var user: std.os.windows.FILETIME = undefined;
+    if (!GetThreadTimes(thread.getHandle(), &creation, &exit, &kernel, &user).toBool()) return error.ThreadTime;
+    const kernel_ticks = (@as(u64, kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime;
+    const user_ticks = (@as(u64, user.dwHighDateTime) << 32) | user.dwLowDateTime;
+    return kernel_ticks + user_ticks;
+}
+
+fn windowsIdleCpu(owner: *Terminal) !u64 {
+    const io = owner.state().io;
+    try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    const before = try windowsThreadTime(owner.state().thread.?);
+    try std.Io.sleep(io, .fromMilliseconds(500), .awake);
+    const ticks = (try windowsThreadTime(owner.state().thread.?)) - before;
+    try std.testing.expect(ticks < 50 * 10_000);
+    return ticks / 10;
+}
+
+test "Win32 terminal worker runs a real shell with hidden canonical progress and immutable frames" {
+    if (!win32) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var environ = try std.process.Environ.createMap(std.testing.environ, allocator);
+    defer environ.deinit();
+    const shell = environ.get("ComSpec") orelse return error.MissingCommandShell;
+    const notification = try host_wake.open();
+    defer host_wake.close(notification);
+    const owner = try Terminal.create(allocator, threaded.io(), std.testing.environ, .{
+        .shell = shell,
+        .arguments = &.{ "/D", "/Q", "/K", "title HOWL_READY" },
+        .rows = 24,
+        .columns = 80,
+        .history_rows = 64,
+    }, testPresentation(), notification, false);
+    defer owner.destroy();
+    const ready = try waitWindowsStatus(owner, notification, "HOWL_READY");
+
+    // The worker must sleep while a hidden shell is idle. Sample its own
+    // kernel/user CPU time rather than the controller or ConPTY processes.
+    std.debug.print("Win32 hidden worker CPU over 500 ms: {d} us\n", .{try windowsIdleCpu(owner)});
+
+    // A burst larger than the native input pipe must pass through the same
+    // bounded worker FIFO. Let the shell itself count every executed command.
+    const increment = "set /a HOWL_COUNT+=1 >nul\r";
+    const batch_commands = 512;
+    const batches = 8;
+    var batch: [increment.len * batch_commands]u8 = undefined;
+    for (0..batch_commands) |index| @memcpy(batch[index * increment.len ..][0..increment.len], increment);
+    try owner.submit(.{ .input = .{ .bytes = "set HOWL_COUNT=0\r" } });
+    for (0..batches) |_| try owner.submit(.{ .input = .{ .bytes = &batch } });
+    try owner.submit(.{ .input = .{ .bytes = "title HOWL_COUNT_%HOWL_COUNT%\r" } });
+    const counted = try waitWindowsStatus(owner, notification, "HOWL_COUNT_4096");
+    try std.testing.expect(counted.revision > ready.revision);
+    std.debug.print("Win32 hidden worker: {d} ordered shell commands, {d} input bytes\n", .{ batch_commands * batches, batch.len * batches });
+
+    try owner.submit(.{ .resize = .{ .rows = 31, .columns = 91 } });
+    try owner.submit(.{ .input = .{ .bytes = "title HOWL_INPUT\r" } });
+    const changed = try waitWindowsStatus(owner, notification, "HOWL_INPUT");
+    try std.testing.expect(changed.revision > counted.revision);
+    try owner.setVisible(true);
+    owner.requestFrame();
+    const held = try waitFrame(owner, null, null);
+    {
+        // zig-audit: acknowledge catch_unreachable
+        // reason: The exact live pin is released before the owner retires, including on test failure.
+        defer owner.releaseFrame(held) catch unreachable;
+        try std.testing.expectEqual(@as(u16, 91), held.snapshot.cols);
+        try std.testing.expectEqual(@as(u16, 31), held.snapshot.rows);
+        var glyph_count: usize = 0;
+        for (held.snapshot.glyphs[0..held.snapshot.rows]) |row| glyph_count += row.len;
+        try std.testing.expect(glyph_count != 0);
+        try owner.submit(.{ .input = .{ .bytes = "title HOWL_HELD\r" } });
+        const advanced = try waitWindowsStatus(owner, notification, "HOWL_HELD");
+        try std.testing.expect(advanced.revision > held.snapshot.terminal_revision);
+    }
+
+    try owner.setVisible(false);
+    try owner.submit(.{ .input = .{ .bytes = "exit 37\r" } });
+    const exited = try waitWindowsStatus(owner, notification, null);
+    try std.testing.expectEqual(pty.ChildExit{ .code = 37 }, exited.child_exit.?);
+    try std.testing.expect(exited.closed);
+    try std.testing.expect(exited.presentation_failure == null);
+    std.debug.print("Win32 retired worker CPU over 500 ms: {d} us\n", .{try windowsIdleCpu(owner)});
+    std.debug.print("Win32 worker: literal shell IO, 80x24 to 91x31, held cut progress, EOF and exit 37\n", .{});
 }
 
 test "OSC 52 sets become coalesced copied desktop facts without pacing canonical service" {
@@ -1469,7 +1638,7 @@ test "projection credit wakes only a waiting worker in either grant order" {
     defer host_wake.close(fd);
     // Only the credit and its descriptor participate in this handshake.
     var state: State = undefined;
-    state.wake_fd = fd;
+    state.wake_descriptor = fd;
     state.credit = .init(.spent);
 
     // A grant before there is work stays available without a service turn.
@@ -1505,7 +1674,7 @@ test "projection retry clears only worker output blockage and restores a credit"
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = fd,
+        .wake_descriptor = fd,
         .notification = null,
         .status = .{ .presentation_failure = error.HostNotification },
         .blocked_presentation = .{ .content_sequence = 9, .history_offset = 2 },
@@ -1539,7 +1708,7 @@ test "selected terminal text survives ordinary output but not admitted CSI line 
         .pty_vt = &pty_vt_state,
         .projection = undefined,
         .history_capacity = 0,
-        .wake_fd = -1,
+        .wake_descriptor = -1,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -1606,7 +1775,7 @@ test "selected terminal text invalidates only when selected rows are rewritten" 
         .pty_vt = &pty_vt_state,
         .projection = undefined,
         .history_capacity = 4,
-        .wake_fd = -1,
+        .wake_descriptor = -1,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -1654,7 +1823,7 @@ test "selection domain refusal is stable before and after row reconciliation" {
             .pty_vt = &pty_vt_state,
             .projection = undefined,
             .history_capacity = 1,
-            .wake_fd = -1,
+            .wake_descriptor = -1,
             .notification = null,
         };
         defer state.program_status_index.deinit();
@@ -1729,7 +1898,7 @@ test "full PTY outbox retains accepted input in FIFO order until capacity return
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = wake_fd,
+        .wake_descriptor = wake_fd,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -1773,7 +1942,7 @@ test "borrowed-control rejection compacts a wrapped queue without retiring later
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = wake_fd,
+        .wake_descriptor = wake_fd,
         .notification = null,
         .head = queue_limit - 2,
     };
@@ -1816,7 +1985,7 @@ test "late accepted input after PTY write closure retires without killing read-s
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = wake_fd,
+        .wake_descriptor = wake_fd,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -3158,7 +3327,7 @@ test "Rex host service preserves all five states across monotonic time without h
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = -1,
+        .wake_descriptor = -1,
         .notification = null,
         .visible = .init(false),
     };
@@ -3448,7 +3617,7 @@ test "visibility FIFO rejects overflow explicitly and resumes the latest rejecte
         .pty_vt = undefined,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = wake_fd,
+        .wake_descriptor = wake_fd,
         .notification = host_fd,
     };
     defer state.program_status_index.deinit();
@@ -3484,7 +3653,7 @@ test "history admission and applied viewport retire atomically for host input ow
         .pty_vt = undefined,
         .projection = undefined,
         .history_capacity = 8,
-        .wake_fd = fd,
+        .wake_descriptor = fd,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -3531,7 +3700,7 @@ test "visibility FIFO retains a transition under reply pressure before later inp
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 0,
-        .wake_fd = wake_fd,
+        .wake_descriptor = wake_fd,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -3636,7 +3805,7 @@ test "Contour holds immutable text palette and cursor while servicing queries th
         .pty_vt = pty_vt_state,
         .projection = output_owner,
         .history_capacity = 8,
-        .wake_fd = fd,
+        .wake_descriptor = fd,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -3723,7 +3892,7 @@ test "legacy and DEC synchronized begins refresh the bounded host deadline witho
         .pty_vt = pty_vt_state,
         .projection = undefined,
         .history_capacity = 0,
-        .wake_fd = -1,
+        .wake_descriptor = -1,
         .notification = null,
         .visible = .init(false),
     };
@@ -3914,7 +4083,7 @@ test "Kitty paste event retries atomically behind replies and excludes bracketed
         .occurrence_identity = owner,
         .projection = undefined,
         .history_capacity = 0,
-        .wake_fd = wake_fd,
+        .wake_descriptor = wake_fd,
         .notification = null,
     };
     defer state.program_status_index.deinit();
@@ -3985,7 +4154,7 @@ test "Kitty queued paste rechecks selection and mode authority before ordered ad
             .occurrence_identity = owner,
             .projection = undefined,
             .history_capacity = 0,
-            .wake_fd = wake_fd,
+            .wake_descriptor = wake_fd,
             .notification = null,
         };
         defer state.program_status_index.deinit();

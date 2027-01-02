@@ -325,7 +325,12 @@ pub const PtyVt = struct {
         if (writable and self.writePending()) try self.flushWriteTurn(&self.transport);
         if (self.replyCollectionAdmissible()) {
             self.collectReplies() catch |failure| switch (failure) {
-                error.WriteQueueFull => return self.result(timestamp_ns, synchronized_output),
+                error.WriteQueueFull => {
+                    // A leader may exit while an attached descendant retains
+                    // the stream and an unaccepted reply stalls canonical input.
+                    try self.observeChild();
+                    return self.result(timestamp_ns, synchronized_output);
+                },
             };
         }
         try self.processBuffered(timestamp_ns, &synchronized_output);
@@ -356,11 +361,16 @@ pub const PtyVt = struct {
                 if (self.terminal.consequenceHead() != null) break;
             }
         }
+        try self.observeChild();
+        return self.result(timestamp_ns, synchronized_output);
+    }
+
+    fn observeChild(self: *PtyVt) pty.ObserveError!void {
+        if (self.child_exit != null) return;
         switch (try self.transport.observeChild()) {
             .running => {},
             .exited => |value| self.child_exit = value,
         }
-        return self.result(timestamp_ns, synchronized_output);
     }
 
     fn processBuffered(self: *PtyVt, timestamp_ns: u64, synced: *vt.Terminal.SynchronizedOutputProgress) ServiceError!void {

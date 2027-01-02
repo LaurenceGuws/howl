@@ -185,6 +185,10 @@ pub const SignalResult = enum {
     native_signal_failed,
 };
 
+/// Nonconsuming output readiness. Buffered bytes and EOF are distinct so a
+/// caller may keep waiting for closure while ordinary input is backpressured.
+pub const OutputReadiness = enum { pending, readable, closed };
+
 // One stable, bounded asynchronous request. The kernel borrows this storage
 // until completion or cancellation; moving Owned does not move the request.
 const Output = struct {
@@ -243,26 +247,33 @@ const Output = struct {
         }
     }
 
-    fn read(self: *Output, buffer: []u8) ReadError!usize {
-        if (buffer.len == 0) return 0;
+    fn readiness(self: *Output) ReadError!OutputReadiness {
         if (self.pending) {
             switch (WaitForSingleObject(self.event, 0)) {
-                wait_timeout => return error.WouldBlock,
+                wait_timeout => return .pending,
                 wait_object_0 => self.pending = false,
                 else => return error.ReadFailed,
             }
         }
-        switch (self.status.u.Status) {
-            .SUCCESS => {},
-            .END_OF_FILE, .PIPE_BROKEN, .PIPE_DISCONNECTED, .PIPE_CLOSING => return error.EndOfStream,
+        return switch (self.status.u.Status) {
+            .SUCCESS => if (self.status.Information == 0) .closed else .readable,
+            .END_OF_FILE, .PIPE_BROKEN, .PIPE_DISCONNECTED, .PIPE_CLOSING => .closed,
             .CANCELLED => {
                 self.arm();
                 return error.Interrupted;
             },
             else => return error.ReadFailed,
+        };
+    }
+
+    fn read(self: *Output, buffer: []u8) ReadError!usize {
+        if (buffer.len == 0) return 0;
+        switch (try self.readiness()) {
+            .pending => return error.WouldBlock,
+            .closed => return error.EndOfStream,
+            .readable => {},
         }
         const available = self.status.Information;
-        if (available == 0) return error.EndOfStream;
         std.debug.assert(available <= self.bytes.len and self.offset < available);
         const count = @min(buffer.len, available - self.offset);
         @memcpy(buffer[0..count], self.bytes[self.offset..][0..count]);
@@ -571,6 +582,12 @@ pub const Owned = struct {
     pub fn masterFd(self: *const Self) error{NotStarted}!Descriptor {
         const output = self.output orelse return error.NotStarted;
         return output.event;
+    }
+
+    /// Observe completion or closure without consuming any output bytes.
+    pub fn outputReadiness(self: *Self) ReadError!OutputReadiness {
+        const output = self.output orelse return error.NotStarted;
+        return output.readiness();
     }
 
     /// Borrows the waitable process handle until stop. The caller removes it
@@ -885,6 +902,7 @@ test "Windows output completion preserves exact bytes, quiet readiness, EOF, and
     var received: [257]u8 = undefined;
     for (0..64) |round| {
         try std.testing.expectEqual(wait_timeout, WaitForSingleObject(output.event, 0));
+        try std.testing.expectEqual(OutputReadiness.pending, try output.readiness());
         try std.testing.expectError(error.WouldBlock, output.read(&received));
         for (&sent, 0..) |*byte, index| byte.* = @truncate(index * 31 + round * 17);
         var written: u32 = 0;
@@ -893,6 +911,7 @@ test "Windows output completion preserves exact bytes, quiet readiness, EOF, and
         var offset: usize = 0;
         while (offset < sent.len) {
             try std.testing.expectEqual(wait_object_0, WaitForSingleObject(output.event, stop_wait_ms));
+            try std.testing.expectEqual(OutputReadiness.readable, try output.readiness());
             const count = try output.read(received[0..@min(received.len, sent.len - offset)]);
             try std.testing.expect(count > 0);
             try std.testing.expectEqualSlices(u8, sent[offset..][0..count], received[0..count]);
@@ -903,6 +922,7 @@ test "Windows output completion preserves exact bytes, quiet readiness, EOF, and
     closeHandle(pair.writer);
     writer_open = false;
     try std.testing.expectEqual(wait_object_0, WaitForSingleObject(output.event, stop_wait_ms));
+    try std.testing.expectEqual(OutputReadiness.closed, try output.readiness());
     try std.testing.expectError(error.EndOfStream, output.read(&received));
     try std.testing.expectEqual(wait_object_0, WaitForSingleObject(output.event, 0));
     try std.testing.expectError(error.EndOfStream, output.read(&received));
