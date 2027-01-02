@@ -25,6 +25,26 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&tests.step);
     const run_tests = b.addRunArtifact(tests);
     run_tests.addPassthruArgs();
-    b.step("test", "Run the platform PTY lifecycle proofs").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run the platform PTY lifecycle proofs");
+    test_step.dependOn(&run_tests.step);
+    if (windows) {
+        const proof_root = b.createModule(.{
+            .root_source_file = b.path("src/windows_pty_proof.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        proof_root.addImport("howl_pty", module);
+        const proof = b.addExecutable(.{
+            .name = "howl-pty-windows-proof",
+            .root_module = proof_root,
+            .use_llvm = false,
+            .use_lld = false,
+        });
+        check.dependOn(&proof.step);
+        test_step.dependOn(&b.addRunArtifact(proof).step);
+        const test_build = b.step("test-build", "Build the native Windows PTY witnesses for execution on Windows");
+        test_build.dependOn(&b.addInstallArtifact(tests, .{}).step);
+        test_build.dependOn(&b.addInstallArtifact(proof, .{}).step);
+    }
     b.default_step = check;
 }

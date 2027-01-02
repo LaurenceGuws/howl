@@ -11,9 +11,15 @@ const kernel32 = windows.kernel32;
 const pipe_buffer_bytes: u32 = 64 * 1024;
 const pipe_nowait: u32 = 0x0000_0001;
 const pseudo_console_attribute: usize = 0x0002_0016;
-const still_active: u32 = 259;
 const wait_object_0: u32 = 0;
+const wait_timeout: u32 = 258;
 const stop_wait_ms: u32 = 2_000;
+const argument_max_entries: usize = 1024;
+// CreateProcessW admits 32767 UTF-16 code units including the terminator.
+const command_line_max_units: usize = 32766;
+const command_line_max_bytes: usize = command_line_max_units * 3;
+const environment_max_entries: usize = 1024;
+const environment_max_bytes: usize = 1024 * 1024;
 
 const HRESULT = i32;
 const HPCON = windows.LPVOID;
@@ -68,6 +74,7 @@ extern "kernel32" fn ResizePseudoConsole(
     pseudo_console: HPCON,
     size: windows.COORD,
 ) callconv(.winapi) HRESULT;
+extern "kernel32" fn ReleasePseudoConsole(pseudo_console: HPCON) callconv(.winapi) HRESULT;
 extern "kernel32" fn ClosePseudoConsole(pseudo_console: HPCON) callconv(.winapi) void;
 extern "kernel32" fn InitializeProcThreadAttributeList(
     attributes: ?windows.LPVOID,
@@ -103,6 +110,9 @@ pub const Descriptor = windows.HANDLE;
 
 /// Reports copied launch allocation or invalid inherited environment.
 pub const InitError = std.mem.Allocator.Error || error{
+    ArgumentByteLimit,
+    ArgumentCountLimit,
+    InvalidArgument,
     EnvironmentByteLimit,
     EnvironmentCountLimit,
     InvalidEnvironment,
@@ -185,9 +195,9 @@ pub const SignalResult = enum {
 /// Owns copied launch values, one ConPTY, its host pipe ends, and one child process.
 pub const Owned = struct {
     allocator: std.mem.Allocator,
-    shell_path: [:0]u16,
+    executable: [:0]u16,
+    launch_line: [:0]u16,
     command_line: [:0]u16,
-    command: ?[]u8,
     start_path: ?[:0]u16,
     environment: std.process.Environ.WindowsBlock,
 
@@ -203,7 +213,8 @@ pub const Owned = struct {
 
     const Self = @This();
 
-    /// Copies launch strings/environment and initializes an idle ConPTY owner.
+    /// Copies an interactive executable and its inherited environment.
+    /// Windows command arguments are admitted through initProgram.
     pub fn init(
         allocator: std.mem.Allocator,
         inherited_environment: std.process.Environ,
@@ -212,28 +223,31 @@ pub const Owned = struct {
         start_path: ?[]const u8,
         child_environment: ChildEnvironment,
     ) InitError!Self {
+        if (command != null) return error.InvalidArgument;
+        return initProgram(allocator, inherited_environment, shell_path, &.{}, start_path, child_environment);
+    }
+
+    /// Copies one executable and its literal arguments, without a shell.
+    pub fn initProgram(
+        allocator: std.mem.Allocator,
+        inherited_environment: std.process.Environ,
+        executable: []const u8,
+        arguments: []const []const u8,
+        start_path: ?[]const u8,
+        child_environment: ChildEnvironment,
+    ) InitError!Self {
         if (comptime @import("builtin").os.tag != .windows) return error.UnsupportedPlatform;
         try validateEnvironmentValue(child_environment.term);
         if (child_environment.colorterm) |value| try validateEnvironmentValue(value);
 
-        const shell_path_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, shell_path) catch |failure| switch (failure) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidWtf8 => return error.InvalidEnvironment,
-        };
-        errdefer allocator.free(shell_path_w);
-        const command_line_w = try allocator.dupeSentinel(u16, shell_path_w, 0);
+        const launch_line = try encodeCommandLine(allocator, executable, arguments);
+        errdefer allocator.free(launch_line);
+        const executable_w = try launchPath(allocator, executable);
+        errdefer allocator.free(executable_w);
+        const command_line_w = try allocator.dupeSentinel(u16, launch_line, 0);
         errdefer allocator.free(command_line_w);
 
-        const command_copy = if (command) |value| try allocator.dupe(u8, value) else null;
-        errdefer if (command_copy) |value| allocator.free(value);
-
-        const start_path_w = if (start_path) |value|
-            std.unicode.wtf8ToWtf16LeAllocZ(allocator, value) catch |failure| switch (failure) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidWtf8 => return error.InvalidEnvironment,
-            }
-        else
-            null;
+        const start_path_w = if (start_path) |value| try launchPath(allocator, value) else null;
         errdefer if (start_path_w) |value| allocator.free(value);
 
         var environment_map = std.process.Environ.createMap(inherited_environment, allocator) catch |failure| switch (failure) {
@@ -247,16 +261,19 @@ pub const Owned = struct {
         } else {
             if (environment_map.orderedRemove("COLORTERM")) {}
         }
+        if (environment_map.count() > environment_max_entries) return error.EnvironmentCountLimit;
         const environment = environment_map.createWindowsBlock(allocator, .{}) catch |failure| switch (failure) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidWtf8 => return error.InvalidEnvironment,
         };
+        errdefer environment.deinit(allocator);
+        if (environment.slice.len >= environment_max_bytes / @sizeOf(u16)) return error.EnvironmentByteLimit;
 
         return .{
             .allocator = allocator,
-            .shell_path = shell_path_w,
+            .executable = executable_w,
+            .launch_line = launch_line,
             .command_line = command_line_w,
-            .command = command_copy,
             .start_path = start_path_w,
             .environment = environment,
         };
@@ -265,9 +282,9 @@ pub const Owned = struct {
     /// Stops the child, closes ConPTY/pipe handles, and releases copied launch data.
     pub fn deinit(self: *Self) void {
         self.stop();
-        self.allocator.free(self.shell_path);
+        self.allocator.free(self.executable);
+        self.allocator.free(self.launch_line);
         self.allocator.free(self.command_line);
-        if (self.command) |value| self.allocator.free(value);
         if (self.start_path) |value| self.allocator.free(value);
         self.environment.deinit(self.allocator);
         self.* = undefined;
@@ -290,10 +307,6 @@ pub const Owned = struct {
         if (self.started) return error.AlreadyStarted;
         if (cols == 0 or rows == 0 or cols > std.math.maxInt(i16) or rows > std.math.maxInt(i16))
             return error.InvalidDimensions;
-        // First prove the canonical interactive-shell path. Command-tail
-        // grammar belongs to the Windows profile recipe, not guessed PTY policy.
-        if (self.command != null) return error.ChildExecFailed;
-
         var pseudo_input_read: windows.HANDLE = undefined;
         var host_input_write: windows.HANDLE = undefined;
         if (!CreatePipe(&pseudo_input_read, &host_input_write, null, pipe_buffer_bytes).toBool())
@@ -321,7 +334,14 @@ pub const Owned = struct {
             &pseudo,
         ))) return error.OpenPtyFailed;
         var pseudo_owned = true;
-        defer if (pseudo_owned) ClosePseudoConsole(pseudo);
+        defer if (pseudo_owned) {
+            // The output reader must close before retiring a failed launch.
+            if (host_output_read_owned) {
+                closeHandle(host_output_read);
+                host_output_read_owned = false;
+            }
+            ClosePseudoConsole(pseudo);
+        };
 
         var attribute_bytes: usize = 0;
         const size_probe = InitializeProcThreadAttributeList(null, 1, 0, &attribute_bytes);
@@ -354,14 +374,15 @@ pub const Owned = struct {
         startup.startup.cb = @sizeOf(StartupInfoEx);
 
         var process_info: windows.PROCESS.INFORMATION = undefined;
-        @memcpy(self.command_line[0..self.shell_path.len], self.shell_path);
-        self.command_line[self.shell_path.len] = 0;
+        std.debug.assert(self.command_line.len == self.launch_line.len);
+        @memcpy(self.command_line, self.launch_line);
+        self.command_line[self.command_line.len] = 0;
         const flags: windows.CreateProcessFlags = .{
             .create_unicode_environment = true,
             .extended_startupinfo_present = true,
         };
         if (!kernel32.CreateProcessW(
-            null,
+            self.executable.ptr,
             self.command_line.ptr,
             null,
             null,
@@ -378,6 +399,14 @@ pub const Owned = struct {
                 else => error.ChildExecFailed,
             };
         }
+        errdefer {
+            closeHandle(process_info.hThread);
+            retireProcess(process_info.hProcess);
+        }
+
+        // Windows 11 24H2 transfers session lifetime to the attached clients.
+        // The retained HPCON remains valid for resize and eventual close.
+        if (!hresultSucceeded(ReleasePseudoConsole(pseudo))) return error.ChildSessionFailed;
 
         // ConPTY requires the handles supplied to CreatePseudoConsole to remain
         // valid through hosted-process creation. Once CreateProcess succeeds,
@@ -425,22 +454,7 @@ pub const Owned = struct {
             self.pseudo_console = null;
         }
         if (self.process) |process| {
-            var exit_code: u32 = 0;
-            if (!GetExitCodeProcess(process, &exit_code).toBool())
-                // zig-audit: acknowledge panic
-                // reason: This synchronous teardown cannot claim released process ownership after failed or expired cleanup; it deliberately stops the process instead of silently leaking or reusing that lifetime.
-                @panic("ConPTY child exit query failed during teardown");
-            if (exit_code == still_active) {
-                if (!TerminateProcess(process, 1).toBool())
-                    // zig-audit: acknowledge panic
-                    // reason: This synchronous teardown cannot claim released process ownership after failed or expired cleanup; it deliberately stops the process instead of silently leaking or reusing that lifetime.
-                    @panic("ConPTY child termination failed during teardown");
-            }
-            if (WaitForSingleObject(process, stop_wait_ms) != wait_object_0)
-                // zig-audit: acknowledge panic
-                // reason: This synchronous teardown cannot claim released process ownership after failed or expired cleanup; it deliberately stops the process instead of silently leaking or reusing that lifetime.
-                @panic("ConPTY child did not stop within cleanup bound");
-            closeHandle(process);
+            retireProcess(process);
             self.process = null;
         }
 
@@ -461,9 +475,13 @@ pub const Owned = struct {
         if (!self.started) return error.NotStarted;
         if (self.child_exit) |value| return .{ .exited = value };
         const process = self.process orelse return error.ObserveFailed;
+        switch (WaitForSingleObject(process, 0)) {
+            wait_timeout => return .running,
+            wait_object_0 => {},
+            else => return error.ObserveFailed,
+        }
         var exit_code: u32 = 0;
         if (!GetExitCodeProcess(process, &exit_code).toBool()) return error.ObserveFailed;
-        if (exit_code == still_active) return .running;
         const value = ChildExit{ .code = @truncate(exit_code) };
         self.child_exit = value;
         return .{ .exited = value };
@@ -571,6 +589,114 @@ pub const Owned = struct {
     }
 };
 
+fn launchPath(allocator: std.mem.Allocator, path: []const u8) InitError![:0]u16 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArgument;
+    if (path.len > command_line_max_bytes) return error.ArgumentByteLimit;
+    const units = std.unicode.calcWtf16LeLen(path) catch return error.InvalidArgument;
+    if (units > command_line_max_units) return error.ArgumentByteLimit;
+    return std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch |failure| switch (failure) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidWtf8 => error.InvalidArgument,
+    };
+}
+
+/// Windows parses argv[0] separately. All later arguments use the
+/// conventional Windows CRT quoted-argument grammar.
+fn encodeCommandLine(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    arguments: []const []const u8,
+) InitError![:0]u16 {
+    if (executable.len == 0 or std.mem.indexOfAny(u8, executable, "\x00\"") != null)
+        return error.InvalidArgument;
+    if (arguments.len >= argument_max_entries) return error.ArgumentCountLimit;
+    if (executable.len > command_line_max_bytes - 2) return error.ArgumentByteLimit;
+
+    var bytes = try std.ArrayList(u8).initCapacity(allocator, executable.len + 2);
+    defer bytes.deinit(allocator);
+    bytes.appendAssumeCapacity('"');
+    bytes.appendSliceAssumeCapacity(executable);
+    bytes.appendAssumeCapacity('"');
+    for (arguments) |argument| {
+        const count = try quotedArgumentBytes(argument);
+        if (count > command_line_max_bytes - bytes.items.len) return error.ArgumentByteLimit;
+        try bytes.ensureUnusedCapacity(allocator, count);
+        const before = bytes.items.len;
+        appendQuotedArgument(&bytes, argument);
+        std.debug.assert(bytes.items.len - before == count);
+    }
+    const units = std.unicode.calcWtf16LeLen(bytes.items) catch return error.InvalidArgument;
+    if (units > command_line_max_units) return error.ArgumentByteLimit;
+    return std.unicode.wtf8ToWtf16LeAllocZ(allocator, bytes.items) catch |failure| switch (failure) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidWtf8 => error.InvalidArgument,
+    };
+}
+
+fn quotedArgumentBytes(argument: []const u8) InitError!usize {
+    if (argument.len > command_line_max_bytes - 3) return error.ArgumentByteLimit;
+    if (std.mem.indexOfScalar(u8, argument, 0) != null) return error.InvalidArgument;
+    if (!requiresQuotes(argument)) return argument.len + 1;
+    // The original bytes, one separator and two enclosing quotes.
+    var count = argument.len + 3;
+    var slashes: usize = 0;
+    for (argument) |byte| {
+        if (byte == '\\') {
+            slashes += 1;
+            continue;
+        }
+        if (byte == '"') count += slashes + 1;
+        slashes = 0;
+    }
+    return count + slashes;
+}
+
+fn appendQuotedArgument(bytes: *std.ArrayList(u8), argument: []const u8) void {
+    if (!requiresQuotes(argument)) {
+        bytes.appendAssumeCapacity(' ');
+        bytes.appendSliceAssumeCapacity(argument);
+        return;
+    }
+    bytes.appendSliceAssumeCapacity(" \"");
+    var slashes: usize = 0;
+    for (argument) |byte| {
+        if (byte == '\\') {
+            slashes += 1;
+            continue;
+        }
+        const count = if (byte == '"') slashes * 2 + 1 else slashes;
+        @memset(bytes.addManyAsSliceAssumeCapacity(count), '\\');
+        bytes.appendAssumeCapacity(byte);
+        slashes = 0;
+    }
+    @memset(bytes.addManyAsSliceAssumeCapacity(slashes * 2), '\\');
+    bytes.appendAssumeCapacity('"');
+}
+
+fn requiresQuotes(argument: []const u8) bool {
+    for (argument) |byte| if (byte <= ' ' or byte == '"') return true;
+    return argument.len == 0;
+}
+
+fn retireProcess(process: windows.HANDLE) void {
+    switch (WaitForSingleObject(process, 0)) {
+        wait_object_0 => {},
+        wait_timeout => {
+            // zig-audit: acknowledge discard
+            // reason: A concurrent natural exit may race termination. The bounded process wait below proves retirement.
+            _ = TerminateProcess(process, 1);
+        },
+        // zig-audit: acknowledge panic
+        // reason: The process handle is exclusively owned and must remain waitable through retirement.
+        else => @panic("ConPTY process observation failed during teardown"),
+    }
+    if (WaitForSingleObject(process, stop_wait_ms) != wait_object_0)
+        // zig-audit: acknowledge panic
+        // reason: Teardown cannot return while the child leader is still live.
+        @panic("ConPTY child did not stop within cleanup bound");
+    closeHandle(process);
+}
+
 fn validateEnvironmentValue(value: []const u8) error{InvalidEnvironment}!void {
     if (value.len == 0 or std.mem.indexOfAny(u8, value, "=\x00") != null)
         return error.InvalidEnvironment;
@@ -628,4 +754,36 @@ test "Windows PTY rejects malformed child environment values before native acces
             .{ .term = "xterm=bad", .colorterm = null },
         ),
     );
+}
+
+test "Windows direct launch preserves literal arguments and the executable path" {
+    const executable = "C:\\Program Files\\Howl\\child.exe";
+    const arguments = [_][]const u8{
+        "plain",            "", "two words", "tab\tspace", "a\"b", "C:\\ends with slash\\",
+        "\\\"quoted",
+        "λ日本",
+        "%PATH% & | < > ^",
+    };
+    const line = try encodeCommandLine(std.testing.allocator, executable, &arguments);
+    defer std.testing.allocator.free(line);
+    var parsed = try std.process.Args.Iterator.initAllocator(.{ .vector = line }, std.testing.allocator);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(executable, parsed.next().?);
+    for (arguments) |argument| try std.testing.expectEqualStrings(argument, parsed.next().?);
+    try std.testing.expect(parsed.next() == null);
+}
+
+test "Windows direct launch refuses malformed and oversized command lines" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidArgument, encodeCommandLine(allocator, "", &.{}));
+    try std.testing.expectError(error.InvalidArgument, encodeCommandLine(allocator, "child.exe", &.{"bad\x00arg"}));
+    try std.testing.expectError(error.InvalidArgument, encodeCommandLine(allocator, "bad\"path.exe", &.{}));
+    const many: [argument_max_entries][]const u8 = @splat("arg");
+    try std.testing.expectError(error.ArgumentCountLimit, encodeCommandLine(allocator, "child.exe", &many));
+    var large: [command_line_max_units]u8 = @splat('x');
+    const overhead = "\"child.exe\" ".len;
+    const exact = try encodeCommandLine(allocator, "child.exe", &.{large[0 .. large.len - overhead]});
+    defer allocator.free(exact);
+    try std.testing.expectEqual(command_line_max_units, exact.len);
+    try std.testing.expectError(error.ArgumentByteLimit, encodeCommandLine(allocator, "child.exe", &.{large[0 .. large.len - overhead + 1]}));
 }
