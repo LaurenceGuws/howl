@@ -342,6 +342,11 @@ pub const App = struct {
         context_cause: @FieldType(api.ime.Context, "cause") = .other,
     };
     const Win32State = struct {
+        const ImeAnchor = struct { epoch: u64, worker: ?u64, caret: api.ImeCaret };
+        const ImeField = struct { field: api.ImeField, anchor: ImeAnchor };
+        painted_ime: ?ImeAnchor = null,
+        ime_field: ?ImeField = null,
+        ime_refused_epoch: ?u64 = null,
         dirty: bool = true,
         closed: bool = false,
         drawable: bool = true,
@@ -667,9 +672,13 @@ pub const App = struct {
         };
         if (self.wheel.target == p) self.wheel.reset();
         if (p.owner) |owner| {
-            if (!win32) if (self.wayland.ime_field) |held| {
+            if (win32) {
+                if (self.win32_state.ime_field) |held| {
+                    if (held.anchor.epoch == self.field_epoch and held.anchor.worker == owner.occurrenceIdentity()) self.retireFieldPresentation();
+                }
+            } else if (self.wayland.ime_field) |held| {
                 if (held.epoch == self.field_epoch and held.worker == owner.occurrenceIdentity()) self.retireFieldPresentation();
-            };
+            }
             self.keyboard.forget(owner);
         }
     }
@@ -739,7 +748,7 @@ pub const App = struct {
     /// Clear transient field composition, not committed bytes.
     pub fn cancelComposition(self: *App) void {
         self.preedit.clear();
-        if (!win32) self.wayland.painted_context = null;
+        if (win32) self.win32_state.painted_ime = null else self.wayland.painted_context = null;
     }
 
     /// Whether a local editor currently owns the keyboard.
@@ -1441,12 +1450,13 @@ pub const App = struct {
             return;
         };
         const caret: render.Rect = .{ .x = @intFromFloat(@floor(anchor.x)), .y = @intFromFloat(@floor(anchor.y)), .width = @intFromFloat(@ceil(anchor.width)), .height = @intFromFloat(@ceil(anchor.height)) };
-        if (!win32 and active and self.focused and std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) self.wayland.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.wayland.context_cause);
+        if (active and self.focused and std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) {
+            if (win32) self.recordWin32Caret(null, anchor, visible) else self.wayland.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.wayland.context_cause);
+        }
     }
 
-    // Terminal input is a worker occurrence, not an editor over echoed
-    // PTY output. Never offer history, prompt bytes or screen contents.
-    fn terminalImeOwner(self: *App) ?*terminal.Terminal {
+    /// Terminal composition is eligible only over its exact live visible cut.
+    pub fn terminalImeOwner(self: *App) ?*terminal.Terminal {
         if (!self.focused or !self.workspace.running or self.windowClosed() or self.workspace.tab_count == 0 or
             self.overlay() or clipboard_ui.prompt(self) != null) return null;
         const p = self.pane();
@@ -1457,6 +1467,17 @@ pub const App = struct {
         const cut = p.canvas.frame() orelse return null;
         if (cut.history_offset != 0 or cut.surface.width == 0 or cut.surface.height == 0) return null;
         return owner;
+    }
+
+    fn recordWin32Caret(self: *App, worker: ?u64, anchor: render.FractionalRect, visible: render.Rect) void {
+        const caret: render.Rect = .{
+            .x = @intFromFloat(@floor(anchor.x)),
+            .y = @intFromFloat(@floor(anchor.y)),
+            .width = @intFromFloat(@max(1, @ceil(anchor.width))),
+            .height = @intFromFloat(@ceil(anchor.height)),
+        };
+        if (caret.height == 0 or !std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) return;
+        self.win32_state.painted_ime = .{ .epoch = self.field_epoch, .worker = worker, .caret = .{ .x = caret.x, .y = caret.y, .width = caret.width, .height = caret.height } };
     }
 
     fn paintTerminalIme(self: *App, sink: Chrome, p: *Pane, cut: @import("frame_info.zig").Info, status: terminal.Status, bounds: render.Rect) !void {
@@ -1498,7 +1519,7 @@ pub const App = struct {
                 const child = try sink.canvas.child(visible);
                 try child.fill(rgb(colors.panel));
                 try self.ui_painter.draw(child, @errorName(failure), rgb(colors.accent), 0, 0);
-                self.wayland.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.wayland.context_cause);
+                if (win32) self.recordWin32Caret(owner.occurrenceIdentity(), anchor, visible) else self.wayland.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.wayland.context_cause);
                 return;
             };
             const width = self.ui_painter.logicalPosition(try content.line.width());
@@ -1512,7 +1533,37 @@ pub const App = struct {
             try child.fill(rgb(colors.panel));
             anchor = try retained.paint(self.ui_painter, child, "", &view, &self.preedit, "", colors, self.scale, true, true);
         }
-        self.wayland.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.wayland.context_cause);
+        if (win32) self.recordWin32Caret(owner.occurrenceIdentity(), anchor, visible) else self.wayland.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.wayland.context_cause);
+    }
+
+    /// Apply an independently admitted composition result to the exact logical field.
+    /// Native Windows supplies preedit and committed text, with no surrounding deletion.
+    pub fn applyWin32Composition(self: *App, epoch: u64, worker: ?u64, tx: *const api.ImeTransaction) !void {
+        if (epoch != self.field_epoch or !self.focused or !self.windowVisible()) return;
+        var next = self.preedit;
+        if (tx.preedit) |value| {
+            const cursor: ?[2]u32 = if (value.cursor) |position| .{ position, position } else null;
+            try next.set(value.text.utf8(), cursor);
+        } else if (tx.kind != .update) next.clear();
+        const commit = if (tx.commit) |*value| value.utf8() else "";
+        if (worker) |identity| {
+            const owner = self.terminalImeOwner() orelse return;
+            if (owner.occurrenceIdentity() != identity) return;
+            if (commit.len != 0) try owner.submit(.{ .input = .{ .committed_text = commit } });
+        } else {
+            if (!self.overlay()) return;
+            if (commit.len != 0) {
+                // The provider's valid commit replaces its old preedit; the existing
+                // editor commit path then preserves the current logical field epoch.
+                self.preedit.clear();
+                try self.fieldKey(null, null, .{}, commit);
+                if (epoch != self.field_epoch) return;
+            }
+        }
+        self.keyboard.beginComposition();
+        self.preedit = next;
+        self.win32_state.painted_ime = null;
+        self.invalidate();
     }
 
     fn admitProviderEdit(self: *App, held: api.ime.Field, tx: *const api.ime.Transaction, edit: *widgets.Text, bytes: []u8, len: *usize) !?ime.Prepared {
@@ -2037,7 +2088,7 @@ pub const App = struct {
         const root = try drawing.canvas();
         const sink = Chrome{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         self.cursor_deadline = null;
-        if (!win32) self.wayland.painted_context = null;
+        if (win32) self.win32_state.painted_ime = null else self.wayland.painted_context = null;
         self.field_used = false;
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
@@ -2074,7 +2125,7 @@ pub const App = struct {
                     try sink.fill(bar.track, if (dragging or self.isHovered(bar.track)) Palette.hover(colors.idle) else colors.idle);
                     try sink.fill(bar.thumb, if (dragging or self.isHovered(bar.thumb)) Palette.hover(colors.border) else colors.border);
                 };
-                if (!win32 and focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
+                if (focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
             }
             if (p.finder) |*editor| {
                 const field = gestures.findField(rect);

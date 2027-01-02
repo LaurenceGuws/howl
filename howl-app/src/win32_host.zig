@@ -57,6 +57,8 @@ fn namedKey(value: Key) ?VT.NamedKey {
 }
 
 fn keyInput(app: *App, value: Key) !void {
+    // VK_PROCESSKEY is a native IME-owned transition, without an app key identity.
+    if (value.virtual_key == win32_abi.VK_PROCESSKEY) return;
     if (value.repeat_count > repeat_limit) return error.InputRepeatLimit;
     const mods = modifiers(value.modifiers);
     const named = namedKey(value);
@@ -107,6 +109,8 @@ const TextBatch = struct {
         if (self.len == 0) return;
         defer self.len = 0;
         const committed = self.bytes[0..self.len];
+        // An independent native text commit ends any outstanding provider preedit.
+        if (app.preedit.len != 0) app.retireFieldPresentation();
         if (app.overlay()) {
             app.fieldKey(null, null, .{}, committed) catch |failure| app.report(failure);
             return;
@@ -174,6 +178,80 @@ fn focus(app: *App, focused: bool) !void {
     if (focused) try app.gainKeyboard();
 }
 
+fn takeIme(app: *App, marker: api.ImeMarker) !void {
+    const held = app.win32_state.ime_field orelse {
+        try app.window.takeIme(marker, null);
+        return;
+    };
+    if (!std.meta.eql(marker.field, held.field) or held.anchor.epoch != app.field_epoch or !app.focused or !app.windowVisible()) {
+        try app.window.takeIme(marker, null);
+        return;
+    }
+    var transaction: api.ImeTransaction = undefined;
+    try app.window.takeIme(marker, &transaction);
+    app.applyWin32Composition(held.anchor.epoch, held.anchor.worker, &transaction) catch |failure| {
+        // The delivered transaction is retired exactly once. A refused edit
+        // invalidates the old field before any further result can be applied.
+        app.retireFieldPresentation();
+        app.report(failure);
+    };
+}
+
+fn layoutChanged(app: *App) !void {
+    // A layout occurrence ends physical identities without changing OS focus.
+    try app.keyboard.releaseTerminal();
+    app.keyboard.retireOverlay();
+    app.keyboard = .{};
+    app.retireFieldPresentation();
+}
+
+fn reconcileIme(app: *App, input_drained: bool) !void {
+    const worker: ?u64 = if (app.terminalImeOwner()) |owner| owner.occurrenceIdentity() else null;
+    const eligible = app.focused and app.windowVisible() and (app.overlay() or worker != null) and try app.window.imeSelected();
+    const painted = app.win32_state.painted_ime;
+    const ready = input_drained and !app.win32_state.dirty;
+    if (app.win32_state.ime_field) |held| {
+        const stale = !eligible or held.anchor.epoch != app.field_epoch or held.anchor.worker != worker or (ready and painted == null);
+        if (stale) {
+            if (held.anchor.epoch == app.field_epoch) {
+                app.retireFieldPresentation();
+                app.invalidate();
+            }
+            app.window.endIme(held.field) catch |failure| switch (failure) {
+                error.ImePending => return,
+                else => return failure,
+            };
+            app.win32_state.ime_field = null;
+        }
+    }
+    if (!eligible or !ready or app.win32_state.dirty) return;
+    const anchor = painted orelse return;
+    if (anchor.epoch != app.field_epoch or anchor.worker != worker or app.win32_state.ime_refused_epoch == anchor.epoch) return;
+    if (app.win32_state.ime_field) |*held| {
+        if (std.meta.eql(held.anchor, anchor)) return;
+        app.window.updateImeCaret(held.field, anchor.caret) catch |failure| switch (failure) {
+            error.ImeFocus, error.ImeInvalidated => return,
+            else => {
+                app.retireFieldPresentation();
+                app.win32_state.ime_refused_epoch = app.field_epoch;
+                app.report(failure);
+                return;
+            },
+        };
+        held.anchor = anchor;
+    } else {
+        const field = app.window.beginIme(anchor.caret) catch |failure| switch (failure) {
+            error.ImePending, error.ImeFocus, error.ImeInvalidated => return,
+            else => {
+                app.win32_state.ime_refused_epoch = anchor.epoch;
+                app.report(failure);
+                return;
+            },
+        };
+        app.win32_state.ime_field = .{ .field = field, .anchor = anchor };
+    }
+}
+
 fn input(app: *App) !bool {
     var text: TextBatch = .{};
     defer text.flush(app);
@@ -186,7 +264,7 @@ fn input(app: *App) !bool {
             app.report(failure);
             return false;
         } orelse return false;
-        if (event == .text and app.focused) {
+        if (event == .text and app.focused and event.text.source != .ime) {
             text.append(event.text) catch |failure| switch (failure) {
                 error.TextBatchFull => {
                     text.flush(app);
@@ -198,20 +276,26 @@ fn input(app: *App) !bool {
             continue;
         }
         text.flush(app);
-        if (event == .focus) try focus(app, event.focus) else if (app.focused) switch (event) {
-            .key => |value| keyInput(app, value) catch |failure| app.report(failure),
-            .pointer_button => |event_button| pointerButton(app, event_button) catch |failure| app.report(failure),
-            .pointer_move => |motion| pointerMove(app, motion) catch |failure| app.report(failure),
-            .pointer_leave => if (app.win32_state.pointer_buttons == 0) try app.pointerLeave(),
-            .capture_lost => {
-                if (!(try app.window.inputSnapshot()).captured) {
-                    app.win32_state.pointer_buttons = 0;
-                    try app.pointerLeave();
-                }
+        switch (event) {
+            .ime => |marker| try takeIme(app, marker),
+            .text => if (app.focused and event.text.source == .ime) app.report(error.ImeField),
+            .focus => |focused| try focus(app, focused),
+            .layout_changed => try layoutChanged(app),
+            else => if (app.focused) switch (event) {
+                .key => |value| keyInput(app, value) catch |failure| app.report(failure),
+                .pointer_button => |event_button| pointerButton(app, event_button) catch |failure| app.report(failure),
+                .pointer_move => |motion| pointerMove(app, motion) catch |failure| app.report(failure),
+                .pointer_leave => if (app.win32_state.pointer_buttons == 0) try app.pointerLeave(),
+                .capture_lost => {
+                    if (!(try app.window.inputSnapshot()).captured) {
+                        app.win32_state.pointer_buttons = 0;
+                        try app.pointerLeave();
+                    }
+                },
+                .wheel => |scroll| wheelInput(app, scroll) catch |failure| app.report(failure),
+                .focus, .layout_changed, .text, .system_character, .ime => {},
             },
-            .wheel => |scroll| wheelInput(app, scroll) catch |failure| app.report(failure),
-            .focus, .text, .system_character, .ime => {},
-        };
+        }
         app.invalidate();
         if (!app.workspace.running) return false;
     }
@@ -287,7 +371,8 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
                 }
             }
         }
-        if (pumped.messages == 128 or input_budget_exhausted) continue;
+        try reconcileIme(&app, pumped.messages < 128 and !input_budget_exhausted);
+        if (pumped.messages == 128 or input_budget_exhausted or try surface.inputPending() or (app.win32_state.dirty and status.extent != null)) continue;
         const deadline = app.deadline(std.math.maxInt(u64), status.extent != null);
         const now = app.clipboardNow();
         switch (try display.wait(&.{notification}, waitTimeout(deadline, now))) {
@@ -331,4 +416,48 @@ test "Win32 app host batches exact Unicode repeats without crossing the byte bou
     batch.len = batch.bytes.len - 3;
     try std.testing.expectError(error.TextBatchFull, batch.append(.{ .scalar = 0x1f642, .repeat_count = 1 }));
     try std.testing.expectEqual(batch.bytes.len - 3, batch.len);
+}
+
+test "Win32 app host composition is scoped to the exact editable occurrence" {
+    var configuration = config.Config.defaults(std.testing.allocator);
+    defer configuration.deinit();
+    var tab: workspace.Tab = .{ .recipe = undefined };
+    var app: App = .{ .init = undefined, .configuration = &configuration, .fonts = undefined, .display = undefined, .window = undefined, .renderer = undefined, .ui_painter = undefined, .wake_descriptor = undefined, .bindings = try bindings_module.Bindings.init(), .focused = true };
+    app.workspace.tab_count = 1;
+    app.workspace.tabs[0] = &tab;
+    app.rename_editor = .{ .tab = &tab };
+    const epoch = app.field_epoch;
+    var transaction: api.ImeTransaction = .{ .marker = .{ .field = .{ .identity = 1 }, .serial = 1 }, .kind = .update, .preedit = .{ .text = .{ .length = 3 }, .cursor = 3 } };
+    @memcpy(transaction.preedit.?.text.bytes[0..3], "あ");
+    try app.applyWin32Composition(epoch, null, &transaction);
+    try std.testing.expectEqualStrings("あ", app.preedit.bytes[0..app.preedit.len]);
+    try std.testing.expectEqual(@as(usize, 0), app.rename_editor.?.len);
+    transaction.commit = transaction.preedit.?.text;
+    transaction.preedit = .{};
+    try app.applyWin32Composition(epoch, null, &transaction);
+    try std.testing.expectEqualStrings("あ", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
+    try std.testing.expectEqual(epoch, app.field_epoch);
+    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
+    app.retireFieldPresentation();
+    try app.applyWin32Composition(epoch, null, &transaction);
+    try std.testing.expectEqualStrings("あ", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
+    transaction.preedit = .{ .text = .{ .length = 3 }, .cursor = 1 };
+    @memcpy(transaction.preedit.?.text.bytes[0..3], "あ");
+    try std.testing.expectError(error.InvalidSelection, app.applyWin32Composition(app.field_epoch, null, &transaction));
+    try std.testing.expectEqualStrings("あ", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
+
+    const next_epoch = app.field_epoch;
+    transaction.commit = null;
+    transaction.preedit.?.cursor = 3;
+    try app.applyWin32Composition(next_epoch, null, &transaction);
+    var batch: TextBatch = .{};
+    try batch.append(.{ .scalar = 'b', .repeat_count = 1 });
+    batch.flush(&app);
+    try std.testing.expect(app.field_epoch != next_epoch);
+    try std.testing.expectEqual(@as(usize, 0), app.preedit.len);
+    try std.testing.expectEqualStrings("あb", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
+    transaction.commit = transaction.preedit.?.text;
+    transaction.preedit = .{};
+    try app.applyWin32Composition(next_epoch, null, &transaction);
+    try std.testing.expectEqualStrings("あb", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
 }
