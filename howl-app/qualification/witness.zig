@@ -16,7 +16,7 @@ pub const marker = "HOWL_CLIPBOARD_READY";
 pub const wire_file = "wire.bin";
 
 /// Console mode and exact capture representation selected by a scenario.
-pub const Mode = enum { clipboard, enhanced, legacy, application, basic, ime, files };
+pub const Mode = enum { clipboard, enhanced, legacy, application, basic, ime, files, windows };
 
 /// Observe the actual console stream. Enhanced sequences are ASCII bytes;
 /// ordinary input uses wide console reads to preserve supplementary scalars.
@@ -41,7 +41,7 @@ pub fn run(init: std.process.Init, selected: Mode) !void {
         .application => "\x1b=\x1b[?66h\x1b[?66$p\x1b[?u\r\nHOWL_KEY_READY\r\n",
         .basic => "\x1b[=3u\x1b[?u\r\nHOWL_KEY_READY\r\n",
         .ime => "\x1b[2J\x1b[HHOWL_IME_READY\r\n",
-        .files => "\x1b[?2004h\x1b[?2004$p\x1b[?u\r\nHOWL_FILES_READY\r\n",
+        .files, .windows => "\x1b[?2004h\x1b[?2004$p\x1b[?u\r\nHOWL_FILES_READY\r\n",
     };
     try std.Io.File.stdout().writeStreamingAll(init.io, setup);
     const ready = try dir.createFile(init.io, "ready", .{ .exclusive = true });

@@ -49,10 +49,10 @@ experimental:
     RIS share one raw transition
     and each advances canonical identity exactly once.
   howl-app: >-
-    Local Zig desktop terminal. main.zig owns one Wattle Window and
-    borrows immutable VT/Text output from one PTY/VT worker per pane.
-    host_wake.zig owns nonblocking eventfd operations. The main loop
-    keeps the display descriptor alive until all workers join.
+    Local Zig desktop terminal. Each app owns one workspace and borrows
+    immutable VT/Text output from one PTY/VT worker per pane.
+    host_wake.zig owns nonblocking eventfd or Win32 auto-reset events.
+    Each host keeps notification targets alive until their workers join.
     input.zig owns held keys and text association, keybindings.zig the
     persisted shortcuts. Retired holds consume release without retaining
     a worker pointer. keyboard.zig reconciles Window XKB events with
@@ -90,6 +90,9 @@ experimental:
     extent. Renderer selection is fixed for the process lifetime.
     Experimental compute_direct and gles share one renderer and poll loop across
     up to eight independently connected windows with separate frame pools.
+    win32_host.zig owns up to eight HWNDs on one UI thread, sharing one
+    CPU renderer and bounded DIB budget with independent workspace,
+    configuration, font recipe and notification/transfer ownership.
     Root app-renderer and child renderer default to CPU.
     bench/ owns development-only private and scoped physical terminal races
     and shared horse configurations; its process-mod dependency never enters
@@ -154,7 +157,7 @@ experimental:
     workspace_pointer.zig resolves Ctrl-click OSC 8 from the accepted
     lattice through terminal.zig's exact revision-bound canonical copy.
     desktop.zig owns the shared HTTP(S) admission, bounded independent
-    child launcher/reaper and exact-image New Window for CPU and copy builds; Wattle delegates
+    child launcher/reaper and exact-image New Window for Linux CPU and copy builds; Wattle delegates
     one URI argument to xdg-open. Wattle Window's optional serial-free
     attention service and deadline consume existing coalesced facts;
     no authorized activation fallback or visible urgency claim.

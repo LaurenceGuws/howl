@@ -11,7 +11,8 @@ const cli = @import("cli.zig");
 // WaylandHost tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
 const gpu_window = backend != .cpu;
-const window_limit = if (backend == .compute_direct or backend == .gles) 8 else 1;
+/// Maximum independently admitted windows for the selected host.
+pub const window_limit = if (win32 or backend == .compute_direct or backend == .gles) 8 else 1;
 const FramePool = if (gpu_window) @import("frame_pool.zig") else void;
 const release_poll_capacity = if (gpu_window) FramePool.capacity else 0;
 const graphics = canvas.drawingModule(backend);
@@ -902,7 +903,6 @@ pub const App = struct {
             .action => |a| switch (a) {
                 .toggle_fullscreen => if (win32) try self.window.setFullscreen(!(try self.window.status()).fullscreen) else try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
                 .new_window => {
-                    if (win32) return error.WindowActionUnavailable;
                     if (window_limit == 1) return desktop.newWindow(self.init.io);
                     if (self.new_windows == window_limit) return error.WindowLimit;
                     self.new_windows += 1;

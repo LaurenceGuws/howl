@@ -374,9 +374,13 @@ fallback raster path. Windows scans use native `.exe` paths, the semicolon
 PATH separator, and OpenSSH's user and ProgramData configuration locations.
 Include component matching supports `*`, `?` and bracket ranges, with explicit
 refusal of POSIX named character classes and collation forms on Windows.
-The Windows CPU application uses a single Win32 decorated window, the same
-workspace and pane scene, and a message wait over the worker's auto-reset
-event. Build the executable and its host proofs with:
+The Windows CPU application admits up to eight independent decorated windows
+on one UI thread and CPU renderer. Each has its own workspace, configuration,
+font recipe, surface, worker notification and clipboard/IME occurrences.
+The shared message wait includes each window's worker event and active
+clipboard completion. The display admits 256 MiB total DIB backing, with
+a 128 MiB per-surface bound. The existing renderer texture budget is shared
+across the process. Build the executable and its host proofs with:
 
 ```sh
 zig build test-build:host -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
@@ -397,6 +401,7 @@ explicit permission to replace the clipboard contents:
 .\howl-qualify-win32.exe .\howl-app.exe --keyboard
 .\howl-qualify-win32.exe .\howl-app.exe --files
 .\howl-qualify-win32.exe .\howl-app.exe --fullscreen
+.\howl-qualify-win32.exe .\howl-app.exe --windows
 .\howl-qualify-win32.exe .\howl-app.exe --clipboard-disposable
 .\howl-qualify-win32.exe .\howl-app.exe --ime --clipboard-disposable
 ```
@@ -419,6 +424,12 @@ console, and exercises refusal over chrome and modal fields.
 The fullscreen scenario uses F11, checks exact monitor coverage and painted
 client pixels, restores normal and maximized placement, and verifies console
 input before closing the candidate.
+The independent-window scenario launches the saved-profile witness using
+Ctrl+Shift+N, verifies same-process and same-thread HWND ownership, resizes
+one window, minimizes and restores its sibling, checks separate console
+streams across focus changes, closes
+and reopens a sibling, then closes the original and verifies the last
+window and its console remain usable until orderly process exit.
 The keyboard scenario exercises negotiated enhanced and basic reporting,
 legacy numeric and application keypads, modifier sides, repeat/release,
 native Alt-number and system commands, dead keys, AltGr, Russian identities
@@ -484,8 +495,7 @@ contract still needs qualification. Materialized file drops retain their
 on-demand native handle lifetime.
 
 F11 and the fullscreen palette action use the native Wattle window placement
-owner. Independent windows and Direct3D 12 presentation remain
-capability gates. The CPU executable and font-linked host proofs use the
+owner. Direct3D 12 presentation remains a capability gate. The CPU executable and font-linked host proofs use the
 existing scoped Windows COFF linker exception.
 
 ## Rendering
@@ -781,13 +791,15 @@ and accepted-frame context, refusing subsequent non-cursor semantic
 mutations rather than substituting a newer link. HTTP(S)-only bounded
 URIs are passed to xdg-open as one literal argument. Successful launch is process
 admission, not proof of browser navigation. New Window (Ctrl+Shift+N) opens a fresh
-workspace using the default profile. Direct compute hosts up to eight
-windows in one process. Each has its own Wayland connection, input,
-clipboard transfers and frame pool. One event loop services the windows
-and retires the renderer after the last closes. The frame pool watches
+workspace using the default profile. Windows CPU and Linux direct compute
+and GLES builds host up to eight windows in one process. The Windows host shares one Win32 display and CPU
+renderer. Linux direct GPU windows have separate Wayland connections and
+frame pools. Each workspace has independent input and clipboard transfers.
+One event loop services the windows and retires the renderer after the last
+closes. The frame pool watches
 obsolete image releases even when painting is idle and retires their
 storage as soon as the compositor releases it. A separate shell launch
-starts a separate process. CPU and copy builds reexecute /proc/self/exe
+starts a separate process. Linux CPU and copy builds reexecute /proc/self/exe
 for each new window.
 The shared launcher bounds outstanding reaped children to sixteen per
 parent process and retains no borrowed app or I/O state. Background BEL

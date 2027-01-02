@@ -58,6 +58,7 @@ pub const Candidate = struct {
         const dir = try cwd.openDir(io, scratch, .{});
         errdefer dir.close(io);
         const config_path = try cwd.realPathFileAlloc(io, scratch, allocator);
+        if (mode == .windows) try prepareWindowProfile(session, dir, config_path);
         var environ = try std.process.Environ.createMap(session.init.minimal.environ, allocator);
         defer environ.deinit();
         try environ.put("XDG_CONFIG_HOME", config_path);
@@ -67,7 +68,7 @@ pub const Candidate = struct {
         limits.BasicLimitInformation.LimitFlags = abi.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (abi.SetInformationJobObject(job, abi.JobObjectExtendedLimitInformation, &limits, @sizeOf(@TypeOf(limits))) == 0) return error.QualificationJob;
         var child = try std.process.spawn(io, .{
-            .argv = &.{ session.app, "--hold", "--", session.executable, "--witness", @tagName(mode) },
+            .argv = if (mode == .windows) &.{ session.app, "--hold", "--cwd", config_path, "--", session.executable, "--witness", @tagName(mode) } else &.{ session.app, "--hold", "--", session.executable, "--witness", @tagName(mode) },
             .cwd = .{ .dir = dir },
             .environ_map = &environ,
             .stdin = .ignore,
@@ -133,6 +134,23 @@ pub const Candidate = struct {
         std.debug.print("PASS actual Howl {s}: {d} exact wire bytes sha256={s}\n", .{ label, actual.len, evidence.hash(actual) });
     }
 };
+
+fn prepareWindowProfile(session: Session, dir: Io.Dir, path: []const u8) !void {
+    const io = session.init.io;
+    const allocator = session.init.arena.allocator();
+    try dir.createDir(io, "sibling", .default_dir);
+    try dir.createDir(io, "howl", .default_dir);
+    const sibling = try std.fs.path.join(allocator, &.{ path, "sibling" });
+    const bytes = try std.json.Stringify.valueAlloc(allocator, .{
+        .schema = 1,
+        .terminal_font_pixels = 15,
+        .default_profile = "sibling",
+        .profiles = .{.{ .id = "sibling", .name = "Sibling witness", .shell = session.executable, .arguments = .{ "--witness", "files" }, .cwd = sibling }},
+    }, .{});
+    const file = try dir.createFile(io, "howl/app.json", .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
 
 fn removeScratch(io: Io, scratch: []const u8) void {
     const cwd = Io.Dir.cwd();

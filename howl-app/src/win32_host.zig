@@ -1,4 +1,4 @@
-//! Native Win32 desktop owner over the single shared Howl app.
+//! Native Win32 desktop owner over independently owned Howl workspaces.
 //! The UI thread owns HWNDs, GDI targets, input and wait; workers own PTY/VT.
 const std = @import("std");
 const api = @import("wattle_window");
@@ -22,6 +22,11 @@ const ms = std.time.ns_per_ms;
 const Key = @FieldType(api.InputEvent, "key");
 const Modifiers = @FieldType(Key, "modifiers");
 const repeat_limit = 256;
+const window_limit = shared.window_limit;
+const message_budget = 128;
+comptime {
+    std.debug.assert(window_limit * 2 <= W.wait_handle_limit);
+}
 
 /// Clipboard consent requires the OS foreground window as well as thread focus.
 /// Thread focus can remain stale during a synchronous clipboard provider call.
@@ -459,72 +464,72 @@ fn waitTimeout(deadline: u64, now: u64) ?u32 {
     return @intCast(@min(@as(u64, std.math.maxInt(u32) - 1), (deadline -| now +| (ms - 1)) / ms));
 }
 
-/// Own one native CPU toplevel and its worker notification through close.
-pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
-    var configuration = try config.Config.load(allocator, init.io, init.environ_map);
-    defer configuration.deinit();
-    const selected = try cli.select(init.arena.allocator(), init.io, init.environ_map, &configuration, request);
-    var fonts = try fonts_module.Fonts.discover(allocator, init.environ_map, configuration.value.font.paths());
-    defer fonts.deinit();
-    const notification = try wake.open();
-    defer wake.close(notification);
-    const display = try W.Display.create(allocator, .{ .windows = 1, .max_side = 8192, .max_surface_bytes = 128 * 1024 * 1024, .max_mapped_bytes = 128 * 1024 * 1024 });
-    defer display.destroy() catch |failure| std.debug.panic("display retirement: {t}", .{failure});
-    const surface = try W.Surface.create(display, .{ .width = 1000, .height = 650 }, "Howl");
-    defer surface.destroy() catch |failure| std.debug.panic("surface retirement: {t}", .{failure});
-    try surface.acceptFileDrops();
-    const renderer = try shared.openCpuRenderer();
-    defer renderer.deinit();
-    const initial = try surface.status();
-    const scale = @as(f32, @floatFromInt(initial.dpi)) / 96;
-    var app = try App.create(init, &configuration, &fonts, display, surface, renderer, notification, scale);
-    defer app.deinit();
-    app.now = app.clipboardNow();
-    try workspace.createTab(&app, selected.profile, null, selected.origin);
-    var shown = false;
-    var composition_epoch = app.field_epoch;
-    while (app.workspace.running) {
-        app.now = app.clipboardNow();
-        // Admit each translated key after routing the preceding native facts.
-        // A logical field change can retire a pending dead key before the
-        // next key translation. Independent character messages still batch.
-        var text: TextBatch = .{};
-        var input_budget_exhausted = try input(&app, &text);
-        reconcileKeyboardComposition(&app, &composition_epoch);
-        var pumped: W.Pump = .{ .messages = 0, .quit = false };
-        while (pumped.messages < 128 and app.workspace.running and !input_budget_exhausted) {
-            const next = try display.pump(1);
-            pumped.messages += next.messages;
-            pumped.quit = next.quit;
-            if (next.quit or next.messages == 0) break;
-            input_budget_exhausted = try input(&app, &text);
-            reconcileKeyboardComposition(&app, &composition_epoch);
-        }
-        text.flush(&app);
-        reconcileKeyboardComposition(&app, &composition_epoch);
-        if (pumped.quit or !app.workspace.running) break;
+const Window = struct {
+    configuration: config.Config,
+    fonts: fonts_module.Fonts,
+    notification: wake.Descriptor,
+    app: App,
+    text: TextBatch = .{},
+    composition_epoch: u64,
+    deadline: u64 = std.math.maxInt(u64),
+    scheduled: bool = true,
+    shown: bool = false,
+
+    fn destroy(self: *Window) void {
+        self.app.deinit();
+        self.app.window.destroy() catch |failure| std.debug.panic("surface retirement: {t}", .{failure});
+        wake.close(self.notification);
+        self.fonts.deinit();
+        self.configuration.deinit();
+        allocator.destroy(self);
+    }
+
+    fn flushInput(self: *Window) void {
+        self.text.flush(&self.app);
+        reconcileKeyboardComposition(&self.app, &self.composition_epoch);
+    }
+
+    fn turn(self: *Window, input_drained: bool) !void {
+        const app = &self.app;
+        const surface = app.window;
         const status = try surface.status();
         app.win32_state.closed = status.close_requested;
-        if (app.win32_state.closed) break;
+        if (app.win32_state.closed or !app.workspace.running) return;
+        app.now = app.clipboardNow();
+        // A continuous message or sibling wake stream must not starve this
+        // window's coalesced worker notification or due paint clock.
+        if (try wake.drain(self.notification) != 0 or self.deadline <= app.now) {
+            self.scheduled = true;
+            app.invalidate();
+        }
+        if (app.win32_state.clipboard_transfer != null) self.scheduled = true;
         const drawable = status.extent != null;
         if (app.win32_state.drawable != drawable) {
             app.win32_state.drawable = drawable;
-            workspace.syncVisible(&app);
+            workspace.syncVisible(app);
             app.invalidate();
+            self.scheduled = true;
         }
-        if (app.visibility_retry_pending) workspace.syncVisible(&app);
-        try app.consequences();
-        try workspace.reapExited(&app);
-        if (!app.workspace.running) break;
-        app.clipboardWin32Turn(pumped.messages < 128 and !input_budget_exhausted and !try surface.inputPending()) catch |failure| app.reportClipboardTransfer(failure);
-        try Gestures.selectionTick(&app);
+        const density = @as(f32, @floatFromInt(status.dpi)) / 96;
         if (status.extent) |size| {
-            const density = @as(f32, @floatFromInt(status.dpi)) / 96;
             const width = @as(f32, @floatFromInt(size.width)) / density;
             const height = @as(f32, @floatFromInt(size.height)) / density;
-            if (status.needs_frame or app.win32_state.dirty or app.scale != density or app.width != width or app.height != height) {
+            if (status.needs_frame or app.scale != density or app.width != width or app.height != height) app.invalidate();
+        }
+        if (!self.scheduled and !(drawable and app.win32_state.dirty)) return;
+        self.scheduled = false;
+        if (app.visibility_retry_pending) workspace.syncVisible(app);
+        try app.consequences();
+        try workspace.reapExited(app);
+        if (!app.workspace.running) return;
+        app.clipboardWin32Turn(input_drained and !try surface.inputPending()) catch |failure| app.reportClipboardTransfer(failure);
+        try Gestures.selectionTick(app);
+        if (status.extent) |size| {
+            if (app.win32_state.dirty) {
+                const width = @as(f32, @floatFromInt(size.width)) / density;
+                const height = @as(f32, @floatFromInt(size.height)) / density;
                 try app.prepare(width, height, density);
-                app.hover_divider = (try Gestures.hover(&app)).preview;
+                app.hover_divider = (try Gestures.hover(app)).preview;
                 const frame = try surface.begin();
                 var borrowed = true;
                 errdefer if (borrowed) surface.cancel(frame) catch |failure| std.debug.panic("frame retirement: {t}", .{failure});
@@ -534,27 +539,204 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
                 try surface.present(frame);
                 app.win32_state.dirty = false;
                 app.presented();
-                if (!shown) {
+                if (!self.shown) {
                     try surface.show();
-                    shown = true;
+                    self.shown = true;
                 }
             }
         }
-        try reconcileIme(&app, pumped.messages < 128 and !input_budget_exhausted);
-        reconcileKeyboardComposition(&app, &composition_epoch);
-        if (pumped.messages == 128 or input_budget_exhausted or try surface.inputPending() or (app.win32_state.dirty and status.extent != null)) continue;
-        const deadline = app.deadline(std.math.maxInt(u64), status.extent != null);
-        const now = app.clipboardNow();
-        var handles: [2]wake.Descriptor = .{ notification, notification };
-        const count: usize = if (app.win32_state.clipboard_transfer) |pending| count: {
-            handles[1] = pending.transfer.handle();
-            break :count 2;
-        } else 1;
-        switch (try display.wait(handles[0..count], waitTimeout(deadline, now))) {
-            .messages => {},
-            .handle, .timeout => app.invalidate(),
+        try reconcileIme(app, input_drained and !try surface.inputPending());
+        reconcileKeyboardComposition(app, &self.composition_epoch);
+        self.deadline = app.deadline(std.math.maxInt(u64), drawable);
+    }
+};
+
+const Host = struct {
+    init: std.process.Init,
+    display: ?*W.Display = null,
+    renderer: ?*shared.Renderer = null,
+    windows: [window_limit]?*Window = @splat(null),
+    count: usize = 0,
+
+    fn deinit(self: *Host) void {
+        for (&self.windows) |*entry| if (entry.* != null) self.close(entry);
+        std.debug.assert(self.count == 0);
+        if (self.renderer) |renderer| {
+            const usage = renderer.usage();
+            std.debug.assert(usage.textures == 0);
+            std.debug.assert(usage.texture_bytes == 0);
+            renderer.deinit();
+        }
+        if (self.display) |display| display.destroy() catch |failure| std.debug.panic("display retirement: {t}", .{failure});
+    }
+
+    fn open(self: *Host, request: cli.Launch, requester: ?*Window) !void {
+        const slot = for (&self.windows) |*entry| {
+            if (entry.* == null) break entry;
+        } else return error.WindowLimit;
+        const window = try allocator.create(Window);
+        errdefer allocator.destroy(window);
+        window.configuration = try config.Config.load(allocator, self.init.io, self.init.environ_map);
+        errdefer window.configuration.deinit();
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const selected = try cli.select(scratch.allocator(), self.init.io, self.init.environ_map, &window.configuration, request);
+        window.fonts = try fonts_module.Fonts.discover(allocator, self.init.environ_map, window.configuration.value.font.paths());
+        errdefer window.fonts.deinit();
+        window.notification = try wake.open();
+        errdefer wake.close(window.notification);
+        if (self.display == null) {
+            std.debug.assert(self.count == 0 and self.renderer == null);
+            const display = try W.Display.create(allocator, .{ .windows = window_limit, .max_side = 8192, .max_surface_bytes = 128 * 1024 * 1024, .max_mapped_bytes = 256 * 1024 * 1024 });
+            errdefer display.destroy() catch |failure| std.debug.panic("display retirement: {t}", .{failure});
+            self.renderer = try shared.openCpuRenderer();
+            self.display = display;
+        }
+        const surface = try W.Surface.create(self.display.?, .{ .width = 1000, .height = 650 }, "Howl");
+        errdefer surface.destroy() catch |failure| std.debug.panic("surface retirement: {t}", .{failure});
+        try surface.acceptFileDrops();
+        const initial = try surface.status();
+        const scale = @as(f32, @floatFromInt(initial.dpi)) / 96;
+        window.app = try App.create(self.init, &window.configuration, &window.fonts, self.display.?, surface, self.renderer.?, window.notification, scale);
+        errdefer window.app.deinit();
+        window.app.now = window.app.clipboardNow();
+        try workspace.createTab(&window.app, selected.profile, null, selected.origin);
+        window.composition_epoch = window.app.field_epoch;
+        window.text = .{};
+        window.deadline = std.math.maxInt(u64);
+        window.scheduled = true;
+        window.shown = false;
+        try window.turn(false);
+        // A user-requested window may take foreground only while its exact
+        // requesting window still owns it, after the new HWND is visible.
+        if (requester) |source| if (window.shown and try clipboardFocused(source.app.window)) {
+            // zig-audit: acknowledge discard
+            // reason: Foreground is a system grant; ordered focus messages establish actual focus.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Window lends the exact native HWND for this synchronous request.
+            _ = win32_abi.SetForegroundWindow(@ptrCast(try surface.windowHandle()));
+        };
+        slot.* = window;
+        self.count += 1;
+    }
+
+    fn close(self: *Host, entry: *?*Window) void {
+        std.debug.assert(self.count > 0);
+        entry.*.?.destroy();
+        entry.* = null;
+        self.count -= 1;
+    }
+
+    // Each dispatched message can synchronously deliver focus or IME facts
+    // to more than one HWND. Retire those facts before translating another key.
+    fn inputs(self: *Host) !bool {
+        var exhausted = false;
+        for (&self.windows) |*entry| {
+            const window = entry.* orelse continue;
+            const app = &window.app;
+            if (!app.workspace.running or !try app.window.inputPending()) continue;
+            window.scheduled = true;
+            app.now = app.clipboardNow();
+            const more = input(app, &window.text) catch |failure| {
+                if (self.count == 1) return failure;
+                std.log.err("window input: {t}", .{failure});
+                self.close(entry);
+                continue;
+            };
+            exhausted = more or exhausted;
+            reconcileKeyboardComposition(app, &window.composition_epoch);
+        }
+        // Native effects routed for a later slot can enqueue synchronous
+        // facts on an earlier slot. Finish those before pumping another key.
+        if (self.count > 1) for (self.windows) |entry| if (entry) |window| {
+            if (window.app.workspace.running and try window.app.window.inputPending()) return true;
+        };
+        return exhausted;
+    }
+
+    fn wait(self: *Host) !void {
+        var handles: [window_limit * 2]wake.Descriptor = undefined;
+        var owners: [window_limit * 2]*Window = undefined;
+        var count: usize = 0;
+        var deadline: u64 = std.math.maxInt(u64);
+        for (self.windows) |entry| {
+            const window = entry orelse continue;
+            handles[count] = window.notification;
+            owners[count] = window;
+            count += 1;
+            if (window.app.win32_state.clipboard_transfer) |pending| {
+                handles[count] = pending.transfer.handle();
+                owners[count] = window;
+                count += 1;
+            }
+            deadline = @min(deadline, window.deadline);
+        }
+        std.debug.assert(count > 0 and count <= handles.len);
+        const now = owners[0].app.clipboardNow();
+        switch (try self.display.?.wait(handles[0..count], waitTimeout(deadline, now))) {
+            .messages => for (self.windows) |entry| {
+                if (entry) |window| window.scheduled = true;
+            },
+            .handle => |index| {
+                owners[index].scheduled = true;
+                owners[index].app.invalidate();
+            },
+            .timeout => {},
         }
     }
+
+    fn serve(self: *Host) !void {
+        while (self.count != 0) {
+            var exhausted = try self.inputs();
+            var messages: u16 = 0;
+            while (messages < message_budget and !exhausted) {
+                const next = try self.display.?.pump(1);
+                if (next.quit) return;
+                messages += next.messages;
+                exhausted = try self.inputs();
+                if (next.messages == 0) break;
+            }
+            const drained = messages < message_budget and !exhausted;
+            var immediate = !drained;
+            for (&self.windows) |*entry| {
+                const window = entry.* orelse continue;
+                window.flushInput();
+                if (messages != 0) window.scheduled = true;
+                window.turn(drained) catch |failure| {
+                    if (self.count == 1) return failure;
+                    std.log.err("window turn: {t}", .{failure});
+                    self.close(entry);
+                    immediate = true;
+                    continue;
+                };
+                while (window.app.new_windows != 0) {
+                    window.app.new_windows -= 1;
+                    self.open(.{}, window) catch |failure| {
+                        window.app.new_windows = 0;
+                        window.app.report(failure);
+                    };
+                    immediate = true;
+                }
+                if (window.app.win32_state.closed or !window.app.workspace.running) {
+                    self.close(entry);
+                    immediate = true;
+                    continue;
+                }
+            }
+            for (self.windows) |entry| if (entry) |window| {
+                if (window.scheduled or try window.app.window.inputPending() or (window.app.win32_state.drawable and window.app.win32_state.dirty)) immediate = true;
+            };
+            if (self.count != 0 and !immediate) try self.wait();
+        }
+    }
+};
+
+/// One native UI thread and CPU renderer, with bounded independent workspaces.
+pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
+    var host: Host = .{ .init = init };
+    defer host.deinit();
+    try host.open(request, null);
+    try host.serve();
     return 0;
 }
 
