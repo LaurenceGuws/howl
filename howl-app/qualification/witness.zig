@@ -16,7 +16,7 @@ pub const marker = "HOWL_CLIPBOARD_READY";
 pub const wire_file = "wire.bin";
 
 /// Console mode and exact capture representation selected by a scenario.
-pub const Mode = enum { clipboard, enhanced, legacy, application, basic, ime, files, windows };
+pub const Mode = enum { clipboard, enhanced, legacy, application, basic, ime, files, windows, render };
 
 /// Observe the actual console stream. Enhanced sequences are ASCII bytes;
 /// ordinary input uses wide console reads to preserve supplementary scalars.
@@ -41,6 +41,13 @@ pub fn run(init: std.process.Init, selected: Mode) !void {
         .application => "\x1b=\x1b[?66h\x1b[?66$p\x1b[?u\r\nHOWL_KEY_READY\r\n",
         .basic => "\x1b[=3u\x1b[?u\r\nHOWL_KEY_READY\r\n",
         .ime => "\x1b[2J\x1b[HHOWL_IME_READY\r\n",
+        .render => "\x1b[?25l\x1b[2J\x1b[H\x1b]2;Howl render witness\x07" ++
+            "\x1b[2;2H\x1b[1;38;2;240;210;100mHowl actual terminal render proof\x1b[0m" ++
+            "\x1b[3;2H\x1b[48;2;19;113;151m                                  \x1b[0m" ++
+            "\x1b[5;2H\x1b[38;2;224;124;180mcafé 日本 العربية नमस्ते বাংলা 🦉 😀\x1b[0m" ++
+            "\x1b[6;2H\x1b[4;38;2;80;233;130mcombining é ä ┌─┬─┐  ░▒▓█\x1b[0m" ++
+            "\x1b[8;2H\x1b[48;2;218;119;45m                                  \x1b[0m" ++
+            "\x1b[?2004h\x1b[?2004$p\x1b[?u",
         .files, .windows => "\x1b[?2004h\x1b[?2004$p\x1b[?u\r\nHOWL_FILES_READY\r\n",
     };
     try std.Io.File.stdout().writeStreamingAll(init.io, setup);

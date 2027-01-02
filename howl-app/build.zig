@@ -8,20 +8,23 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const win32 = target.result.os.tag == .windows;
-    const renderer_selection = b.option(enum { cpu, compute, compute_direct, gles }, "renderer", "Select CPU, Vulkan compute copy, direct compute export or GLES") orelse .cpu;
-    const gpu_window = renderer_selection != .cpu;
-    // zig-audit: acknowledge panic
-    // reason: The selected Windows application integrates the CPU presenter at this capability cut.
-    if (win32 and gpu_window) @panic("Windows Howl currently selects the CPU renderer");
+    const renderer_selection = b.option(enum { cpu, compute, compute_direct, gles, d3d12 }, "renderer", "Select CPU, Vulkan compute copy, direct compute export, GLES or Windows D3D12") orelse .cpu;
+    const d3d12_window = renderer_selection == .d3d12;
     const gles_window = renderer_selection == .gles;
-    const vulkan_window = gpu_window and !gles_window;
+    const vulkan_window = renderer_selection == .compute or renderer_selection == .compute_direct;
+    // zig-audit: acknowledge panic
+    // reason: Reject a renderer without the selected target's native presentation contract.
+    if ((win32 and (vulkan_window or gles_window)) or (!win32 and d3d12_window)) @panic("renderer unavailable for the selected window platform");
     const pane_proof = b.option(bool, "gpu-pane-proof", "Execute the opt-in real GPU pane proof") orelse false;
+    // zig-audit: acknowledge panic
+    // reason: The existing pane proof uses Linux GPU device/export admission. Win32 uses its actual native qualification.
+    if (win32 and pane_proof) @panic("use test-build:qualification for native Windows GPU panes");
     const vulkan_proof = pane_proof and !gles_window;
     const bundled = b.option(bool, "text-bundled", "Build private FreeType and HarfBuzz through Wattle Text") orelse win32;
     const headers = b.addWriteFiles();
     const pty = b.dependency("howl_pty", .{ .target = target, .optimize = optimize });
     const vt = b.dependency("howl_vt", .{ .target = target, .optimize = optimize });
-    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-line-layout" = false, .backends = @as(enum { cpu, vulkan_raster, all, gles }, if (gles_window) .gles else if (vulkan_proof or vulkan_window) .all else .cpu), .@"vulkan-dmabuf" = vulkan_window, .@"text-bundled" = bundled });
+    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-line-layout" = false, .backends = @as(enum { cpu, vulkan_raster, all, gles, d3d12 }, if (d3d12_window) .d3d12 else if (gles_window) .gles else if (vulkan_proof or vulkan_window) .all else .cpu), .@"vulkan-dmabuf" = vulkan_window, .@"text-bundled" = bundled });
     const test_step = b.step("test", "Run application ownership and behavior proofs");
     const canonical = vt.module("howl_vt");
     const unicode = canonical.import_table.get("wattle_unicode").?;
@@ -126,7 +129,7 @@ pub fn build(b: *std.Build) void {
         input_build.dependOn(&b.addInstallArtifact(input_tests, .{}).step);
         input_build.dependOn(&b.addInstallFileWithDir(text.namedLazyPath("wattle_text_test_font"), .bin, "testdata/primary.ttf").step);
     }
-    const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle, win32 }, if (win32) .win32 else .wattle), .dmabuf = gpu_window, .input = !win32 });
+    const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = @as(enum { wattle, win32 }, if (win32) .win32 else .wattle), .dmabuf = vulkan_window or gles_window, .input = !win32 });
     // Settings accepts 4095 committed bytes and the app preedit limit is
     // 1024. The exact same VT Unicode and low-level Text identities
     // compose the bounded visual presentation for every renderer.
@@ -159,6 +162,7 @@ pub fn build(b: *std.Build) void {
     root.addOptions("app_options", options);
     if (vulkan_window or vulkan_proof) root.addImport("wattle_render_vulkan_frame", ui.module("wattle_render_vulkan_frame"));
     if (gles_window) root.addImport("wattle_render_gles", ui.module("wattle_render_gles"));
+    if (d3d12_window) root.addImport("wattle_render_d3d12", ui.module("wattle_render_d3d12"));
 
     // LLVM keeps publication CPU bounded on this compiler. Use the self-hosted linker.
     const app = b.addExecutable(.{ .name = "howl-app", .root_module = root, .use_llvm = font_linker or optimize != .debug, .use_lld = font_linker });

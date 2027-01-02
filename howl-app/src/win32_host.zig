@@ -5,6 +5,8 @@ const api = @import("wattle_window");
 const win32_abi = @import("win32_window_abi");
 const shared = @import("main.zig");
 const App = shared.App;
+const d3d12 = shared.d3d12_window;
+const gpu = if (d3d12) @import("win32_present.zig") else void;
 const Gestures = shared.Gestures;
 const W = api;
 
@@ -469,6 +471,7 @@ const Window = struct {
     fonts: fonts_module.Fonts,
     notification: wake.Descriptor,
     app: App,
+    presentation: if (d3d12) gpu.Presentation else void,
     text: TextBatch = .{},
     composition_epoch: u64,
     deadline: u64 = std.math.maxInt(u64),
@@ -477,6 +480,7 @@ const Window = struct {
 
     fn destroy(self: *Window) void {
         self.app.deinit();
+        if (comptime d3d12) self.presentation.deinit(self.app.window);
         self.app.window.destroy() catch |failure| std.debug.panic("surface retirement: {t}", .{failure});
         wake.close(self.notification);
         self.fonts.deinit();
@@ -503,6 +507,9 @@ const Window = struct {
             app.invalidate();
         }
         if (app.win32_state.clipboard_transfer != null) self.scheduled = true;
+        if (comptime d3d12) if (self.presentation.retry_at) |due| {
+            if (due <= app.now) self.scheduled = true;
+        };
         const drawable = status.extent != null;
         if (app.win32_state.drawable != drawable) {
             app.win32_state.drawable = drawable;
@@ -514,7 +521,8 @@ const Window = struct {
         if (status.extent) |size| {
             const width = @as(f32, @floatFromInt(size.width)) / density;
             const height = @as(f32, @floatFromInt(size.height)) / density;
-            if (status.needs_frame or app.scale != density or app.width != width or app.height != height) app.invalidate();
+            const pending = if (d3d12) self.presentation.pending else false;
+            if ((status.needs_frame and !pending) or app.scale != density or app.width != width or app.height != height) app.invalidate();
         }
         if (!self.scheduled and !(drawable and app.win32_state.dirty)) return;
         self.scheduled = false;
@@ -524,8 +532,17 @@ const Window = struct {
         if (!app.workspace.running) return;
         app.clipboardWin32Turn(input_drained and !try surface.inputPending()) catch |failure| app.reportClipboardTransfer(failure);
         try Gestures.selectionTick(app);
+        if (comptime d3d12) try app.retainOnly(null);
         if (status.extent) |size| {
-            if (app.win32_state.dirty) {
+            if (comptime d3d12) {
+                if (app.win32_state.dirty or self.presentation.pending) {
+                    if (!self.shown) {
+                        try surface.show();
+                        self.shown = true;
+                    }
+                    if (try self.presentation.draw(app, size, density)) app.presented();
+                }
+            } else if (app.win32_state.dirty) {
                 const width = @as(f32, @floatFromInt(size.width)) / density;
                 const height = @as(f32, @floatFromInt(size.height)) / density;
                 try app.prepare(width, height, density);
@@ -544,10 +561,12 @@ const Window = struct {
                     self.shown = true;
                 }
             }
-        }
-        try reconcileIme(app, input_drained and !try surface.inputPending());
+        } else if (comptime d3d12) try self.presentation.suspendOutput(app.now);
+        const pending = if (d3d12) self.presentation.pending else false;
+        try reconcileIme(app, input_drained and !pending and !try surface.inputPending());
         reconcileKeyboardComposition(app, &self.composition_epoch);
-        self.deadline = app.deadline(std.math.maxInt(u64), drawable);
+        const blocked = if (d3d12) self.presentation.retry_at != null else false;
+        self.deadline = app.deadline(std.math.maxInt(u64), drawable and !blocked);
     }
 };
 
@@ -562,10 +581,15 @@ const Host = struct {
         for (&self.windows) |*entry| if (entry.* != null) self.close(entry);
         std.debug.assert(self.count == 0);
         if (self.renderer) |renderer| {
-            const usage = renderer.usage();
-            std.debug.assert(usage.textures == 0);
-            std.debug.assert(usage.texture_bytes == 0);
-            renderer.deinit();
+            if (comptime d3d12) {
+                std.debug.assert(renderer.targetBytes() == 0);
+                renderer.deinit() catch |failure| std.debug.panic("renderer retirement: {t}", .{failure});
+            } else {
+                const usage = renderer.usage();
+                std.debug.assert(usage.textures == 0);
+                std.debug.assert(usage.texture_bytes == 0);
+                renderer.deinit();
+            }
         }
         if (self.display) |display| display.destroy() catch |failure| std.debug.panic("display retirement: {t}", .{failure});
     }
@@ -587,14 +611,17 @@ const Host = struct {
         errdefer wake.close(window.notification);
         if (self.display == null) {
             std.debug.assert(self.count == 0 and self.renderer == null);
-            const display = try W.Display.create(allocator, .{ .windows = window_limit, .max_side = 8192, .max_surface_bytes = 128 * 1024 * 1024, .max_mapped_bytes = 256 * 1024 * 1024 });
+            const display = try W.Display.create(allocator, .{ .windows = window_limit, .max_side = 8192, .max_surface_bytes = 128 * 1024 * 1024, .max_mapped_bytes = if (d3d12) 0 else 256 * 1024 * 1024 });
             errdefer display.destroy() catch |failure| std.debug.panic("display retirement: {t}", .{failure});
-            self.renderer = try shared.openCpuRenderer();
+            self.renderer = if (d3d12) try gpu.openRenderer(allocator) else try shared.openCpuRenderer();
             self.display = display;
         }
-        const surface = try W.Surface.create(self.display.?, .{ .width = 1000, .height = 650 }, "Howl");
+        const createSurface = if (d3d12) W.Surface.createExternal else W.Surface.create;
+        const surface = try createSurface(self.display.?, .{ .width = 1000, .height = 650 }, "Howl");
         errdefer surface.destroy() catch |failure| std.debug.panic("surface retirement: {t}", .{failure});
         try surface.acceptFileDrops();
+        window.presentation = if (d3d12) try gpu.Presentation.init(surface) else {};
+        errdefer if (d3d12) window.presentation.deinit(surface);
         const initial = try surface.status();
         const scale = @as(f32, @floatFromInt(initial.dpi)) / 96;
         window.app = try App.create(self.init, &window.configuration, &window.fonts, self.display.?, surface, self.renderer.?, window.notification, scale);
@@ -670,6 +697,9 @@ const Host = struct {
                 count += 1;
             }
             deadline = @min(deadline, window.deadline);
+            if (comptime d3d12) if (window.presentation.retry_at) |due| {
+                deadline = @min(deadline, due);
+            };
         }
         std.debug.assert(count > 0 and count <= handles.len);
         const now = owners[0].app.clipboardNow();
@@ -724,7 +754,9 @@ const Host = struct {
                 }
             }
             for (self.windows) |entry| if (entry) |window| {
-                if (window.scheduled or try window.app.window.inputPending() or (window.app.win32_state.drawable and window.app.win32_state.dirty)) immediate = true;
+                const blocked = if (d3d12) window.presentation.retry_at != null else false;
+                const pending = if (d3d12) window.presentation.pending else false;
+                if (window.scheduled or try window.app.window.inputPending() or (!blocked and window.app.win32_state.drawable and (window.app.win32_state.dirty or pending))) immediate = true;
             };
             if (self.count != 0 and !immediate) try self.wait();
         }

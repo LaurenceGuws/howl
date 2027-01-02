@@ -342,6 +342,96 @@ pub fn click(io: Io, hwnd: abi.HWND, x: i32, y: i32, count: u8) !void {
     try pause(io, 250);
 }
 
+/// Place the admitted candidate inside its current monitor's work area.
+pub fn placeForCapture(hwnd: abi.HWND) !void {
+    const monitor = abi.MonitorFromWindow(hwnd, abi.MONITOR_DEFAULTTONEAREST) orelse return error.CaptureExtent;
+    var info: abi.MONITORINFO = .{ .cbSize = @sizeOf(abi.MONITORINFO) };
+    if (abi.GetMonitorInfoW(monitor, &info) == 0 or abi.SetWindowPos(hwnd, null, info.rcWork.left + 40, info.rcWork.top + 40, 0, 0, abi.SWP_NOSIZE | abi.SWP_NOZORDER | abi.SWP_NOACTIVATE) == 0) return error.CaptureExtent;
+}
+
+/// Select the actual desktop crop or the compositor's isolated HWND image.
+pub const CaptureSource = enum { displayed, window };
+
+/// Copy one bounded native client crop. Isolated capture excludes native IME popup windows.
+pub fn captureClient(allocator: std.mem.Allocator, hwnd: abi.HWND, crop: abi.RECT, capture: CaptureSource) ![]u8 {
+    var client: abi.RECT = undefined;
+    if (abi.GetForegroundWindow() != hwnd or abi.GetClientRect(hwnd, &client) == 0 or crop.left < 0 or crop.top < 0 or crop.right > client.right or crop.bottom > client.bottom or crop.right <= crop.left or crop.bottom <= crop.top) return error.CaptureExtent;
+    const width = crop.right - crop.left;
+    const height = crop.bottom - crop.top;
+    const bitmap_width = if (capture == .window) client.right else width;
+    const bitmap_height = if (capture == .window) client.bottom else height;
+    if (bitmap_width > 2048 or bitmap_height > 2048) return error.CaptureExtent;
+    var origin: abi.POINT = .{ .x = crop.left, .y = crop.top };
+    if (capture == .displayed) {
+        if (abi.ClientToScreen(hwnd, &origin) == 0) return error.CaptureExtent;
+        for ([_]abi.POINT{
+            origin,
+            .{ .x = origin.x + width - 1, .y = origin.y },
+            .{ .x = origin.x, .y = origin.y + height - 1 },
+            .{ .x = origin.x + width - 1, .y = origin.y + height - 1 },
+            .{ .x = origin.x + @divTrunc(width, 2), .y = origin.y + @divTrunc(height, 2) },
+        }) |point| if (abi.WindowFromPoint(point) != hwnd) return error.CaptureObscured;
+    }
+    const source = abi.GetDC(null) orelse return error.CaptureDC;
+    defer require(abi.ReleaseDC(null, source) != 0);
+    const dc = abi.CreateCompatibleDC(source) orelse return error.CaptureDC;
+    defer require(abi.DeleteDC(dc) != 0);
+    var info: abi.BITMAPINFO = std.mem.zeroes(abi.BITMAPINFO);
+    info.bmiHeader.biSize = @sizeOf(abi.BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = bitmap_width;
+    info.bmiHeader.biHeight = -bitmap_height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = abi.BI_RGB;
+    var bits: abi.LPVOID = null;
+    const bitmap = abi.CreateDIBSection(dc, &info, abi.DIB_RGB_COLORS, &bits, null, 0) orelse return error.CaptureBitmap;
+    defer require(abi.DeleteObject(bitmap) != 0);
+    const previous = abi.SelectObject(dc, bitmap) orelse return error.CaptureBitmap;
+    if (@intFromPtr(previous) == std.math.maxInt(usize)) return error.CaptureBitmap;
+    defer require(abi.SelectObject(dc, previous) != null);
+    const copied = if (capture == .window)
+        abi.PrintWindow(hwnd, dc, abi.PW_CLIENTONLY | abi.PW_RENDERFULLCONTENT)
+    else
+        abi.BitBlt(dc, 0, 0, width, height, source, origin.x, origin.y, abi.SRCCOPY);
+    if (copied == 0 or abi.GdiFlush() == 0) return error.CaptureBitmap;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The bounded 32-bit DIB owns exactly bitmap_width*bitmap_height pixels.
+    const pixels: [*]const u8 = @ptrCast(bits orelse return error.CaptureBitmap);
+    if (capture == .displayed) return allocator.dupe(u8, pixels[0 .. @as(usize, @intCast(width * height)) * 4]);
+    const result = try allocator.alloc(u8, @as(usize, @intCast(width * height)) * 4);
+    const row_bytes: usize = @as(usize, @intCast(width)) * 4;
+    const stride: usize = @as(usize, @intCast(bitmap_width)) * 4;
+    for (0..@as(usize, @intCast(height))) |row| {
+        const offset = (@as(usize, @intCast(crop.top)) + row) * stride + @as(usize, @intCast(crop.left)) * 4;
+        @memcpy(result[row * row_bytes ..][0..row_bytes], pixels[offset..][0..row_bytes]);
+    }
+    return result;
+}
+
+/// Observe one actual displayed client pixel, including an external flip chain.
+pub fn clientPixel(hwnd: abi.HWND, x: i32, y: i32) !u32 {
+    var rect: abi.RECT = undefined;
+    if (abi.GetClientRect(hwnd, &rect) == 0 or x < 0 or y < 0 or x >= rect.right or y >= rect.bottom) return error.WindowPixel;
+    var point: abi.POINT = .{ .x = x, .y = y };
+    if (abi.ClientToScreen(hwnd, &point) == 0 or abi.GetForegroundWindow() != hwnd or abi.WindowFromPoint(point) != hwnd) return error.WindowPixel;
+    const dc = abi.GetDC(null) orelse return error.WindowPixel;
+    defer require(abi.ReleaseDC(null, dc) != 0);
+    const value = abi.GetPixel(dc, point.x, point.y);
+    if (value == abi.CLR_INVALID) return error.WindowPixel;
+    return value;
+}
+
+/// Wait for the foreground candidate's first nonblack interior pixel.
+pub fn waitPaintedPixel(io: Io, hwnd: abi.HWND, x: i32, y: i32) !u32 {
+    const until = abi.GetTickCount64() + 5000;
+    while (abi.GetTickCount64() < until) {
+        const value = try clientPixel(hwnd, x, y);
+        if (value != 0) return value;
+        try pause(io, message_poll_ms);
+    }
+    return error.WindowPixelDeadline;
+}
+
 /// Wait for the exact byte length of the independently observed console stream.
 pub fn waitWire(io: Io, dir: Io.Dir, expected: usize) !void {
     const until = abi.GetTickCount64() + deadline_ms;

@@ -11,10 +11,12 @@ const cli = @import("cli.zig");
 // WaylandHost tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
 const gpu_window = backend != .cpu;
+/// Selected native D3D12 presentation; the CPU host tests keep their CPU renderer.
+pub const d3d12_window = win32 and backend == .d3d12;
 /// Maximum independently admitted windows for the selected host.
 pub const window_limit = if (win32 or backend == .compute_direct or backend == .gles) 8 else 1;
-const FramePool = if (gpu_window) @import("frame_pool.zig") else void;
-const release_poll_capacity = if (gpu_window) FramePool.capacity else 0;
+const FramePool = if (!win32 and gpu_window) @import("frame_pool.zig") else void;
+const release_poll_capacity = if (!win32 and gpu_window) FramePool.capacity else 0;
 const graphics = canvas.drawingModule(backend);
 /// The renderer selected by the application build.
 pub const Renderer = graphics.Renderer;
@@ -2120,7 +2122,7 @@ pub const App = struct {
     // Splits retain direct replay, so no optional cache can interfere
     // with another visible pane's canonical texture admission.
     fn retentionPane(self: *App) ?*Pane {
-        if (comptime !gpu_window) return null;
+        if (comptime !gpu_window or d3d12_window) return null;
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
@@ -2129,7 +2131,8 @@ pub const App = struct {
 
     // Return hidden GPU residency before admission or output resize.
     // The worker and immutable cut remain independently owned.
-    fn retainOnly(self: *App, keep: ?*Pane) !void {
+    /// Retire hidden pane residency and optional targets outside a recording.
+    pub fn retainOnly(self: *App, keep: ?*Pane) !void {
         if (comptime gpu_window) {
             var retired = false;
             for (self.workspace.tabs[0..self.workspace.tab_count], 0..) |t, index| for (t.?.panes, 0..) |maybe, slot| if (maybe) |p| {
@@ -2137,7 +2140,7 @@ pub const App = struct {
                     if (try p.canvas.releaseResidency()) retired = true;
                 } else if (p != keep) try p.canvas.releaseRetention();
             };
-            if (comptime backend != .gles) if (retired) try self.renderer.flushUploads();
+            if (comptime backend != .gles and backend != .d3d12) if (retired) try self.renderer.flushUploads();
         }
     }
 
@@ -2192,7 +2195,8 @@ pub const App = struct {
         try self.paintScene(drawing, colors);
         try drawing.end();
     }
-    fn paintScene(self: *App, drawing: graphics.Frame, colors: Palette.Palette) !void {
+    /// Record chrome and panes into the exact selected renderer frame.
+    pub fn paintScene(self: *App, drawing: graphics.Frame, colors: Palette.Palette) !void {
         const root = try drawing.canvas();
         const sink = Chrome{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         self.cursor_deadline = null;
@@ -2290,6 +2294,18 @@ pub const App = struct {
             self.wayland.clipboard_painted = try clipboard_ui.draw(self, &consent_sink);
         }
     }
+    /// Refuse the complete unsubmitted visible scene while preserving workers.
+    pub fn refuseVisibleCuts(self: *App, failure: workspace.GraphicsFailure) !void {
+        std.log.warn("GPU scene admission: {t}", .{failure});
+        for (self.tab().panes, 0..) |maybe, slot| if (maybe) |p| {
+            if (workspace.panePotentiallyVisible(self, self.workspace.active, slot) and p.canvas.frame() != null) {
+                self.retirePane(p);
+                try p.canvas.refuseCut();
+                p.graphics_failure = failure;
+            }
+        };
+    }
+
     /// Give visible terminal workers publication credit after presentation.
     pub fn presented(self: *App) void {
         if (!win32) {
@@ -2519,14 +2535,7 @@ const Presentation = struct {
                 // All scene commands are refused together. Do not guess
                 // which pane alone exceeded the shared capacity. Retire
                 // exact cuts (and their hit/IME authority), not workers.
-                std.log.warn("GPU scene admission: {t}", .{failure});
-                for (app.tab().panes, 0..) |maybe, slot| if (maybe) |p| {
-                    if (workspace.panePotentiallyVisible(app, app.workspace.active, slot) and p.canvas.frame() != null) {
-                        app.retirePane(p);
-                        try p.canvas.refuseCut();
-                        p.graphics_failure = if (failure == error.CommandBudget) error.CommandBudget else error.MappingBudget;
-                    }
-                };
+                try app.refuseVisibleCuts(if (failure == error.CommandBudget) error.CommandBudget else error.MappingBudget);
                 // A single bounded diagnostic attempt uses the same UI
                 // and banner policy. No partial scene or silent fallback.
                 break :retry try self.recordScene(app, frame_slot, false);

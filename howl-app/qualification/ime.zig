@@ -22,6 +22,7 @@ pub fn run(session: desktop.Session) !void {
     var candidate = try desktop.Candidate.create(session, .ime);
     defer candidate.destroy();
     const hwnd = candidate.hwnd;
+    try desktop.placeForCapture(hwnd);
     defer clipboard.clear(peer, hwnd) catch |failure| std.debug.panic("IME clipboard retirement: {t}", .{failure});
 
     try terminalPreedit(&candidate, japanese);
@@ -56,7 +57,7 @@ fn terminalPreedit(candidate: *const desktop.Candidate, japanese: abi.HKL) !void
     const allocator = candidate.session.init.gpa;
     const hwnd = candidate.hwnd;
     try hiragana(io, hwnd, japanese);
-    const terminal_region: Region = .{ .x = 12, .y = 54, .width = 120, .height = 30 };
+    const terminal_region: Region = .{ .x = 4, .y = 54, .width = 128, .height = 30 };
     const before = try capture(allocator, hwnd, terminal_region);
     defer allocator.free(before);
     try desktop.chord(hwnd, &.{'A'});
@@ -142,7 +143,7 @@ fn waitMarker(io: Io, dir: Io.Dir, allocator: std.mem.Allocator) !void {
 
 const Region = struct { x: i32, y: i32, width: i32, height: i32 };
 
-/// Copy a bounded independent client XRGB crop for debug-mod's RGB comparison.
+/// Observe the isolated native compositor image rather than its candidate UI overlay.
 fn capture(allocator: std.mem.Allocator, hwnd: abi.HWND, logical: Region) ![]u8 {
     if (abi.GetForegroundWindow() != hwnd) return error.QualificationFocus;
     const dpi = abi.GetDpiForWindow(hwnd);
@@ -152,29 +153,6 @@ fn capture(allocator: std.mem.Allocator, hwnd: abi.HWND, logical: Region) ![]u8 
     const y = @divTrunc(logical.y * scale, 96);
     const width = @divTrunc(logical.width * scale, 96);
     const height = @divTrunc(logical.height * scale, 96);
-    var client: abi.RECT = undefined;
-    if (abi.GetClientRect(hwnd, &client) == 0 or x < 0 or y < 0 or width <= 0 or height <= 0 or x + width > client.right or y + height > client.bottom or width > 1024 or height > 256) return error.ImeCaptureExtent;
-    const dc = abi.CreateCompatibleDC(null) orelse return error.ImeCapture;
-    defer desktop.require(abi.DeleteDC(dc) != 0);
-    var info: abi.BITMAPINFO = std.mem.zeroes(abi.BITMAPINFO);
-    info.bmiHeader.biSize = @sizeOf(abi.BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = abi.BI_RGB;
-    var bits: abi.LPVOID = null;
-    const bitmap = abi.CreateDIBSection(dc, &info, abi.DIB_RGB_COLORS, &bits, null, 0) orelse return error.ImeCapture;
-    defer desktop.require(abi.DeleteObject(bitmap) != 0);
-    const previous = abi.SelectObject(dc, bitmap) orelse return error.ImeCapture;
-    if (@intFromPtr(previous) == std.math.maxInt(usize)) return error.ImeCapture;
-    defer desktop.require(abi.SelectObject(dc, previous) != null);
-    const source = abi.GetDC(hwnd) orelse return error.ImeCapture;
-    defer desktop.require(abi.ReleaseDC(hwnd, source) != 0);
-    if (abi.BitBlt(dc, 0, 0, width, height, source, x, y, abi.SRCCOPY) == 0 or abi.GdiFlush() == 0) return error.ImeCapture;
-    // zig-audit: acknowledge ptr_cast
-    // reason: The bounded 32-bit DIB owns exactly width*height pixels.
-    const pixels: [*]const u8 = @ptrCast(bits orelse return error.ImeCapture);
-    const pixel_count: usize = @intCast(width * height);
-    return allocator.dupe(u8, pixels[0 .. pixel_count * 4]);
+    if (width <= 0 or height <= 0 or width > 1024 or height > 256) return error.ImeCaptureExtent;
+    return desktop.captureClient(allocator, hwnd, .{ .left = x, .top = y, .right = x + width, .bottom = y + height }, .window);
 }

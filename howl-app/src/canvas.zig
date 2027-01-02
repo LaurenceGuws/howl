@@ -187,6 +187,7 @@ pub fn drawingModule(comptime backend: Backend) type {
         .cpu => render,
         .compute, .compute_direct => @import("wattle_render_vulkan_frame"),
         .gles => @import("wattle_render_gles"),
+        .d3d12 => @import("wattle_render_d3d12"),
     };
 }
 
@@ -201,9 +202,12 @@ pub fn CanvasFor(comptime backend: Backend) type {
     const DrawingCanvas = api.Canvas;
     const cpu = backend == .cpu;
     const gles = backend == .gles;
+    // Optional sampled-target repair belongs to renderers that expose it.
+    // D3D12 uses the same ordered direct scene without an intermediate target.
+    const retention_supported = !cpu and backend != .d3d12;
     return struct {
         const Self = @This();
-        const TargetId = if (cpu) void else api.TargetId;
+        const TargetId = if (retention_supported) api.TargetId else void;
         const Retention = struct {
             target: ?TargetId = null,
             // Last observed cut when replaying, actual completed repair
@@ -224,8 +228,8 @@ pub fn CanvasFor(comptime backend: Backend) type {
         pixels: []u8 = &.{},
         size: commands.Size = .{ .width = 0, .height = 0 },
         damage: policy.Damage = .{},
-        grid: if (cpu) void else ?BackgroundGrid = if (cpu) {} else null,
-        retention: if (cpu) void else Retention = if (cpu) {} else .{},
+        grid: if (retention_supported) ?BackgroundGrid else void = if (retention_supported) null else {},
+        retention: if (retention_supported) Retention else void = if (retention_supported) .{} else {},
 
         /// No allocation until the first admitted cut.
         pub fn init(allocator: std.mem.Allocator, renderer: *Owner, max_content_bytes: usize) Self {
@@ -239,7 +243,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
                 // reason: This owner holds the exact live immutable worker cut.
                 self.owner.?.releaseFrame(lease) catch unreachable;
             }
-            if (comptime !cpu) self.releaseRetention() catch |failure| switch (failure) {
+            if (comptime retention_supported) self.releaseRetention() catch |failure| switch (failure) {
                 // A fatal submission failure can still own the execution
                 // lane. Renderer teardown owns all remaining target storage.
                 error.GpuBusy, error.BackendFailed => {},
@@ -261,7 +265,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         pub fn update(self: *Self, owner: *terminal.Terminal) !void {
             if (self.owner != null and self.owner != owner) return error.WrongTerminal;
             const previous = if (self.lease) |*held| held else null;
-            const budget = if (cpu) 0 else if (previous) |held|
+            const budget = if (!retention_supported) 0 else if (previous) |held|
                 self.retention.admission.damageBudget(@as(usize, held.snapshot.cols) * held.snapshot.rows)
             else
                 0;
@@ -296,7 +300,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         /// Force the next accepted cut to reconstruct its retained content.
         pub fn invalidateContent(self: *Self) void {
             self.damage.invalidate();
-            if (comptime !cpu) {
+            if (comptime retention_supported) {
                 self.retention.witness.invalidate();
                 self.retention.drawable = false;
                 self.retention.admission = .replay;
@@ -317,7 +321,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         /// Return the optional cache; the selected window target is not
         /// owned by a pane. Called outside all recording leases.
         pub fn releaseRetention(self: *Self) !void {
-            if (comptime !cpu) {
+            if (comptime retention_supported) {
                 self.releaseGrid();
                 if (self.retention.target) |id| {
                     try self.renderer.destroyTarget(id);
@@ -329,7 +333,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         /// Give required allocations priority without revoking the held cut.
         /// The caller drains deferred texture retirement before retrying.
         pub fn evictOptional(self: *Self) !bool {
-            if (comptime cpu) return false;
+            if (comptime !retention_supported) return false;
             if (self.retention.target == null and self.grid == null) return false;
             try self.releaseRetention();
             self.retention.admission = .denied;
@@ -340,14 +344,14 @@ pub fn CanvasFor(comptime backend: Backend) type {
         /// A reveal can prepare that cut again even without new VT output.
         pub fn releaseResidency(self: *Self) !bool {
             if (comptime cpu) return false;
-            const had_target = self.retention.target != null;
+            const had_target = if (retention_supported) self.retention.target != null else false;
             try self.releaseRetention();
             if (self.atlas[0] == null and self.atlas[1] == null and self.images.len == 0) return had_target;
             self.clearResources();
             return true;
         }
 
-        const AdmissionFailure = error{ MemoryBudget, TextureBudget, TextureLimit, ContentBudget };
+        const AdmissionFailure = error{ TextureBudget, TextureLimit, ContentBudget } || (if (retention_supported) error{MemoryBudget} else error{});
         const Prepared = union(enum) { waiting, ready, refused: AdmissionFailure };
 
         /// Prepare one visible GPU pane outside a window recording.
@@ -364,8 +368,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         // reason: Preserve the exact inferred error set of update/prepare.
         fn refuseAdmission(self: *Self, failure: anytype) !Prepared {
             if (comptime cpu) return failure;
-            const refused: AdmissionFailure = switch (failure) {
-                error.MemoryBudget => error.MemoryBudget,
+            const refused: AdmissionFailure = if (retention_supported and @as(@TypeOf(failure) || error{MemoryBudget}, failure) == error.MemoryBudget) error.MemoryBudget else switch (failure) {
                 error.TextureBudget => error.TextureBudget,
                 error.TextureLimit => error.TextureLimit,
                 error.ContentBudget => error.ContentBudget,
@@ -388,14 +391,14 @@ pub fn CanvasFor(comptime backend: Backend) type {
             // zig-audit: acknowledge discard
             // reason: The returned bool is useful for hidden-pane scans only.
             _ = try self.releaseResidency();
-            if (comptime !gles) try self.renderer.flushUploads();
+            if (comptime retention_supported and !gles) try self.renderer.flushUploads();
             self.invalidateContent();
         }
 
         /// The host admits retention only for its chosen visible pane.
         /// All other panes keep the ordinary checked direct replay.
         pub fn prepareRetention(self: *Self, output_size: render.Extent, modifier: if (gles) u64 else void) !void {
-            if (comptime !cpu) {
+            if (comptime retention_supported) {
                 const lease = if (self.lease) |*value| value else {
                     try self.releaseRetention();
                     return;
@@ -444,12 +447,12 @@ pub fn CanvasFor(comptime backend: Backend) type {
 
         /// Only the sole direct pane can use Wattle's single staged upload.
         pub fn stagesBackground(self: *const Self) bool {
-            if (comptime cpu or gles) return false;
+            if (comptime !retention_supported or gles) return false;
             return if (self.grid) |grid| grid.refresh else false;
         }
 
         fn prepareRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent, modifier: if (gles) u64 else void) !void {
-            if (comptime cpu) return;
+            if (comptime !retention_supported) return;
             self.repairRetainedCut(snapshot, output_size, modifier) catch |failure| switch (failure) {
                 // Capacity refusal precedes target mutation. The exact
                 // repair lease has aborted and selected output again;
@@ -463,7 +466,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         }
 
         fn repairRetainedCut(self: *Self, snapshot: *const Snapshot, output_size: render.Extent, modifier: if (gles) u64 else void) !void {
-            if (comptime cpu) return;
+            if (comptime !retention_supported) return;
             const state = &self.retention;
             state.drawable = false;
             const size: render.Extent = .{ .width = snapshot.surface.width, .height = snapshot.surface.height };
@@ -547,7 +550,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
         }
 
         fn clearResources(self: *Self) void {
-            if (comptime !cpu) self.releaseGrid();
+            if (comptime retention_supported) self.releaseGrid();
             for (&self.atlas) |*slot| self.retire(slot);
             for (self.images) |*slot| self.retire(slot);
             self.allocator.free(self.images);
@@ -565,9 +568,9 @@ pub fn CanvasFor(comptime backend: Backend) type {
             const view = try pixelView(bytes, residency.size, format);
             // An optional grid cannot take the last slot or memory needed
             // by a new canonical resource. Creation drains retired storage.
-            if (comptime !cpu) self.releaseGrid();
+            if (comptime retention_supported) self.releaseGrid();
             const texture = self.renderer.createTexture(view) catch |failure| blk: {
-                if (comptime !cpu) {
+                if (comptime retention_supported) {
                     // The optional cache never takes priority over an
                     // admitted canonical resource. MemoryBudget is the
                     // pre-submission allocation refusal; retry once
@@ -629,7 +632,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
                 snapshot.surface.height != @as(u32, snapshot.rows) * snapshot.cell_height) return error.InvalidLattice;
             const bytes = try std.math.mul(usize, @as(usize, snapshot.surface.width) * 4, snapshot.surface.height);
             if (bytes > self.max_content_bytes) return error.ContentBudget;
-            if (comptime !cpu) {
+            if (comptime retention_supported) {
                 if (self.generation != generation or !std.meta.eql(self.size, snapshot.surface)) try self.releaseRetention();
             }
             try self.syncResources(generation, snapshot);
@@ -675,7 +678,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
                     .width = @floatFromInt(self.size.width),
                     .height = @floatFromInt(self.size.height),
                 }, .filter = .nearest });
-            } else if (self.retention.drawable) {
+            } else if (retention_supported and self.retention.drawable) {
                 if (self.retention.witness.needsRepair(snapshot)) return error.UnpreparedContent;
                 try canvas.drawTarget(self.retention.target orelse return error.UnpreparedContent, .{
                     .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(self.size.width), .height = @floatFromInt(self.size.height) },
@@ -685,7 +688,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
                 // Keep the same matte policy as CPU and retained repair.
                 const content = try canvas.child(.{ .x = 0, .y = 0, .width = snapshot.surface.width, .height = snapshot.surface.height });
                 if (!policy.opaqueBackground(snapshot)) try content.fill(.{ .red = 0, .green = 0, .blue = 0 });
-                try policy.content(Sink{ .owner = self, .canvas = content, .grid = if (self.grid) |*grid| grid else null }, snapshot, 0, snapshot.rows, null);
+                try policy.content(Sink{ .owner = self, .canvas = content, .grid = if (retention_supported) if (self.grid) |*grid| grid else null else null }, snapshot, 0, snapshot.rows, null);
             }
             try policy.selected(sink, snapshot, &self.selection_paint);
             try policy.cursor(sink, snapshot, mode, outline_pixels, motion);
@@ -703,7 +706,7 @@ pub fn CanvasFor(comptime backend: Backend) type {
             /// Sample the entire lattice in pane coordinates. The canvas
             /// retains its original clip and the window uses physical pixels.
             pub fn drawGrid(self: Sink) !bool {
-                if (comptime cpu) return false;
+                if (comptime !retention_supported) return false;
                 const grid = self.grid orelse return false;
                 if (comptime !gles) if (grid.refresh) try self.canvas.frame.stageTexture(grid.texture, try grid.view());
                 try self.canvas.drawTexture(grid.texture, .{

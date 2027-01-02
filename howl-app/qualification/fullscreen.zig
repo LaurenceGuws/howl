@@ -38,11 +38,7 @@ fn monitorRect(hwnd: abi.HWND) !abi.RECT {
 }
 
 fn pixel(hwnd: abi.HWND, rect: abi.RECT) !u32 {
-    const dc = abi.GetDC(hwnd) orelse return error.WindowPixel;
-    defer desktop.require(abi.ReleaseDC(hwnd, dc) != 0);
-    const value = abi.GetPixel(dc, rect.right - rect.left - 32, rect.bottom - rect.top - 32);
-    if (value == abi.CLR_INVALID) return error.WindowPixel;
-    return value;
+    return desktop.clientPixel(hwnd, rect.right - rect.left - 32, rect.bottom - rect.top - 32);
 }
 
 fn waitPlacement(io: std.Io, hwnd: abi.HWND, expected: Placement, full: bool, color: u32) !void {
@@ -55,7 +51,7 @@ fn waitPlacement(io: std.Io, hwnd: abi.HWND, expected: Placement, full: bool, co
         if (geometry and style and current.topmost == expected.topmost and abi.GetForegroundWindow() == hwnd and try pixel(hwnd, current.client) == color) return;
         try desktop.pause(io, 20);
     }
-    std.log.err("placement expected {any}, observed {any}; pixel expected {x}, actual {x}; foreground {}", .{ expected, current, color, try pixel(hwnd, current.client), abi.GetForegroundWindow() == hwnd });
+    std.log.err("placement expected {any}, observed {any}; pixel expected {x}, actual {x}; foreground {}", .{ expected, current, color, pixel(hwnd, current.client) catch abi.CLR_INVALID, abi.GetForegroundWindow() == hwnd });
     return error.PlacementDeadline;
 }
 
@@ -68,7 +64,7 @@ pub fn run(session: desktop.Session) !void {
     try desktop.waitWire(io, candidate.dir, query.len * 2);
     try desktop.pause(io, 200);
     const normal = try observe(hwnd);
-    const color = try pixel(hwnd, normal.client);
+    const color = try desktop.waitPaintedPixel(io, hwnd, normal.client.right - normal.client.left - 32, normal.client.bottom - normal.client.top - 32);
     if (normal.maximized or normal.style & abi.WS_OVERLAPPEDWINDOW != abi.WS_OVERLAPPEDWINDOW or color == 0) return error.InitialPlacement;
     var full = normal;
     full.client = try monitorRect(hwnd);

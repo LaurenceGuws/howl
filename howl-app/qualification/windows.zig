@@ -56,23 +56,15 @@ fn client(hwnd: abi.HWND) !abi.RECT {
     return rect;
 }
 
-fn pixel(hwnd: abi.HWND, rect: abi.RECT) !u32 {
-    const dc = abi.GetDC(hwnd) orelse return error.WindowPixel;
-    defer desktop.require(abi.ReleaseDC(hwnd, dc) != 0);
-    const value = abi.GetPixel(dc, rect.right - 32, rect.bottom - 32);
-    if (value == abi.CLR_INVALID) return error.WindowPixel;
-    return value;
-}
-
 fn resizeSibling(io: std.Io, primary: abi.HWND, sibling: abi.HWND) !void {
     const original = try client(primary);
     const before = try client(sibling);
-    const color = try pixel(sibling, before);
+    const color = try desktop.waitPaintedPixel(io, sibling, before.right - 32, before.bottom - 32);
     if (color == 0 or abi.SetWindowPos(sibling, null, 0, 0, 820, 550, abi.SWP_NOMOVE | abi.SWP_NOZORDER | abi.SWP_NOACTIVATE) == 0) return error.WindowGeometry;
     const until = abi.GetTickCount64() + 5000;
     while (abi.GetTickCount64() < until) {
         const after = try client(sibling);
-        if (!std.meta.eql(before, after) and try pixel(sibling, after) == color) {
+        if (!std.meta.eql(before, after) and try desktop.clientPixel(sibling, after.right - 32, after.bottom - 32) == color) {
             if (!std.meta.eql(original, try client(primary))) return error.SiblingResizeLeak;
             return;
         }

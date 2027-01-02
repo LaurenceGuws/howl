@@ -90,9 +90,11 @@ experimental:
     extent. Renderer selection is fixed for the process lifetime.
     Experimental compute_direct and gles share one renderer and poll loop across
     up to eight independently connected windows with separate frame pools.
-    win32_host.zig owns up to eight HWNDs on one UI thread, sharing one
-    CPU renderer and bounded DIB budget with independent workspace,
-    configuration, font recipe and notification/transfer ownership.
+    win32_host.zig owns up to eight HWNDs on one UI thread, sharing the
+    selected CPU or D3D12 renderer and its explicit budgets with independent
+    workspace, configuration, font recipe and notification/transfer ownership.
+    win32_present.zig pairs each external HWND lease with Wattle's native
+    flip chain, bounded pending presentation and fence retirement.
     Root app-renderer and child renderer default to CPU.
     bench/ owns development-only private and scoped physical terminal races
     and shared horse configurations; its process-mod dependency never enters
@@ -163,7 +165,7 @@ experimental:
     no authorized activation fallback or visible urgency claim.
     Outgoing drags remain unadmitted;
     no complete daily-driver parity claim.
-    Both renderers consume immutable VT-owned direct-output leases and copied facts,
+    All renderers consume immutable VT-owned direct-output leases and copied facts,
     with no semantic-observation-to-Render-input command translation.
     No client transport,
     HWLS, Server/Session, endpoint, attachment/detach lane, listener, internal

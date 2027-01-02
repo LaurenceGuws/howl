@@ -109,7 +109,7 @@ scroll and extra mouse buttons remain outside the existing semantic
 vocabulary. Arbitrary mixed gesture frames still need qualification.
 
 The pane painter owns damage, blink repair, selection, cursor composition
-and command order. CPU and Vulkan use the same immutable VT cuts. Run
+and command order. CPU, Vulkan, GLES and D3D12 use the same immutable VT cuts. Run
 `zig build test` in this package to check the CPU pixels and worker.
 Add `-Dgpu-pane-proof=true` here or `-Dapp-gpu-pane-proof=true` at the
 root to compare real Vulkan output against the CPU reference. These
@@ -374,13 +374,22 @@ fallback raster path. Windows scans use native `.exe` paths, the semicolon
 PATH separator, and OpenSSH's user and ProgramData configuration locations.
 Include component matching supports `*`, `?` and bracket ranges, with explicit
 refusal of POSIX named character classes and collation forms on Windows.
-The Windows CPU application admits up to eight independent decorated windows
-on one UI thread and CPU renderer. Each has its own workspace, configuration,
+The Windows application admits up to eight independent decorated windows
+on one UI thread and selected renderer. Each has its own workspace, configuration,
 font recipe, surface, worker notification and clipboard/IME occurrences.
 The shared message wait includes each window's worker event and active
-clipboard completion. The display admits 256 MiB total DIB backing, with
-a 128 MiB per-surface bound. The existing renderer texture budget is shared
-across the process. Build the executable and its host proofs with:
+clipboard completion. The CPU display admits 256 MiB total DIB backing, with
+128 MiB per-surface. D3D12 builds borrow each external HWND and use Wattle's
+independently fenced two-buffer DXGI flip chain. The device, command scratch,
+texture arena and their admission budgets belong to the process. Minimized
+windows retire both swapchain targets after their exact fence. Pending work
+retries at a bounded deadline while the same UI loop services sibling windows
+and native input. The D3D12 scene directly replays the immutable pane cut and
+chrome into the backbuffer. No CPU DIB or GPU readback is needed for presentation.
+CPU is the default. Select D3D12 from the root with
+`-Dapp-renderer=d3d12 -Dtarget=x86_64-windows-gnu`, or in this package with
+`-Drenderer=d3d12`. Adapter index zero must admit a native hardware device.
+Build the executable and its host proofs with:
 
 ```sh
 zig build test-build:host -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
@@ -402,6 +411,7 @@ explicit permission to replace the clipboard contents:
 .\howl-qualify-win32.exe .\howl-app.exe --files
 .\howl-qualify-win32.exe .\howl-app.exe --fullscreen
 .\howl-qualify-win32.exe .\howl-app.exe --windows
+.\howl-qualify-win32.exe .\howl-app.exe --render-against .\reference.exe
 .\howl-qualify-win32.exe .\howl-app.exe --clipboard-disposable
 .\howl-qualify-win32.exe .\howl-app.exe --ime --clipboard-disposable
 ```
@@ -430,6 +440,10 @@ one window, minimizes and restores its sibling, checks separate console
 streams across focus changes, closes
 and reopens a sibling, then closes the original and verifies the last
 window and its console remain usable until orderly process exit.
+The render comparison launches the two exact binaries with the same synthetic
+colored Unicode terminal scene, observes stable visible desktop RGB and checks
+exact equality and console replies. The IME proof captures the isolated
+compositor HWND image so native candidate UI cannot stand in for app preedit.
 The keyboard scenario exercises negotiated enhanced and basic reporting,
 legacy numeric and application keypads, modifier sides, repeat/release,
 native Alt-number and system commands, dead keys, AltGr, Russian identities
@@ -495,10 +509,16 @@ contract still needs qualification. Materialized file drops retain their
 on-demand native handle lifetime.
 
 F11 and the fullscreen palette action use the native Wattle window placement
-owner. Direct3D 12 presentation remains a capability gate. The CPU executable and font-linked host proofs use the
+owner. The CPU and D3D12 executables and font-linked host proofs use the
 existing scoped Windows COFF linker exception.
 
 ## Rendering
+
+The Windows D3D12 host bounds the shared texture arena to 64 MiB and the
+aggregate swapchain target allocation to 256 MiB, with 128 MiB per target.
+Wattle D3D12 commits the declared texture arena on first texture admission;
+its frame uploads grow with admitted work. These are explicit allocation
+limits. Actual process/GPU footprint and throughput are separate race evidence.
 
 From the repository root, stage the selected executable.
 These commands write `zig-out/bin/howl-app`. Neither registers a desktop entry.
@@ -791,8 +811,8 @@ and accepted-frame context, refusing subsequent non-cursor semantic
 mutations rather than substituting a newer link. HTTP(S)-only bounded
 URIs are passed to xdg-open as one literal argument. Successful launch is process
 admission, not proof of browser navigation. New Window (Ctrl+Shift+N) opens a fresh
-workspace using the default profile. Windows CPU and Linux direct compute
-and GLES builds host up to eight windows in one process. The Windows host shares one Win32 display and CPU
+workspace using the default profile. Windows CPU/D3D12 and Linux direct compute
+and GLES builds host up to eight windows in one process. The Windows host shares one Win32 display and selected
 renderer. Linux direct GPU windows have separate Wayland connections and
 frame pools. Each workspace has independent input and clipboard transfers.
 One event loop services the windows and retires the renderer after the last
