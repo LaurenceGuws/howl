@@ -9,6 +9,7 @@ const windows = std.os.windows;
 const kernel32 = windows.kernel32;
 
 const pipe_buffer_bytes: u32 = 64 * 1024;
+const read_buffer_bytes: usize = 16 * 1024;
 const pipe_nowait: u32 = 0x0000_0001;
 const pseudo_console_attribute: usize = 0x0002_0016;
 const wait_object_0: u32 = 0;
@@ -41,21 +42,13 @@ extern "kernel32" fn SetNamedPipeHandleState(
     maximum_collection_count: ?*u32,
     collect_data_timeout: ?*u32,
 ) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn PeekNamedPipe(
-    pipe: windows.HANDLE,
-    buffer: ?windows.LPVOID,
-    buffer_size: u32,
-    bytes_read: ?*u32,
-    total_bytes_available: ?*u32,
-    bytes_left_this_message: ?*u32,
-) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn ReadFile(
-    file: windows.HANDLE,
-    buffer: windows.LPVOID,
-    bytes_to_read: u32,
-    bytes_read: *u32,
-    overlapped: ?windows.LPVOID,
-) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn CreateEventW(
+    attributes: ?*windows.SECURITY_ATTRIBUTES,
+    manual_reset: windows.BOOL,
+    initial_state: windows.BOOL,
+    name: ?[*:0]const u16,
+) callconv(.winapi) ?windows.HANDLE;
+extern "kernel32" fn SetEvent(event: windows.HANDLE) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn WriteFile(
     file: windows.HANDLE,
     buffer: windows.LPCVOID,
@@ -192,6 +185,115 @@ pub const SignalResult = enum {
     native_signal_failed,
 };
 
+// One stable, bounded asynchronous request. The kernel borrows this storage
+// until completion or cancellation; moving Owned does not move the request.
+const Output = struct {
+    pipe: windows.HANDLE,
+    event: windows.HANDLE,
+    status: windows.IO_STATUS_BLOCK = undefined,
+    pending: bool = false,
+    offset: usize = 0,
+    bytes: [read_buffer_bytes]u8 = undefined,
+
+    fn open(allocator: std.mem.Allocator) StartError!struct { output: *Output, writer: windows.HANDLE } {
+        // Create an unnamed, local pipe pair through the standard library's
+        // native pipe device. The ConPTY write end must remain synchronous.
+        var threaded = std.Io.Threaded.init(allocator, .{});
+        defer threaded.deinit();
+        const read_end: std.Io.Threaded.CreatePipeOptions.End = .{ .mode = .{ .IO = .ASYNCHRONOUS } };
+        const write_end: std.Io.Threaded.CreatePipeOptions.End = .{ .mode = .{ .IO = .SYNCHRONOUS_NONALERT } };
+        const pair = threaded.windowsCreatePipe(.{
+            .server = read_end,
+            .client = write_end,
+            .inbound = true,
+            .quota = pipe_buffer_bytes,
+        }) catch return error.OpenPtyFailed;
+        errdefer closeHandle(pair[1]);
+        errdefer closeHandle(pair[0]);
+        const self = allocator.create(Output) catch return error.OpenPtyFailed;
+        errdefer allocator.destroy(self);
+        const event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.OpenPtyFailed;
+        self.* = .{ .pipe = pair[0], .event = event };
+        return .{ .output = self, .writer = pair[1] };
+    }
+
+    fn arm(self: *Output) void {
+        std.debug.assert(!self.pending and self.offset == 0);
+        self.status = .{ .u = .{ .Status = .PENDING }, .Information = 0 };
+        const status = windows.ntdll.NtReadFile(
+            self.pipe,
+            self.event,
+            null,
+            null,
+            &self.status,
+            &self.bytes,
+            self.bytes.len,
+            null,
+            null,
+        );
+        self.pending = status == .PENDING;
+        if (!self.pending) {
+            self.status.u.Status = status;
+            // Some immediate errors do not signal the event. Every outcome,
+            // including EOF, must be visible to a sleeping caller.
+            if (!SetEvent(self.event).toBool())
+                // zig-audit: acknowledge panic
+                // reason: The exclusively owned read completion event is live until request retirement.
+                @panic("ConPTY read completion event failed");
+        }
+    }
+
+    fn read(self: *Output, buffer: []u8) ReadError!usize {
+        if (buffer.len == 0) return 0;
+        if (self.pending) {
+            switch (WaitForSingleObject(self.event, 0)) {
+                wait_timeout => return error.WouldBlock,
+                wait_object_0 => self.pending = false,
+                else => return error.ReadFailed,
+            }
+        }
+        switch (self.status.u.Status) {
+            .SUCCESS => {},
+            .END_OF_FILE, .PIPE_BROKEN, .PIPE_DISCONNECTED, .PIPE_CLOSING => return error.EndOfStream,
+            .CANCELLED => {
+                self.arm();
+                return error.Interrupted;
+            },
+            else => return error.ReadFailed,
+        }
+        const available = self.status.Information;
+        if (available == 0) return error.EndOfStream;
+        std.debug.assert(available <= self.bytes.len and self.offset < available);
+        const count = @min(buffer.len, available - self.offset);
+        @memcpy(buffer[0..count], self.bytes[self.offset..][0..count]);
+        self.offset += count;
+        if (self.offset == available) {
+            self.offset = 0;
+            self.arm();
+        }
+        return count;
+    }
+
+    fn destroy(self: *Output, allocator: std.mem.Allocator) void {
+        if (self.pending) {
+            var cancelled: windows.IO_STATUS_BLOCK = undefined;
+            switch (windows.ntdll.NtCancelIoFileEx(self.pipe, &self.status, &cancelled)) {
+                .SUCCESS, .NOT_FOUND => {},
+                // zig-audit: acknowledge panic
+                // reason: The kernel may still borrow the request's storage; releasing it on a cancellation failure would violate ownership.
+                else => @panic("ConPTY pending read cancellation failed"),
+            }
+            if (WaitForSingleObject(self.event, stop_wait_ms) != wait_object_0)
+                // zig-audit: acknowledge panic
+                // reason: Request storage remains kernel-owned until the exact completion is signalled.
+                @panic("ConPTY read did not retire within cleanup bound");
+        }
+        closeHandle(self.pipe);
+        closeHandle(self.event);
+        allocator.destroy(self);
+    }
+};
+
 /// Owns copied launch values, one ConPTY, its host pipe ends, and one child process.
 pub const Owned = struct {
     allocator: std.mem.Allocator,
@@ -203,7 +305,7 @@ pub const Owned = struct {
 
     started: bool = false,
     input_write: ?windows.HANDLE = null,
-    output_read: ?windows.HANDLE = null,
+    output: ?*Output = null,
     pseudo_console: ?HPCON = null,
     process: ?windows.HANDLE = null,
     process_id: u32 = 0,
@@ -316,14 +418,13 @@ pub const Owned = struct {
         var host_input_write_owned = true;
         defer if (host_input_write_owned) closeHandle(host_input_write);
 
-        var host_output_read: windows.HANDLE = undefined;
-        var pseudo_output_write: windows.HANDLE = undefined;
-        if (!CreatePipe(&host_output_read, &pseudo_output_write, null, pipe_buffer_bytes).toBool())
-            return error.OpenPtyFailed;
-        var host_output_read_owned = true;
-        defer if (host_output_read_owned) closeHandle(host_output_read);
+        const output_pipe = try Output.open(self.allocator);
+        const pseudo_output_write = output_pipe.writer;
         var pseudo_output_write_owned = true;
         defer if (pseudo_output_write_owned) closeHandle(pseudo_output_write);
+        const output = output_pipe.output;
+        var output_owned = true;
+        defer if (output_owned) output.destroy(self.allocator);
 
         var pseudo: HPCON = undefined;
         if (!hresultSucceeded(CreatePseudoConsole(
@@ -336,9 +437,9 @@ pub const Owned = struct {
         var pseudo_owned = true;
         defer if (pseudo_owned) {
             // The output reader must close before retiring a failed launch.
-            if (host_output_read_owned) {
-                closeHandle(host_output_read);
-                host_output_read_owned = false;
+            if (output_owned) {
+                output.destroy(self.allocator);
+                output_owned = false;
             }
             ClosePseudoConsole(pseudo);
         };
@@ -417,14 +518,14 @@ pub const Owned = struct {
         closeHandle(pseudo_output_write);
         pseudo_output_write_owned = false;
 
-        // Only host-owned ends are made nonblocking, after ConPTY and the child
-        // have completed their synchronous channel setup.
+        // Keep exact nonblocking input byte admission. Arm the first output
+        // request before publishing the waitable read descriptor.
         try configureNonblockingPipe(host_input_write);
-        try configureNonblockingPipe(host_output_read);
+        output.arm();
 
         closeHandle(process_info.hThread);
         self.input_write = host_input_write;
-        self.output_read = host_output_read;
+        self.output = output;
         self.pseudo_console = pseudo;
         self.process = process_info.hProcess;
         self.process_id = process_info.dwProcessId;
@@ -433,7 +534,7 @@ pub const Owned = struct {
         self.last_rows = rows;
         self.started = true;
         host_input_write_owned = false;
-        host_output_read_owned = false;
+        output_owned = false;
         pseudo_owned = false;
     }
 
@@ -445,9 +546,9 @@ pub const Owned = struct {
             closeHandle(handle);
             self.input_write = null;
         }
-        if (self.output_read) |handle| {
-            closeHandle(handle);
-            self.output_read = null;
+        if (self.output) |output| {
+            output.destroy(self.allocator);
+            self.output = null;
         }
         if (self.pseudo_console) |pseudo| {
             ClosePseudoConsole(pseudo);
@@ -465,9 +566,17 @@ pub const Owned = struct {
         self.last_rows = 0;
     }
 
-    /// Returns the ConPTY output handle for platform readiness integration.
+    /// Borrows the output completion event. It stays signalled while an unread
+    /// chunk or terminal read outcome remains, then resets on the next request.
     pub fn masterFd(self: *const Self) error{NotStarted}!Descriptor {
-        return self.output_read orelse error.NotStarted;
+        const output = self.output orelse return error.NotStarted;
+        return output.event;
+    }
+
+    /// Borrows the waitable process handle until stop. The caller removes it
+    /// from its wait set after observing the leader exit.
+    pub fn childDescriptor(self: *const Self) error{NotStarted}!Descriptor {
+        return self.process orelse error.NotStarted;
     }
 
     /// Observes the child process without consuming its retained process handle.
@@ -491,7 +600,7 @@ pub const Owned = struct {
     pub fn write(self: *Self, bytes: []const u8) WriteError!usize {
         const handle = self.input_write orelse return error.NotStarted;
         if (bytes.len == 0) return 0;
-        const count: u32 = @intCast(@min(bytes.len, @as(usize, std.math.maxInt(u32))));
+        const count: u32 = @intCast(@min(bytes.len, pipe_buffer_bytes));
         var written: u32 = 0;
         // zig-audit: acknowledge ptr_cast
         // reason: WriteFile borrows count bytes from this already-bounded live input slice and retains no pointer after the synchronous call.
@@ -503,39 +612,14 @@ pub const Owned = struct {
             };
         }
         if (written == 0) return error.WouldBlock;
+        std.debug.assert(written <= count);
         return written;
     }
 
     /// Reads one available ConPTY output chunk without waiting for future bytes.
     pub fn read(self: *Self, buffer: []u8) ReadError!usize {
-        const handle = self.output_read orelse return error.NotStarted;
-        if (buffer.len == 0) return 0;
-        var available: u32 = 0;
-        if (!PeekNamedPipe(handle, null, 0, null, &available, null).toBool()) {
-            return switch (windows.GetLastError()) {
-                .BROKEN_PIPE, .PIPE_NOT_CONNECTED => error.EndOfStream,
-                .OPERATION_ABORTED => error.Interrupted,
-                else => error.ReadFailed,
-            };
-        }
-        if (available == 0) return error.WouldBlock;
-        const count: u32 = @intCast(@min(
-            @min(buffer.len, @as(usize, available)),
-            @as(usize, std.math.maxInt(u32)),
-        ));
-        var read_count: u32 = 0;
-        // zig-audit: acknowledge ptr_cast
-        // reason: ReadFile writes at most count bytes into this already-bounded live output slice and retains no borrowed pointer.
-        if (!ReadFile(handle, @ptrCast(buffer.ptr), count, &read_count, null).toBool()) {
-            return switch (windows.GetLastError()) {
-                .BROKEN_PIPE, .PIPE_NOT_CONNECTED => error.EndOfStream,
-                .NO_DATA => error.WouldBlock,
-                .OPERATION_ABORTED => error.Interrupted,
-                else => error.ReadFailed,
-            };
-        }
-        if (read_count == 0) return error.EndOfStream;
-        return read_count;
+        const output = self.output orelse return error.NotStarted;
+        return output.read(buffer);
     }
 
     /// Resizes the ConPTY cell geometry.
@@ -786,4 +870,49 @@ test "Windows direct launch refuses malformed and oversized command lines" {
     defer allocator.free(exact);
     try std.testing.expectEqual(command_line_max_units, exact.len);
     try std.testing.expectError(error.ArgumentByteLimit, encodeCommandLine(allocator, "child.exe", &.{large[0 .. large.len - overhead + 1]}));
+}
+
+test "Windows output completion preserves exact bytes, quiet readiness, EOF, and cancellation" {
+    const allocator = std.testing.allocator;
+    const pair = try Output.open(allocator);
+    var writer_open = true;
+    defer if (writer_open) closeHandle(pair.writer);
+    const output = pair.output;
+    defer output.destroy(allocator);
+    output.arm();
+
+    var sent: [read_buffer_bytes]u8 = undefined;
+    var received: [257]u8 = undefined;
+    for (0..64) |round| {
+        try std.testing.expectEqual(wait_timeout, WaitForSingleObject(output.event, 0));
+        try std.testing.expectError(error.WouldBlock, output.read(&received));
+        for (&sent, 0..) |*byte, index| byte.* = @truncate(index * 31 + round * 17);
+        var written: u32 = 0;
+        try std.testing.expect(WriteFile(pair.writer, &sent, sent.len, &written, null).toBool());
+        try std.testing.expectEqual(sent.len, written);
+        var offset: usize = 0;
+        while (offset < sent.len) {
+            try std.testing.expectEqual(wait_object_0, WaitForSingleObject(output.event, stop_wait_ms));
+            const count = try output.read(received[0..@min(received.len, sent.len - offset)]);
+            try std.testing.expect(count > 0);
+            try std.testing.expectEqualSlices(u8, sent[offset..][0..count], received[0..count]);
+            offset += count;
+        }
+    }
+    try std.testing.expectEqual(wait_timeout, WaitForSingleObject(output.event, 0));
+    closeHandle(pair.writer);
+    writer_open = false;
+    try std.testing.expectEqual(wait_object_0, WaitForSingleObject(output.event, stop_wait_ms));
+    try std.testing.expectError(error.EndOfStream, output.read(&received));
+    try std.testing.expectEqual(wait_object_0, WaitForSingleObject(output.event, 0));
+    try std.testing.expectError(error.EndOfStream, output.read(&received));
+
+    const cancel_pair = try Output.open(allocator);
+    defer closeHandle(cancel_pair.writer);
+    const cancelled = cancel_pair.output;
+    defer cancelled.destroy(allocator);
+    cancelled.arm();
+    try std.testing.expectEqual(wait_timeout, WaitForSingleObject(cancelled.event, 0));
+    try std.testing.expectError(error.WouldBlock, cancelled.read(&received));
+    // Its peer remains open while destroy cancels and joins the pending read.
 }
