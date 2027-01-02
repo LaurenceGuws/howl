@@ -5,11 +5,13 @@ const desktop = @import("desktop.zig");
 const clipboard = @import("clipboard.zig");
 const keyboard = @import("keyboard.zig");
 const ime = @import("ime.zig");
+const transport = @import("clipboard_transport.zig");
 const witness = @import("witness.zig");
 
 /// Run an authorized proof or the independent console child.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--clipboard-transport-child")) return transport.child(init);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--witness")) {
         return witness.run(init, std.meta.stringToEnum(witness.Mode, args[2]) orelse return error.QualificationArguments);
     }

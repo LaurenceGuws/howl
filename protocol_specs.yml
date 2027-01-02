@@ -5739,6 +5739,9 @@ specifications:
         - iterm2.osc.clipboard
         - kitty.osc.clipboard
         - windows_terminal.osc52.query_ignored
+      - file: howl-app/src/consequences.zig
+        test: unselected OSC 52 writes consume without allocating a host payload
+        relation: wire-family
       - file: howl-vt/test/unit/terminal_osc_test.zig
         test: Windows Terminal OSC 52 selectors and queries differ from bounded Howl clipboard policy
         relation: wire-family

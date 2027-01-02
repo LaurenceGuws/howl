@@ -25,6 +25,11 @@ pub fn run(session: desktop.Session) !void {
     const peer = abi.CreateWindowExW(0, std.unicode.utf8ToUtf16LeStringLiteral("STATIC"), std.unicode.utf8ToUtf16LeStringLiteral("Howl clipboard qualification"), 0, 100, 100, 300, 120, null, null, null, null) orelse return error.ClipboardWindow;
     defer desktop.require(abi.DestroyWindow(peer) != 0);
     try clipboard.publish(peer, "protocol-sentinel");
+    {
+        errdefer clipboard.clear(peer, null) catch |failure| std.debug.panic("clipboard retirement: {t}", .{failure});
+        try @import("clipboard_transport.zig").run(session);
+        try clipboard.expectText(peer, std.unicode.utf8ToUtf16LeStringLiteral("protocol-sentinel"));
+    }
     var candidate = desktop.Candidate.create(session, .clipboard) catch |failure| {
         clipboard.clear(peer, null) catch |cleanup_failure| std.debug.panic("clipboard retirement: {t}", .{cleanup_failure});
         return failure;

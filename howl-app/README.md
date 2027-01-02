@@ -405,8 +405,10 @@ It checks the foreground HWND before injecting input and compares the exact
 wide console stream. The shared debug-mod evidence functions report candidate,
 controller and wire SHA-256 identities. Its clipboard proof covers Unicode and
 CRLF, the full paste capacity, hostile formats and busy providers, delayed rendering across
-focus loss, editor copy/cut/paste, and terminal selection copy. Independent
-Unicode markers establish input progress after refusals. The controller
+focus loss, blocked publication, editor copy/cut/paste, and terminal selection copy.
+It also captures the inbox ConPTY protocol boundary independently of the app
+and verifies that child clipboard requests preserve the native clipboard.
+Independent Unicode markers establish input progress after refusals. The controller
 retires its job, the test clipboard occurrence and the temporary directory.
 Normal `test` runs do not inject input or replace the desktop clipboard.
 The keyboard scenario exercises negotiated enhanced and basic reporting,
@@ -441,10 +443,19 @@ modifier presses retain their physical identity; a later native keyboard
 snapshot retires a grouped release omitted by Win32. Managed IMM32 composition uses the shared painted terminal or
 editor caret and the exact logical field occurrence. Result text is committed
 once; preedit, layout retirement and field retirement remain independently
-owned. The native title bar owns window movement and resizing. The next
-Windows capability cuts are bounded clipboard transfer lifetime, protocol consent and
-drag/drop, desktop
-actions, independent windows and Direct3D 12 presentation. The CPU executable and
+owned. The native title bar owns window movement and resizing.
+
+Programmatic clipboard exchange remains unavailable on the selected Windows
+host. On the qualified inbox ConPTY, OSC 52 writes and OSC 5522 request
+packets reach the terminal, but the console consumes the OSC 52 query and
+its own mode 5522 query. It reports mode 5522 unsupported and filters OSC
+5522 refusal, payload and completion replies sent back to the console.
+The exact console proof detects changes to that transport contract.
+A host without a selected clipboard broker consumes OSC 52 writes before
+allocating a host payload, and refuses MIME clipboard packets using the
+existing caller policy. An authorized one-way OSC 52 publication needs
+its own selected native input authority. The next Windows capability cuts
+are drag/drop, desktop actions, independent windows and Direct3D 12 presentation. The CPU executable and
 font-linked host proofs use the existing scoped Windows COFF linker exception.
 
 ## Rendering

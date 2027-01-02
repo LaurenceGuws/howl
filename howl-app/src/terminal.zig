@@ -1587,13 +1587,15 @@ test "Win32 terminal worker runs a real shell with hidden canonical progress and
 test "OSC 52 sets become coalesced copied desktop facts without pacing canonical service" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const owner = try Terminal.create(std.testing.allocator, threaded.io(), std.testing.environ, .{
+    var broker = clipboard_broker.Broker.init(threaded.io());
+    defer broker.deinit();
+    const owner = try Terminal.createSelected(std.testing.allocator, threaded.io(), std.testing.environ, .{
         .shell = "/bin/sh",
         .command = "printf '\\033]52;c;T25l\\007\\033]52;c;VHdv\\007\\033]0;READY\\007'; sleep 30",
         .rows = 4,
         .columns = 20,
         .history_rows = 8,
-    }, testPresentation(), null, false);
+    }, testPresentation(), null, false, &broker);
     defer owner.destroy();
     try waitTitle(owner, "READY");
 

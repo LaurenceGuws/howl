@@ -108,7 +108,11 @@ pub fn drainSelected(
                     continue;
                 },
                 .set => if (request.protocol == .osc52) {
-                    const ticket = if (broker) |selected| selected.writeTicket(terminal.observation().occurrenceIdentity()) else null;
+                    const selected = broker orelse {
+                        try terminal.consumeConsequence(id);
+                        continue;
+                    };
+                    const ticket = selected.writeTicket(terminal.observation().occurrenceIdentity());
                     const targets = request.selection;
                     const ordinary = ticket == null or targets.len == 0 or std.mem.indexOfAny(u8, targets, "cs") != null;
                     const primary = ticket != null and std.mem.indexOfScalar(u8, targets, 'p') != null;
@@ -249,21 +253,41 @@ test "terminal consequences own latest clipboard, attention and typed reply FIFO
     var statuses = host_status.Index.init(std.testing.allocator);
     defer statuses.deinit();
     const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var broker = clipboard_broker.Broker.init(threaded.io());
+    defer broker.deinit();
     var terminal: vt.Terminal = undefined;
     try vt.Terminal.initWithHistoryInto(&terminal, allocator, 4, 20, 8);
     defer terminal.deinit();
     try std.testing.expect((try terminal.feed("\x1b]52;c;T25l\x07\x1b]52;c;VHdv\x07\x1b]52;c;?\x07\x1b]22;?\x07\x1b[?996n\x1b[19t\x1b[11t\x1b[13t\x1b[20t\x1b[5t\x1b]9;message\x07\x07")).stateChanged());
-    var result = try drain(&terminal, allocator, .dark, &statuses);
+    var result = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 0, null);
     defer result.deinit(allocator);
     try std.testing.expect(result.worked);
     try std.testing.expect(result.attention);
     try std.testing.expectEqualStrings("Two", result.clipboard.?.bytes);
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
     try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\\x1b]22;default\x1b\\\x1b[?997;1n\x1b[9;4;20t", terminal.replyBytes());
-    var idle = try drain(&terminal, allocator, .light, &statuses);
+    var idle = try drainSelected(&terminal, allocator, .light, &statuses, &broker, 0, null);
     defer idle.deinit(allocator);
     try std.testing.expect(!idle.worked);
     try std.testing.expectEqual(@as(?ClipboardSet, null), idle.clipboard);
+}
+
+test "unselected OSC 52 writes consume without allocating a host payload" {
+    const allocator = std.testing.allocator;
+    var terminal = try vt.Terminal.init(allocator, 3, 8);
+    defer terminal.deinit();
+    var statuses = host_status.Index.init(allocator);
+    defer statuses.deinit();
+    try std.testing.expect((try terminal.feed("\x1b]52;c;T25l\x07\x1b]52;p;VHdv\x07\x1b]52;c;?\x07")).stateChanged());
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var refused = try drain(&terminal, failing.allocator(), .dark, &statuses);
+    defer refused.deinit(failing.allocator());
+    try std.testing.expect(refused.worked and refused.clipboard == null and refused.primary == null);
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
+    try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\", terminal.replyBytes());
 }
 
 test "OSC 52 focused writes retain exact input and coalesce independently of clipboard reads" {
@@ -429,15 +453,19 @@ test "clipboard allocation pressure retains the exact FIFO head until successful
     var statuses = host_status.Index.init(std.testing.allocator);
     defer statuses.deinit();
     const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var broker = clipboard_broker.Broker.init(threaded.io());
+    defer broker.deinit();
     var terminal: vt.Terminal = undefined;
     try vt.Terminal.initWithHistoryInto(&terminal, allocator, 4, 20, 8);
     defer terminal.deinit();
     try std.testing.expect((try terminal.feed("\x1b]52;c;T25l\x07")).stateChanged());
     const original = terminal.consequenceHead().?.id();
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, drain(&terminal, failing.allocator(), .dark, &statuses));
+    try std.testing.expectError(error.OutOfMemory, drainSelected(&terminal, failing.allocator(), .dark, &statuses, &broker, 0, null));
     try std.testing.expectEqual(original, terminal.consequenceHead().?.id());
-    var recovered = try drain(&terminal, allocator, .dark, &statuses);
+    var recovered = try drainSelected(&terminal, allocator, .dark, &statuses, &broker, 0, null);
     defer recovered.deinit(allocator);
     try std.testing.expectEqualStrings("One", recovered.clipboard.?.bytes);
     try std.testing.expectEqual(@as(u16, 0), terminal.consequenceCount());
@@ -728,6 +756,10 @@ test "Rex reset generation and bank changes preserve only the appropriate record
 
 test "Rex blocked host allocation preserves earlier clipboard attention and report results" {
     const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var broker = clipboard_broker.Broker.init(threaded.io());
+    defer broker.deinit();
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     var index = host_status.Index.init(failing.allocator());
     defer index.deinit();
@@ -738,7 +770,7 @@ test "Rex blocked host allocation preserves earlier clipboard attention and repo
         "\x1b]7501;state=working:id=first\x07" ++
         "\x1b]7501;state=done:id=second:msg=TmV3\x07" ++
         "\x1b]7501;state=clear:id=first\x07")).stateChanged());
-    var blocked = try drain(&terminal, allocator, .dark, &index);
+    var blocked = try drainSelected(&terminal, allocator, .dark, &index, &broker, 0, null);
     defer blocked.deinit(allocator);
     try std.testing.expect(blocked.status_blocked and blocked.worked and blocked.status_changed and blocked.attention);
     try std.testing.expectEqualStrings("One", blocked.clipboard.?.bytes);
@@ -746,7 +778,7 @@ test "Rex blocked host allocation preserves earlier clipboard attention and repo
     try std.testing.expectEqualStrings("second", terminal.consequenceHead().?.program_status.action.report.id);
     try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
     failing.fail_index = std.math.maxInt(usize);
-    var retried = try drain(&terminal, allocator, .dark, &index);
+    var retried = try drainSelected(&terminal, allocator, .dark, &index, &broker, 0, null);
     defer retried.deinit(allocator);
     try std.testing.expect(retried.status_changed and !retried.status_blocked and !retried.attention and retried.clipboard == null);
     try std.testing.expectEqual(@as(usize, 1), index.len);
@@ -781,6 +813,10 @@ test "color preference host query retains exact identity under reply saturation"
 
 test "fallback MIME refusal retries without losing or replaying earlier host effects" {
     const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var broker = clipboard_broker.Broker.init(threaded.io());
+    defer broker.deinit();
     for ([_]bool{ false, true }) |full| {
         var failing = std.testing.FailingAllocator.init(a, .{});
         var terminal = try vt.Terminal.init(failing.allocator(), 3, 8);
@@ -793,7 +829,7 @@ test "fallback MIME refusal retries without losing or replaying earlier host eff
         try std.testing.expect((try terminal.feed("\x1b]52;c;T25l\x07\x07\x1b]5522;type=write:id=x:name=!!!!\x07\x1b]5522;type=wdata\x07")).stateChanged());
         failing.fail_index = failing.alloc_index;
         failing.resize_fail_index = failing.resize_index;
-        var blocked = try drain(&terminal, a, .dark, &statuses);
+        var blocked = try drainSelected(&terminal, a, .dark, &statuses, &broker, 0, null);
         defer blocked.deinit(a);
         try std.testing.expect(blocked.worked and blocked.attention and blocked.clipboard_waiting);
         try std.testing.expectEqual(!full, blocked.status_blocked);
@@ -801,7 +837,7 @@ test "fallback MIME refusal retries without losing or replaying earlier host eff
         try std.testing.expectEqual(@as(u16, 2), terminal.consequenceCount());
         const head = terminal.consequenceHead().?.id();
         const revision = terminal.semanticSequence();
-        var idle = try drain(&terminal, a, .dark, &statuses);
+        var idle = try drainSelected(&terminal, a, .dark, &statuses, &broker, 0, null);
         defer idle.deinit(a);
         try std.testing.expect(!idle.worked and !idle.attention and idle.clipboard == null and idle.clipboard_waiting);
         try std.testing.expectEqual(!full, idle.status_blocked);
@@ -811,7 +847,7 @@ test "fallback MIME refusal retries without losing or replaying earlier host eff
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         if (full) try terminal.consumeReplyBytes(65536);
-        var done = try drain(&terminal, a, .dark, &statuses);
+        var done = try drainSelected(&terminal, a, .dark, &statuses, &broker, 0, null);
         defer done.deinit(a);
         try std.testing.expect(done.worked and !done.status_blocked and !done.clipboard_waiting);
         try std.testing.expect(!done.attention and done.clipboard == null and done.primary == null);

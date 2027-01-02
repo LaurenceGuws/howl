@@ -197,6 +197,7 @@ pub fn build(b: *std.Build) void {
     if (win32) {
         const qualification = b.createModule(.{ .root_source_file = b.path("qualification/win32.zig"), .target = target, .optimize = optimize });
         qualification.addImport("win32-abi", root.import_table.get("win32_window_abi").?);
+        qualification.addImport("howl_pty", pty.module("howl_pty"));
         qualification.addImport("wattle_platform", root.import_table.get("wattle_platform").?);
         qualification.addImport("debug", b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug"));
         for ([_][]const u8{ "user32", "kernel32", "imm32", "gdi32" }) |name| qualification.linkSystemLibrary(name, .{});
