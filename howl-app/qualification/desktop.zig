@@ -93,9 +93,24 @@ pub const Candidate = struct {
     pub fn destroy(self: *Candidate) void {
         const io = self.session.init.io;
         self.child.kill(io);
+        // Job termination requests are asynchronous for descendants. Wait on
+        // the owned job's accounting before deleting their working directory.
+        if ((self.activeProcesses() catch |failure| std.debug.panic("qualification job retirement: {t}", .{failure})) != 0) require(abi.TerminateJobObject(self.job, 1) != 0);
+        const until = abi.GetTickCount64() + 5000;
+        while ((self.activeProcesses() catch |failure| std.debug.panic("qualification job retirement: {t}", .{failure})) != 0) {
+            require(abi.GetTickCount64() < until);
+            pause(io, message_poll_ms) catch |failure| std.debug.panic("qualification job wait: {t}", .{failure});
+        }
         require(abi.CloseHandle(self.job) != 0);
         self.dir.close(io);
         removeScratch(io, self.scratch);
+    }
+
+    /// Observe live processes in the candidate's exact containment job.
+    pub fn activeProcesses(self: *const Candidate) !u32 {
+        var accounting: abi.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
+        if (abi.QueryInformationJobObject(self.job, abi.JobObjectBasicAccountingInformation, &accounting, @sizeOf(@TypeOf(accounting)), null) == 0) return error.QualificationJob;
+        return accounting.ActiveProcesses;
     }
 
     /// Request ordinary closure of this exact native window.
@@ -120,7 +135,20 @@ pub const Candidate = struct {
 };
 
 fn removeScratch(io: Io, scratch: []const u8) void {
-    Io.Dir.cwd().deleteTree(io, scratch) catch |failure| std.debug.panic("qualification directory retirement: {t}", .{failure});
+    const cwd = Io.Dir.cwd();
+    for (0..100) |_| {
+        cwd.deleteTree(io, scratch) catch |failure| switch (failure) {
+            error.FileBusy => {
+                pause(io, 50) catch |wait_failure| std.debug.panic("qualification directory wait: {t}", .{wait_failure});
+                continue;
+            },
+            else => std.debug.panic("qualification directory retirement: {t}", .{failure}),
+        };
+        return;
+    }
+    // zig-audit: acknowledge panic
+    // reason: A leaked directory after the finite owned-job retirement invalidates the proof.
+    @panic("qualification directory retirement deadline");
 }
 
 fn pump() !void {

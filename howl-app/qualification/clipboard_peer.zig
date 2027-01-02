@@ -89,6 +89,7 @@ pub const Delayed = struct {
     rendered: abi.HANDLE,
     thread: ?std.Thread = null,
     failed: std.atomic.Value(bool) = .init(false),
+    abandoned: std.atomic.Value(bool) = .init(false),
 
     /// Allocate finite gates and start the provider's private message thread.
     pub fn start(self: *Delayed) !void {
@@ -207,11 +208,14 @@ pub const Delayed = struct {
 
     fn renderText(self: *Delayed) !void {
         require(abi.SetEvent(self.requested) != 0);
-        if (abi.WaitForSingleObject(self.release, 4000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardDeadline;
+        if (abi.WaitForSingleObject(self.release, 6000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardDeadline;
         const text = std.unicode.utf8ToUtf16LeStringLiteral("delayed-payload");
         const memory = try block(text[0 .. text.len + 1]);
         errdefer require(abi.GlobalFree(memory) == null);
         // WM_RENDERFORMAT is delivered while the requester holds OpenClipboard.
-        if (abi.SetClipboardData(abi.CF_UNICODETEXT, memory) == null) return error.ClipboardPublish;
+        if (abi.SetClipboardData(abi.CF_UNICODETEXT, memory) == null) {
+            if (!self.abandoned.load(.acquire)) return error.ClipboardPublish;
+            require(abi.GlobalFree(memory) == null);
+        }
     }
 };

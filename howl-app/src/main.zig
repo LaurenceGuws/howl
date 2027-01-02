@@ -352,6 +352,11 @@ pub const App = struct {
         drawable: bool = true,
         pointer_buttons: u8 = 0,
         modifier_holds: @import("win32_host.zig").ModifierHolds = .{},
+        clipboard_read: ?struct {
+            transfer: @import("wattle_platform").transfer.Read,
+            destination: ?selection_clipboard.Destination,
+            deadline: u64,
+        } = null,
     };
     wayland: if (win32) void else WaylandState = if (win32) {} else .{},
     win32_state: if (win32) Win32State else void = if (win32) .{} else {},
@@ -845,17 +850,17 @@ pub const App = struct {
         self.setNotice(if (std.mem.eql(u8, @errorName(failure), "InvalidFontFaces")) "Font styles need matching terminal metrics" else @errorName(failure));
     }
 
-    // Expected clipboard and drop refusals must not block the reactor
+    /// Expected clipboard and drop refusals must not block the reactor
     // on stderr. Keep unexpected transport and invariant errors visible.
     // zig-audit: acknowledge anyerror
     // reason: Classify only explicit transfer refusals from the composed owners.
-    fn reportClipboardTransfer(self: *App, failure: anyerror) void {
+    pub fn reportClipboardTransfer(self: *App, failure: anyerror) void {
         switch (failure) {
             error.ClipboardEmpty => self.setNotice("Clipboard is empty"),
             error.ClipboardTextUnavailable, error.MimeUnavailable => self.setNotice("Clipboard format is unavailable"),
             error.ClipboardUnavailable, error.PrimarySelectionUnavailable => self.setNotice("Selection is unavailable"),
             error.ClipboardSuperseded, error.StaleOffer => self.setNotice("Paste cancelled because the selection changed"),
-            error.NotFocused, error.StaleDataTrigger, error.NoClipboardDestination, error.PaneUnavailable, error.TerminalStopped => self.setNotice("Paste destination or approval is no longer available"),
+            error.NotFocused, error.StaleDataTrigger, error.NoClipboardDestination, error.PaneUnavailable, error.TerminalStopped, error.ClipboardFocus => self.setNotice("Paste destination or approval is no longer available"),
             error.Timeout => self.setNotice("Clipboard transfer timed out"),
             error.LimitExceeded, error.DropLimit => self.setNotice("Clipboard transfer is too large to paste"),
             error.MimeLimit => self.setNotice("Clipboard offers too many or oversized formats"),
@@ -867,7 +872,7 @@ pub const App = struct {
             error.NoSelection => self.setNotice("No text selected"),
             error.StaleSelection, error.SelectionContextChanged, error.SelectionEvicted => self.setNotice("Selection is no longer available"),
             error.TextLimit, error.ClipboardLimit => self.setNotice("Clipboard text exceeds capacity"),
-            error.ClipboardMemory, error.ClipboardRead, error.ClipboardPublish => self.setNotice("Native clipboard transfer failed"),
+            error.ClipboardMemory, error.ClipboardRead, error.ClipboardPublish, error.ClipboardProcess, error.ClipboardMapping => self.setNotice("Native clipboard transfer failed"),
             error.InvalidText => self.setNotice("Paste is not valid for this field"),
             else => self.report(failure),
         }
@@ -1027,8 +1032,19 @@ pub const App = struct {
         self.wayland.drop_choice = .{ .id = hover.id, .target = destination_target, .format = format };
     }
 
-    fn cancelClipboardRead(self: *App) void {
-        if (win32) return;
+    /// Retire the exact pending read on input or logical destination change.
+    pub fn cancelClipboardRead(self: *App) void {
+        if (win32) {
+            if (self.win32_state.clipboard_read) |*pending| {
+                pending.destination = null;
+                pending.transfer.cancel() catch |failure| self.reportClipboardTransfer(failure);
+                if (pending.transfer.ready() catch false) {
+                    pending.transfer.deinit();
+                    self.win32_state.clipboard_read = null;
+                }
+            }
+            return;
+        }
         self.wayland.drop_choice = null;
         inline for (.{ &self.wayland.clipboard, &self.wayland.primary }) |slot| {
             if (slot.*) |*channel| {
@@ -1127,18 +1143,31 @@ pub const App = struct {
         const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
         if (destination.paste_event_generation != null) return error.ClipboardUnavailable;
         if (!try @import("win32_host.zig").clipboardFocused(self.window)) return error.NoClipboardDestination;
-        const storage = try allocator.alloc(u8, selection_clipboard.paste_limit);
-        defer {
-            std.crypto.secureZero(u8, storage);
-            allocator.free(storage);
+        if (self.win32_state.clipboard_read != null) return error.ClipboardBusy;
+        const expires = self.clipboardNow() +| std.time.ns_per_s;
+        const transfer = try @import("wattle_platform").transfer.Read.start(allocator, self.init.io, try self.window.windowHandle(), selection_clipboard.paste_limit);
+        self.win32_state.clipboard_read = .{ .transfer = transfer, .destination = destination, .deadline = expires };
+    }
+
+    /// Service the isolated read after ordered native input has been drained.
+    pub fn clipboardWin32Turn(self: *App, input_drained: bool) !void {
+        const pending = if (self.win32_state.clipboard_read) |*value| value else return;
+        if (pending.destination != null and self.clipboardNow() >= pending.deadline) {
+            self.cancelClipboardRead();
+            self.reportClipboardTransfer(error.Timeout);
+            return;
         }
-        // UTF-16 can occupy twice the UTF-8 payload plus its terminator and
-        // the movable Windows allocation can have padding.
-        const utf16_limit = std.mem.alignForward(usize, 2 * (selection_clipboard.paste_limit + 1), 4096);
-        const bytes = try @import("wattle_platform").read(try self.window.windowHandle(), storage, utf16_limit);
-        // Delayed rendering can deliver native window facts during the read.
-        if (try self.window.inputPending() or !try @import("win32_host.zig").clipboardFocused(self.window) or
-            (try self.window.status()).close_requested or !std.meta.eql(self.clipboardDestination(), @as(?selection_clipboard.Destination, destination))) return error.NoClipboardDestination;
+        if (!try pending.transfer.ready() or (pending.destination != null and !input_drained)) return;
+        const completed = pending.*;
+        self.win32_state.clipboard_read = null;
+        defer completed.transfer.deinit();
+        const destination = completed.destination orelse return;
+        if (!try @import("win32_host.zig").clipboardFocused(self.window) or
+            !std.meta.eql(self.clipboardDestination(), @as(?selection_clipboard.Destination, destination))) return error.NoClipboardDestination;
+        const bytes = completed.transfer.collect() catch |failure| switch (failure) {
+            error.InvalidText => return error.InvalidClipboardText,
+            else => return failure,
+        };
         if (destination.field) try self.fieldKey(null, null, .{}, bytes) else try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes } });
         self.invalidate();
     }
@@ -2260,6 +2289,9 @@ pub const App = struct {
     /// Combine the host deadline with eligible app-owned paint and gesture clocks.
     pub fn deadline(self: *const App, earliest: u64, paint_clock_eligible: bool) u64 {
         var due = earliest;
+        if (win32) if (self.win32_state.clipboard_read) |pending| {
+            if (pending.destination != null) due = @min(due, pending.deadline);
+        };
         if (paint_clock_eligible) {
             if (self.cursor_deadline) |d| due = @min(due, d * ms);
             if (self.notice_len != 0) due = @min(due, self.notice_until * ms);
@@ -2274,6 +2306,10 @@ pub const App = struct {
     /// Retire editors, panes and painter before the host releases their borrowed resources.
     pub fn deinit(self: *App) void {
         self.setClipboardFocus(null);
+        if (win32) if (self.win32_state.clipboard_read) |pending| {
+            pending.transfer.deinit();
+            self.win32_state.clipboard_read = null;
+        };
         if (!win32) {
             if (self.wayland.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
             self.wayland.clipboard = null;
@@ -2746,6 +2782,8 @@ noinline fn dispatchArguments(init: std.process.Init) !u8 {
     var argv: [cli.argument_capacity][]const u8 = undefined;
     const count = if (@import("builtin").os.tag == .windows) count: {
         const args = try init.minimal.args.toSlice(init.arena.allocator());
+        const transfer = @import("wattle_platform").transfer;
+        if (args.len == 4 and std.mem.eql(u8, args[1], transfer.argument)) return transfer.serve(args[2], args[3]);
         if (args.len == 1) return run(init, .{});
         if (args.len == 0 or args.len - 1 > cli.argument_capacity) return cli.writeError(init, "too many arguments");
         for (args[1..], 0..) |arg, index| argv[index] = arg;

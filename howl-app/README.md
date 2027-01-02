@@ -422,7 +422,10 @@ independently of the candidate's font linker requirements.
 
 The Windows host admits native committed text, conventional named keys and
 ASCII control shortcuts, printable and navigation keypad identities, pointer gestures and
-direct user-authorized text copy/paste. Ordinary local keydowns carry the
+direct user-authorized text copy/paste. Native paste uses one on-demand isolated
+clipboard read, a one-second deadline and the existing Win32 message wait.
+New input, foreground loss or a changed destination retires the read without
+joining a delayed provider. Ordinary local keydowns carry the
 selected layout's primary, shifted and admitted PC-101 alternate identity
 with the exact associated text. Printable keypad keys retain the canonical
 keycode, negotiated text, and application-keypad behavior. Alt chords use

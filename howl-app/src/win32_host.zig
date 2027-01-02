@@ -225,6 +225,7 @@ const TextBatch = struct {
     fn flush(self: *TextBatch, app: *App) void {
         if (self.len == 0) return;
         defer self.len = 0;
+        app.cancelClipboardRead();
         const committed = self.bytes[0..self.len];
         // An independent native text commit ends any outstanding provider preedit.
         if (app.preedit.len != 0) app.retireFieldPresentation();
@@ -254,6 +255,7 @@ fn pointerButton(app: *App, event: @FieldType(api.InputEvent, "pointer_button"))
     app.hover_point = .{ .x = x, .y = y };
     if (event.pressed) {
         if (app.win32_state.pointer_buttons & bit != 0) return;
+        app.cancelClipboardRead();
         if (app.win32_state.pointer_buttons == 0) try app.window.capturePointer();
         app.win32_state.pointer_buttons |= bit;
         if (try app.fieldPointer(x, y, button, mods, event.clicks)) return;
@@ -487,6 +489,7 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
         try app.consequences();
         try workspace.reapExited(&app);
         if (!app.workspace.running) break;
+        app.clipboardWin32Turn(pumped.messages < 128 and !input_budget_exhausted and !try surface.inputPending()) catch |failure| app.reportClipboardTransfer(failure);
         try Gestures.selectionTick(&app);
         if (status.extent) |size| {
             const density = @as(f32, @floatFromInt(status.dpi)) / 96;
@@ -515,7 +518,12 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
         if (pumped.messages == 128 or input_budget_exhausted or try surface.inputPending() or (app.win32_state.dirty and status.extent != null)) continue;
         const deadline = app.deadline(std.math.maxInt(u64), status.extent != null);
         const now = app.clipboardNow();
-        switch (try display.wait(&.{notification}, waitTimeout(deadline, now))) {
+        var handles: [2]wake.Descriptor = .{ notification, notification };
+        const count: usize = if (app.win32_state.clipboard_read) |pending| count: {
+            handles[1] = pending.transfer.handle();
+            break :count 2;
+        } else 1;
+        switch (try display.wait(handles[0..count], waitTimeout(deadline, now))) {
             .messages => {},
             .handle, .timeout => app.invalidate(),
         }
