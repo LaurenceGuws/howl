@@ -467,8 +467,20 @@ path references with trailing argument separators. No file is opened,
 created or executed by the application. ANSI, nonclient, malformed or
 oversized lists, UNC paths and drops over unavailable panes or modal
 fields are refused. OLE text and virtual file contents remain capability
-gates, followed by desktop actions, independent windows and Direct3D 12
-presentation. The CPU executable and font-linked host proofs use the
+gates. On the qualified Windows 11 inbox OLE runtime, an independent
+receiver registered against the app HWND, extracted Unicode text and
+allowed native window progress during a blocked provider call. Killing
+that receiver left its drop registration occupied. Revoking from the HWND
+owner returned RPC_E_WRONG_THREAD, and CoCancelCall returned success
+without retiring the receiver before the provider was released. The
+prototype also incurred about 5 MiB of idle pagefile charge per receiver.
+The native WinRT IDragDropManagerInterop activation and GetForWindow
+passed on the same system; its asynchronous transfer and retirement
+contract still needs qualification. Materialized file drops retain their
+on-demand native handle lifetime.
+
+Desktop actions, independent windows and Direct3D 12 presentation remain
+capability gates. The CPU executable and font-linked host proofs use the
 existing scoped Windows COFF linker exception.
 
 ## Rendering
