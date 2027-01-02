@@ -88,12 +88,25 @@ fn namedKey(value: Key) ?VT.NamedKey {
 fn keyFact(value: Key) key_input.Fact {
     const state = modifiers(value.modifiers);
     const mods = state.effective;
-    const named = namedKey(value);
-    // Window captured the virtual-key mapping when receiving the actual key.
-    // Native printable text is delivered separately from the key transition.
-    const ascii: ?u7 = if (value.unshifted) |scalar| if (scalar >= 32 and scalar < 127) @intCast(std.ascii.toLower(@intCast(scalar))) else null else null;
-    const control_ascii = if (mods.control and !mods.alt) ascii else null;
-    const shortcut: ?bindings_module.Key = if (named) |n| .{ .named = n } else if (control_ascii) |c| .{ .ascii = c } else null;
+    // AltGr's native committed text belongs to the text occurrence, without
+    // interpreting the compatibility Control+Alt mask as an app chord.
+    const composed = value.compose_consumed or (mods.control and mods.alt and value.text_len != 0);
+    const named = if (composed) null else namedKey(value);
+    const keypad_text = value.virtual_key >= win32_abi.VK_NUMPAD0 and value.virtual_key <= win32_abi.VK_DIVIDE;
+    const alternate = if (!value.extended) key_input.pc101(value.scan_code) else null;
+    const ascii: ?u7 = if (composed or keypad_text or (mods.control and mods.alt)) null else if (value.layout) |layout|
+        key_input.normalizedAscii(layout.primary, layout.shifted, alternate)
+    else if (mods.control and !mods.alt)
+        key_input.normalizedAscii(value.unshifted, null, null)
+    else
+        null;
+    const identity = if (composed or keypad_text or named != null or (mods.control and mods.alt)) null else if (value.layout) |layout|
+        if (layout.primary) |scalar| key_input.Identity.printable(scalar, layout.shifted, alternate) else null
+    else if (ascii) |scalar|
+        key_input.Identity.printable(scalar, null, null)
+    else
+        null;
+    const shortcut: ?bindings_module.Key = if (named) |n| .{ .named = n } else if (ascii) |c| .{ .ascii = c } else null;
     const physical_key: u32 = if (value.scan_code == 0) 512 + @as(u32, value.virtual_key) else @as(u32, value.scan_code) + (if (value.extended) @as(u32, 256) else 0);
     return .{
         .transition = .{
@@ -101,10 +114,13 @@ fn keyFact(value: Key) key_input.Fact {
             .action = if (!value.pressed) .release else if (value.previously_down) .repeat else .press,
             .mods = state,
             .named = named,
-            .layout = if (control_ascii) |c| key_input.Identity.printable(c, null, null) else null,
-            .legacy_ascii = control_ascii,
+            .layout = identity,
+            .legacy_ascii = ascii,
         },
         .shortcut = if (mods.control and mods.alt) null else shortcut,
+        .text_bytes = value.text,
+        .text_len = value.text_len,
+        .compose_consumed = composed,
     };
 }
 
@@ -339,9 +355,7 @@ fn reconcileIme(app: *App, input_drained: bool) !void {
     }
 }
 
-fn input(app: *App) !bool {
-    var text: TextBatch = .{};
-    defer text.flush(app);
+fn input(app: *App, text: *TextBatch) !bool {
     for (0..api.input_capacity) |_| {
         const event = app.window.nextInput() catch |failure| {
             text.flush(app);
@@ -390,6 +404,12 @@ fn input(app: *App) !bool {
     return true;
 }
 
+fn reconcileKeyboardComposition(app: *App, epoch: *u64) void {
+    if (epoch.* == app.field_epoch) return;
+    epoch.* = app.field_epoch;
+    app.window.cancelKeyComposition() catch |failure| app.report(failure);
+}
+
 fn waitTimeout(deadline: u64, now: u64) ?u32 {
     if (deadline == std.math.maxInt(u64)) return null;
     return @intCast(@min(@as(u64, std.math.maxInt(u32) - 1), (deadline -| now +| (ms - 1)) / ms));
@@ -417,9 +437,27 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
     app.now = app.clipboardNow();
     try workspace.createTab(&app, selected.profile, null, selected.origin);
     var shown = false;
+    var composition_epoch = app.field_epoch;
     while (app.workspace.running) {
-        const pumped = try display.pump(128);
-        if (pumped.quit) break;
+        app.now = app.clipboardNow();
+        // Admit each translated key after routing the preceding native facts.
+        // A logical field change can retire a pending dead key before the
+        // next key translation. Independent character messages still batch.
+        var text: TextBatch = .{};
+        var input_budget_exhausted = try input(&app, &text);
+        reconcileKeyboardComposition(&app, &composition_epoch);
+        var pumped: W.Pump = .{ .messages = 0, .quit = false };
+        while (pumped.messages < 128 and app.workspace.running and !input_budget_exhausted) {
+            const next = try display.pump(1);
+            pumped.messages += next.messages;
+            pumped.quit = next.quit;
+            if (next.quit or next.messages == 0) break;
+            input_budget_exhausted = try input(&app, &text);
+            reconcileKeyboardComposition(&app, &composition_epoch);
+        }
+        text.flush(&app);
+        reconcileKeyboardComposition(&app, &composition_epoch);
+        if (pumped.quit or !app.workspace.running) break;
         const status = try surface.status();
         app.win32_state.closed = status.close_requested;
         if (app.win32_state.closed) break;
@@ -429,9 +467,6 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
             workspace.syncVisible(&app);
             app.invalidate();
         }
-        app.now = app.clipboardNow();
-        const input_budget_exhausted = try input(&app);
-        if (!app.workspace.running) break;
         if (app.visibility_retry_pending) workspace.syncVisible(&app);
         try app.consequences();
         try workspace.reapExited(&app);
@@ -460,6 +495,7 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
             }
         }
         try reconcileIme(&app, pumped.messages < 128 and !input_budget_exhausted);
+        reconcileKeyboardComposition(&app, &composition_epoch);
         if (pumped.messages == 128 or input_budget_exhausted or try surface.inputPending() or (app.win32_state.dirty and status.extent != null)) continue;
         const deadline = app.deadline(std.math.maxInt(u64), status.extent != null);
         const now = app.clipboardNow();
@@ -580,8 +616,26 @@ test "Win32 app host control chords retain the normalized key identity without f
     const altgr = keyFact(value);
     try std.testing.expect(altgr.transition.layout == null and altgr.transition.legacy_ascii == null and altgr.shortcut == null);
     value.modifiers = .{};
+    const independent = keyFact(value);
+    try std.testing.expect(independent.transition.layout == null and independent.transition.legacy_ascii == null);
+    value.layout = .{ .primary = 0x444, .shifted = 0x424 };
+    value.text[0..2].* = .{ 0xd1, 0x84 };
+    value.text_len = 2;
     const printable = keyFact(value);
-    try std.testing.expect(printable.transition.layout == null and printable.transition.legacy_ascii == null);
+    try std.testing.expectEqual(key_input.Identity.printable(0x444, 0x424, 'a'), printable.transition.layout);
+    try std.testing.expectEqualStrings("ф", printable.text());
+    value.compose_consumed = true;
+    const composed = keyFact(value);
+    try std.testing.expect(composed.transition.layout == null and composed.shortcut == null and composed.compose_consumed);
+    try std.testing.expectEqualStrings("ф", composed.text());
+    value.compose_consumed = false;
+    value.virtual_key = win32_abi.VK_ADD;
+    value.layout = .{ .primary = '+', .shifted = '+' };
+    value.text[0] = '+';
+    value.text_len = 1;
+    const keypad = keyFact(value);
+    try std.testing.expect(keypad.transition.layout == null and keypad.shortcut == null);
+    try std.testing.expectEqualStrings("+", keypad.text());
 }
 
 test "Win32 app host grouped modifier messages retain each observed side until snapshot release" {

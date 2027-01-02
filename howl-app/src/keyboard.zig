@@ -93,46 +93,6 @@ pub fn namedKey(symbol: u32) ?VT.NamedKey {
     };
 }
 
-// Linux evdev printable positions of the standard PC-101 layout.
-// No keypad, ISO-only, international, or unknown-position alternate.
-fn pc101(code: u32) ?u21 {
-    return switch (code) {
-        2...10 => @intCast('1' + code - 2),
-        11 => '0',
-        12 => '-',
-        13 => '=',
-        16...25 => "qwertyuiop"[code - 16],
-        26 => '[',
-        27 => ']',
-        30...38 => "asdfghjkl"[code - 30],
-        39 => ';',
-        40 => 0x27,
-        41 => 0x60,
-        43 => 0x5c,
-        44...50 => "zxcvbnm"[code - 44],
-        51 => ',',
-        52 => '.',
-        53 => '/',
-        57 => ' ',
-        else => null,
-    };
-}
-
-fn normalizedAscii(code: u32, layout: window.input.LayoutIdentity) ?u7 {
-    const primary = layout.primary orelse return null;
-    const base = pc101(code);
-    // Preserve the documented number-row inversion when
-    // the actual shifted level supplies that position's digit.
-    if (base) |b| {
-        if (b >= '0' and b <= '9' and layout.shifted == b and primary != b) return @intCast(b);
-        // Non-ASCII on a standard letter position uses the existing
-        // PC-101 shortcut convention, never the terminal identity.
-        if (b >= 'a' and b <= 'z' and primary >= 128) return @intCast(b);
-    }
-    if (primary < 32 or primary >= 127) return null;
-    return @intCast(std.ascii.toLower(@intCast(primary)));
-}
-
 const Fact = common.Fact;
 
 const Side = enum(u4) { left_shift, right_shift, left_control, right_control, left_alt, right_alt, left_super, right_super };
@@ -300,14 +260,14 @@ pub const Adapter = struct {
             }
         }
         self.state.sides = self.sides();
-        const ascii = if (named == null and !k.compose_consumed) normalizedAscii(k.code, layout) else null;
+        const ascii = if (named == null and !k.compose_consumed) common.normalizedAscii(layout.primary, layout.shifted, common.pc101(k.code)) else null;
         const fact: Fact = .{
             .transition = .{
                 .physical = k.code,
                 .action = action,
                 .mods = self.state,
                 .named = named,
-                .layout = if (named == null and !k.compose_consumed) if (layout.primary) |cp| common.Identity.printable(cp, layout.shifted, pc101(k.code)) else null else null,
+                .layout = if (named == null and !k.compose_consumed) if (layout.primary) |cp| common.Identity.printable(cp, layout.shifted, common.pc101(k.code)) else null else null,
                 .legacy_ascii = ascii,
             },
             .shortcut = if (named) |n| .{ .named = n } else if (ascii) |cp| .{ .ascii = cp } else null,
@@ -523,5 +483,5 @@ test "PC101 base identity is confined to standard printable positions" {
     inline for (rows) |row| {
         for (row[1], row[0]..) |cp, code| expected[code] = cp;
     }
-    for (expected, 0..) |cp, code| try std.testing.expectEqual(cp, pc101(@intCast(code)));
+    for (expected, 0..) |cp, code| try std.testing.expectEqual(cp, common.pc101(@intCast(code)));
 }

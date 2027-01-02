@@ -41,6 +41,47 @@ pub const Identity = struct {
     }
 };
 
+/// Standard PC-101 printable positions, shared by Linux evdev and the
+/// corresponding nonextended Win32 make scan codes.
+/// No keypad, ISO-only, international, or unknown-position alternate.
+pub fn pc101(code: u32) ?u21 {
+    return switch (code) {
+        2...10 => @intCast('1' + code - 2),
+        11 => '0',
+        12 => '-',
+        13 => '=',
+        16...25 => "qwertyuiop"[code - 16],
+        26 => '[',
+        27 => ']',
+        30...38 => "asdfghjkl"[code - 30],
+        39 => ';',
+        40 => 0x27,
+        41 => 0x60,
+        43 => 0x5c,
+        44...50 => "zxcvbnm"[code - 44],
+        51 => ',',
+        52 => '.',
+        53 => '/',
+        57 => ' ',
+        else => null,
+    };
+}
+
+/// Resolve the existing normalized ASCII shortcut convention.
+pub fn normalizedAscii(primary_value: ?u21, shifted: ?u21, base: ?u21) ?u7 {
+    const primary = primary_value orelse return null;
+    // Preserve the documented number-row inversion when
+    // the actual shifted level supplies that position's digit.
+    if (base) |b| {
+        if (b >= '0' and b <= '9' and shifted == b and primary != b) return @intCast(b);
+        // Non-ASCII on a standard letter position uses the existing
+        // PC-101 shortcut convention, never the terminal identity.
+        if (b >= 'a' and b <= 'z' and primary >= 128) return @intCast(b);
+    }
+    if (primary < 32 or primary >= 127) return null;
+    return @intCast(std.ascii.toLower(@intCast(primary)));
+}
+
 const Held = struct {
     kind: Kind = .none,
     target: ?*terminal.Terminal = null,
