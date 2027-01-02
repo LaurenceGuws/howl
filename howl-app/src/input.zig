@@ -28,6 +28,13 @@ pub const Identity = struct {
         return value >= 32 and !(value >= 127 and value <= 159) and std.unicode.utf8ValidCodepoint(value);
     }
 
+    fn associatesText(self: Identity, mods: VT.InputModifier) bool {
+        return switch (self.key) {
+            .unicode => !shortcutModifiers(mods) or altText(mods),
+            .named => |named| VT.isPrintableKeypadKey(named),
+        };
+    }
+
     /// Construct the borrowed semantic event for canonical VT encoding.
     pub fn event(self: Identity, mods: VT.InputModifier, action: VT.KeyAction, text: []const u8) VT.InputEvent {
         return .{ .key = .{
@@ -265,7 +272,7 @@ pub fn Keyboard(comptime slots: usize) type {
                         const status = owner.snapshot();
                         if (status.failure != null or status.closed) return .handled;
                         const mods = event.mods.effective;
-                        if (entry.identity.?.key == .unicode and !shortcutModifiers(mods)) {
+                        if (entry.identity.?.associatesText(mods)) {
                             self.pending_text = event.physical;
                             entry.mods = mods;
                             self.pending_repeat = true;
@@ -298,28 +305,26 @@ pub fn Keyboard(comptime slots: usize) type {
             const identity: Identity = if (named) |key| .{ .key = .{ .named = key } } else blk: {
                 const shortcut = shortcutModifiers(mods);
                 const negotiated = flags & (1 | 2 | 8) != 0;
-                // Printable events retain factual identity even in legacy mode:
-                // the worker may observe a different negotiation when text arrives.
-                const layout = if (negotiated or !shortcut) event.layout else null;
-                if (shortcut) {
-                    // Preserve the existing normalized ASCII shortcut lane when
-                    // no enhancement selects encoded Unicode events.
-                    if (negotiated) {
-                        if (layout) |key| break :blk key;
-                    } else if (event.legacy_ascii) |scalar| {
+                // Local Alt text and ordinary printable keys retain the layout
+                // identity even in legacy mode. Control shortcut normalization
+                // remains independent of the negotiated physical identity.
+                if (negotiated or !shortcut or altText(mods)) {
+                    if (event.layout) |key| break :blk key;
+                }
+                if (shortcut and !negotiated) {
+                    if (event.legacy_ascii) |scalar| {
                         if (scalar >= 0x20 and scalar < 0x7f) break :blk .{ .key = try VT.Key.initUnicode(scalar) };
                     }
                 }
                 entry.* = .{ .kind = .text };
-                if (!shortcut and layout != null) {
-                    entry.target = owner;
-                    entry.identity = layout;
-                    entry.mods = mods;
-                    self.pending_text = event.physical;
-                    self.pending_repeat = false;
-                }
                 return .handled;
             };
+            if (identity.associatesText(mods)) {
+                entry.* = .{ .kind = .text, .target = owner, .identity = identity, .mods = mods };
+                self.pending_text = event.physical;
+                self.pending_repeat = false;
+                return .handled;
+            }
             try owner.submit(.{ .input = identity.event(mods, .press, "") });
             entry.* = .{ .kind = .terminal, .target = owner, .identity = identity, .mods = mods };
             if (!modifier) self.suppress_text = true;
@@ -414,10 +419,10 @@ pub fn Keyboard(comptime slots: usize) type {
                 return;
             }
             var event = entry.identity.?.event(entry.mods, action, text);
-            event.key.platform_text = true;
+            event.key.platform_text = event.key.key == .unicode and !shortcutModifiers(entry.mods);
             try owner.submit(.{ .input = event });
             entry.kind = .terminal;
-            entry.platform_text = true;
+            entry.platform_text = event.key.platform_text;
         }
 
         /// Consumes committed text belonging to an application-owned or semantic key event.
@@ -431,6 +436,10 @@ pub fn Keyboard(comptime slots: usize) type {
 
 fn shortcutModifiers(mods: VT.InputModifier) bool {
     return mods.control or mods.alt or mods.super or mods.hyper or mods.meta;
+}
+
+fn altText(mods: VT.InputModifier) bool {
+    return mods.alt and !mods.control and !mods.super and !mods.hyper and !mods.meta;
 }
 
 test "an app paste chord owns repeat and release after its modifiers change" {
@@ -595,9 +604,26 @@ test "shared keyboard owner preserves original target, layout identity and consu
     try std.testing.expect(try k.commitText("d"));
     e.action = .release;
     try Check.route(&k, b, e);
+    // A printable named keypad hold keeps its identity even if text and
+    // selected target change between repeats.
+    e = .{ .physical = 79, .action = .press, .named = .keypad_1, .mods = .{ .effective = .{ .num_lock = true } } };
+    try Check.route(&k, b, e);
+    try std.testing.expect(try k.commitText("1"));
+    e.action = .repeat;
+    try Check.route(&k, a, e);
+    try std.testing.expect(try k.commitText("1"));
+    e.action = .release;
+    try Check.route(&k, a, e);
+    // Alt-produced layout text retains the actual non-ASCII identity.
+    e = .{ .physical = 30, .action = .press, .layout = Identity.printable(0x444, 0x424, 'a'), .legacy_ascii = 'a', .mods = .{ .effective = .{ .alt = true } } };
+    try Check.route(&k, b, e);
+    try std.testing.expect(try k.commitText("ф"));
+    e.action = .release;
+    try Check.route(&k, a, e);
     const expected_a = "\x1b[97;;97u\x1b[97:65;2:2;65u\x1b[97;1:3u\x1b[0;;233u\x1b[99;;99u" ++
         "\x1b[57441;2u\x1b[57447;2u\x1b[57441;66:3u\x1b[99:67;66:3u\x1b[57447;65:3u";
-    const expected_b = "\x1b[99;;99u\x1b[99;1:3u";
+    const expected_b = "\x1b[99;;99u\x1b[99;1:3u\x1b[57400;129;49u\x1b[57400;129:2;49u\x1b[57400;129:3u" ++
+        "\x1b[1092::97;3;1092u\x1b[1092::97;3:3u";
     try a.submit(.{ .input = .{ .bytes = "\n" } });
     try b.submit(.{ .input = .{ .bytes = "\n" } });
     try Check.wait(a, threaded.io(), &std.fmt.bytesToHex(expected_a, .lower));

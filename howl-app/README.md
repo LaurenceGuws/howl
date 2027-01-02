@@ -383,10 +383,13 @@ zig build test-build:host -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 ```
 
 The Windows host admits native committed text, conventional named keys and
-ASCII control shortcuts, keypad navigation identities, pointer gestures and
+ASCII control shortcuts, printable and navigation keypad identities, pointer gestures and
 direct user-authorized text copy/paste. Ordinary local keydowns carry the
 selected layout's primary, shifted and admitted PC-101 alternate identity
-with the exact associated text. The shared keyboard owner retains the
+with the exact associated text. Printable keypad keys retain the canonical
+keycode, negotiated text, and application-keypad behavior. Alt chords use
+the actual layout and modifiers; native Alt-number entry and window
+commands retain system ownership. The shared keyboard owner retains the
 press/repeat/release occurrence; local dead-key results and AltGr committed
 text use independent text admission. Logical field retirement cancels an
 outstanding local dead key before further translation. Observed sided
@@ -395,8 +398,8 @@ snapshot retires a grouped release omitted by Win32. Managed IMM32 composition u
 editor caret and the exact logical field occurrence. Result text is committed
 once; preedit, layout retirement and field retirement remain independently
 owned. The native title bar owns window movement and resizing. The next
-Windows capability cuts are printable keypad and system/Alt key identity,
-clipboard qualification, protocol consent and drag/drop, desktop
+Windows capability cuts are clipboard qualification, protocol consent and
+drag/drop, desktop
 actions, independent windows and Direct3D 12 presentation. The CPU executable and
 font-linked host proofs use the existing scoped Windows COFF linker exception.
 

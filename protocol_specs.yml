@@ -9464,6 +9464,9 @@ specifications:
       wire: flag 1
       rule: Distinguishes ambiguous legacy key sequences such as Escape from the start of a CSI sequence.
       test_locations:
+      - file: howl-vt/src/input.zig
+        test: printable keypad text preserves application keypad and negotiated identity
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: kitty keyboard stack has exact flags depth mutation and replies
         relation: protocol-family
@@ -9536,6 +9539,9 @@ specifications:
       wire: flag 2
       rule: Allows reporting key press, repeat and release event kinds.
       test_locations:
+      - file: howl-vt/src/input.zig
+        test: printable keypad text preserves application keypad and negotiated identity
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: kitty keyboard stack has exact flags depth mutation and replies
         relation: protocol-family
@@ -9684,6 +9690,9 @@ specifications:
       wire: flag 8
       rule: Encodes text-producing and modifier keys as events rather than plain text bytes.
       test_locations:
+      - file: howl-vt/src/input.zig
+        test: printable keypad text preserves application keypad and negotiated identity
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: kitty keyboard stack has exact flags depth mutation and replies
         relation: protocol-family
@@ -9804,6 +9813,12 @@ specifications:
       wire: flag 16
       rule: Includes Unicode text code points with encoded key events when the applicable enhancement is active.
       test_locations:
+      - file: howl-vt/src/input.zig
+        test: printable keypad text preserves application keypad and negotiated identity
+        relation: protocol-family
+      - file: howl-vt/src/input.zig
+        test: legacy Alt prefixes an entire locally produced text sequence
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: kitty keyboard stack has exact flags depth mutation and replies
         relation: protocol-family
@@ -9880,6 +9895,12 @@ specifications:
       wire: legacy text / CSI / SS3
       rule: Default compatibility mode emits traditional key sequences or UTF-8 text without enabling advanced event reporting.
       test_locations:
+      - file: howl-vt/src/input.zig
+        test: printable keypad text preserves application keypad and negotiated identity
+        relation: protocol-family
+      - file: howl-vt/src/input.zig
+        test: legacy Alt prefixes an entire locally produced text sequence
+        relation: protocol-family
       - file: howl-vt/test/unit/terminal_modes_test.zig
         test: application keypad modes affect keypad encoding and DECRQM
         relation: protocol-family

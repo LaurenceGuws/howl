@@ -361,12 +361,15 @@ pub fn encodeKey(
     const report_all = kitty_keyboard_flags & 8 != 0;
     const disambiguate = kitty_keyboard_flags & 1 != 0;
     if (report_all) return encodeKittyKey(buf, key, mod);
-    if (disambiguate) {
+    if (disambiguate and !(key == .named and isPrintableKeypad(key.named) and !application_keypad and !shortcutModifiers(mod))) {
         if (encodeDisambiguatedKey(buf, key, mod)) |encoded| return encoded;
     }
     const legacy_mod = mod.legacy();
     return switch (key) {
-        .named => |named| encodeNamedKey(buf, named, legacy_mod, application_cursor_keys, application_keypad),
+        .named => |named| if (!application_keypad and isPrintableKeypad(named))
+            encodeTextKey(buf, keypadCharacter(named).?, legacy_mod, modify_other_keys, format_other_keys)
+        else
+            encodeNamedKey(buf, named, legacy_mod, application_cursor_keys, application_keypad),
         .unicode => |scalar| encodeTextKey(buf, scalar.value, legacy_mod, modify_other_keys, format_other_keys),
     };
 }
@@ -430,8 +433,10 @@ pub fn encodeEvent(
     // Shift/lock-only text remains text until report-all is requested. Alternate
     // identities and associated text decorate an existing encoding; they do not
     // independently change which keys are represented as escape sequences.
+    const keypad_text = key == .named and isPrintableKeypad(key.named);
     const produces_text = !shortcutModifiers(mod) and
-        (legacy_text.len != 0 or text.len != 0 or (key == .unicode and
+        (legacy_text.len != 0 or (keypad_text and !application_keypad) or
+            (text.len != 0 and !keypad_text) or (key == .unicode and
             key.unicode.value >= 32 and !(key.unicode.value >= 127 and key.unicode.value <= 159)));
     if (report_all)
         return try encodeKittyEvent(buf, key, mod, action, shifted, alternate, text, kitty_flags);
@@ -447,9 +452,22 @@ pub fn encodeEvent(
         return try encodeKittyEvent(buf, key, mod, action, shifted, alternate, text, kitty_flags);
     }
     if (legacy_text.len != 0 and action != .release) return legacy_text;
+    if (mod.alt and !mod.control and !mod.super and !mod.hyper and !mod.meta and
+        action != .release and text.len != 0 and !text_has_control and (key == .unicode or (keypad_text and !application_keypad)) and
+        modify_other_keys < 2 and !(modify_other_keys == 1 and format_other_keys == 1))
+    {
+        if (buf.len < text.len + 1) return error.EncodingLimit;
+        buf[0] = 0x1b;
+        @memcpy(buf[1..][0..text.len], text);
+        return buf[0 .. text.len + 1];
+    }
+    const legacy_identity = if (keypad_text and !application_keypad)
+        InputKey.initUnicode(keypadCharacter(key.named).?) catch return error.InvalidText
+    else
+        key;
     return encodeKey(
         buf,
-        legacyKey(key, mod, shifted, text),
+        legacyKey(legacy_identity, mod, shifted, text),
         mod,
         application_cursor_keys,
         application_keypad,
@@ -805,8 +823,14 @@ fn encodeNamedKey(
     return encodeKittyKey(buf, .{ .named = key }, mod);
 }
 
-fn encodeKeypadKey(buf: []u8, key: KeyName, application_keypad: bool) ?[]const u8 {
-    const normal: ?u8 = switch (key) {
+/// Printable keypad identities can carry local text without losing their
+/// application-keypad and enhanced protocol identity.
+pub fn isPrintableKeypad(key: KeyName) bool {
+    return key != .keypad_enter and keypadCharacter(key) != null;
+}
+
+fn keypadCharacter(key: KeyName) ?u8 {
+    return switch (key) {
         .keypad_0 => '0',
         .keypad_1 => '1',
         .keypad_2 => '2',
@@ -827,7 +851,10 @@ fn encodeKeypadKey(buf: []u8, key: KeyName, application_keypad: bool) ?[]const u
         .keypad_enter => '\r',
         else => null,
     };
-    const ch = normal orelse return null;
+}
+
+fn encodeKeypadKey(buf: []u8, key: KeyName, application_keypad: bool) ?[]const u8 {
+    const ch = keypadCharacter(key) orelse return null;
     if (!application_keypad) {
         std.debug.assert(buf.len >= 1);
         buf[0] = ch;
@@ -1650,4 +1677,26 @@ test "Kitty event parameter covers every factual modifier combination" {
             try std.testing.expectEqualStrings(bytes, try encodeEvent(&buf, key, mod, action, null, null, "", "", false, false, 0, 0, 31));
         }
     }
+}
+
+test "printable keypad text preserves application keypad and negotiated identity" {
+    var buf: [max_kitty_encoded_bytes]u8 = undefined;
+    const decimal: InputKey = .{ .named = .keypad_decimal };
+    const mods: Modifier = .{ .num_lock = true };
+    try std.testing.expectEqualStrings(",", try encodeEvent(&buf, decimal, mods, .press, null, null, "", ",", false, false, 0, 0, 0));
+    try std.testing.expectEqualStrings("\x1bOn", try encodeEvent(&buf, decimal, mods, .press, null, null, "", ",", false, true, 0, 0, 0));
+    try std.testing.expectEqualStrings(",", try encodeEvent(&buf, decimal, mods, .press, null, null, "", ",", false, false, 0, 0, 3));
+    try std.testing.expectEqualStrings("", try encodeEvent(&buf, decimal, mods, .release, null, null, "", "", false, false, 0, 0, 0));
+    try std.testing.expectEqualStrings("", try encodeEvent(&buf, decimal, mods, .release, null, null, "", "", false, false, 0, 0, 3));
+    try std.testing.expectEqualStrings("\x1b[57409;129;44u", try encodeEvent(&buf, decimal, mods, .press, null, null, "", ",", false, true, 0, 0, 31));
+    try std.testing.expectEqualStrings("\x1b[57409;129:2;44u", try encodeEvent(&buf, decimal, mods, .repeat, null, null, "", ",", false, true, 0, 0, 31));
+    try std.testing.expectEqualStrings("\x1b[57409;129:3u", try encodeEvent(&buf, decimal, mods, .release, null, null, "", "", false, true, 0, 0, 31));
+    try std.testing.expectEqualStrings("\x1b,", try encodeEvent(&buf, decimal, .{ .alt = true }, .press, null, null, "", ",", false, false, 0, 0, 0));
+}
+
+test "legacy Alt prefixes an entire locally produced text sequence" {
+    var buf: [max_kitty_encoded_bytes]u8 = undefined;
+    const key = try InputKey.initUnicode('a');
+    try std.testing.expectEqualStrings("\x1béa", try encodeEvent(&buf, key, .{ .alt = true }, .press, null, null, "", "éa", false, false, 0, 0, 0));
+    try std.testing.expectEqualStrings("\x1b[97;3;233:97u", try encodeEvent(&buf, key, .{ .alt = true }, .press, null, null, "", "éa", false, false, 0, 0, 31));
 }

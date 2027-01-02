@@ -6323,6 +6323,8 @@ pub const Terminal = struct {
     pub const NamedKey = input.KeyName;
     /// Classifies modifier-only keys without duplicating host policy.
     pub const isModifierKey = input.isModifier;
+    /// Identifies keypad keys that may carry printable text.
+    pub const isPrintableKeypadKey = input.isPrintableKeypad;
     /// Validates Unicode physical-key identities before input encoding.
     pub const Key = input.InputKey;
     /// Exposes one physical-key transition action.

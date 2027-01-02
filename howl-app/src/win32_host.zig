@@ -46,6 +46,13 @@ fn modifiers(value: Modifiers) key_input.ModifierState {
 
 fn namedKey(value: Key) ?VT.NamedKey {
     return switch (value.virtual_key) {
+        win32_abi.VK_NUMPAD0...win32_abi.VK_NUMPAD9 => @fromBackingInt(@intCast(@backingInt(VT.NamedKey.keypad_0) + value.virtual_key - win32_abi.VK_NUMPAD0)),
+        win32_abi.VK_DECIMAL => .keypad_decimal,
+        win32_abi.VK_ADD => .keypad_add,
+        win32_abi.VK_SUBTRACT => .keypad_subtract,
+        win32_abi.VK_MULTIPLY => .keypad_multiply,
+        win32_abi.VK_DIVIDE => .keypad_divide,
+        win32_abi.VK_SEPARATOR => .keypad_separator,
         win32_abi.VK_RETURN => if (value.extended) .keypad_enter else .enter,
         win32_abi.VK_TAB => .tab,
         win32_abi.VK_BACK => .backspace,
@@ -92,15 +99,14 @@ fn keyFact(value: Key) key_input.Fact {
     // interpreting the compatibility Control+Alt mask as an app chord.
     const composed = value.compose_consumed or (mods.control and mods.alt and value.text_len != 0);
     const named = if (composed) null else namedKey(value);
-    const keypad_text = value.virtual_key >= win32_abi.VK_NUMPAD0 and value.virtual_key <= win32_abi.VK_DIVIDE;
     const alternate = if (!value.extended) key_input.pc101(value.scan_code) else null;
-    const ascii: ?u7 = if (composed or keypad_text or (mods.control and mods.alt)) null else if (value.layout) |layout|
+    const ascii: ?u7 = if (composed or named != null or (mods.control and mods.alt)) null else if (value.layout) |layout|
         key_input.normalizedAscii(layout.primary, layout.shifted, alternate)
-    else if (mods.control and !mods.alt)
+    else if (mods.control != mods.alt)
         key_input.normalizedAscii(value.unshifted, null, null)
     else
         null;
-    const identity = if (composed or keypad_text or named != null or (mods.control and mods.alt)) null else if (value.layout) |layout|
+    const identity = if (composed or named != null or (mods.control and mods.alt)) null else if (value.layout) |layout|
         if (layout.primary) |scalar| key_input.Identity.printable(scalar, layout.shifted, alternate) else null
     else if (ascii) |scalar|
         key_input.Identity.printable(scalar, null, null)
@@ -165,7 +171,7 @@ fn keyInput(app: *App, value: Key) !void {
         }
     }
     // VK_PROCESSKEY is a native IME-owned transition, without an app key identity.
-    if (value.virtual_key == win32_abi.VK_PROCESSKEY) {
+    if (value.virtual_key == win32_abi.VK_PROCESSKEY or (value.system_owned and value.pressed)) {
         app.keyboard.observeModifiers(fact.transition.mods);
         return;
     }
@@ -634,7 +640,8 @@ test "Win32 app host control chords retain the normalized key identity without f
     value.text[0] = '+';
     value.text_len = 1;
     const keypad = keyFact(value);
-    try std.testing.expect(keypad.transition.layout == null and keypad.shortcut == null);
+    try std.testing.expect(keypad.transition.layout == null and keypad.shortcut.?.named == .keypad_add);
+    try std.testing.expectEqual(@as(?VT.NamedKey, .keypad_add), keypad.transition.named);
     try std.testing.expectEqualStrings("+", keypad.text());
 }
 
