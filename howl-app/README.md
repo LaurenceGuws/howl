@@ -396,6 +396,7 @@ explicit permission to replace the clipboard contents:
 ```powershell
 .\howl-qualify-win32.exe .\howl-app.exe --keyboard
 .\howl-qualify-win32.exe .\howl-app.exe --files
+.\howl-qualify-win32.exe .\howl-app.exe --fullscreen
 .\howl-qualify-win32.exe .\howl-app.exe --clipboard-disposable
 .\howl-qualify-win32.exe .\howl-app.exe --ime --clipboard-disposable
 ```
@@ -415,6 +416,9 @@ Normal `test` runs do not inject input or replace the desktop clipboard.
 The file-drop scenario creates two disposable files, uses the system Shell
 data object and copy drag loop, verifies their exact Unicode paths in the
 console, and exercises refusal over chrome and modal fields.
+The fullscreen scenario uses F11, checks exact monitor coverage and painted
+client pixels, restores normal and maximized placement, and verifies console
+input before closing the candidate.
 The keyboard scenario exercises negotiated enhanced and basic reporting,
 legacy numeric and application keypads, modifier sides, repeat/release,
 native Alt-number and system commands, dead keys, AltGr, Russian identities
@@ -479,7 +483,8 @@ passed on the same system; its asynchronous transfer and retirement
 contract still needs qualification. Materialized file drops retain their
 on-demand native handle lifetime.
 
-Desktop actions, independent windows and Direct3D 12 presentation remain
+F11 and the fullscreen palette action use the native Wattle window placement
+owner. Independent windows and Direct3D 12 presentation remain
 capability gates. The CPU executable and font-linked host proofs use the
 existing scoped Windows COFF linker exception.
 

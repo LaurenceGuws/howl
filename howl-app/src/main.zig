@@ -900,7 +900,7 @@ pub const App = struct {
         if (try workspace.dispatchCommon(self, action)) return;
         switch (action) {
             .action => |a| switch (a) {
-                .toggle_fullscreen => if (win32) return error.WindowActionUnavailable else try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
+                .toggle_fullscreen => if (win32) try self.window.setFullscreen(!(try self.window.status()).fullscreen) else try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
                 .new_window => {
                     if (win32) return error.WindowActionUnavailable;
                     if (window_limit == 1) return desktop.newWindow(self.init.io);

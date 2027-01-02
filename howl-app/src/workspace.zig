@@ -402,7 +402,7 @@ pub fn actionEnabled(self: *Host, action: keybindings.Action) bool {
         .reset_tab_title => self.tab().title.len != 0,
         .take_size_control => !self.pane().size_control,
         .stop_resizing => self.pane().size_control,
-        .new_window, .toggle_fullscreen => @import("builtin").os.tag != .windows,
+        .new_window => @import("builtin").os.tag != .windows,
         else => true,
     };
 }
