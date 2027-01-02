@@ -862,11 +862,12 @@ pub const App = struct {
             error.InvalidClipboardText => self.setNotice("Paste requires valid UTF-8 text without NUL bytes"),
             error.InvalidDrop => self.setNotice("Drop requires valid nonempty text or local file URLs"),
             error.StaleDrag, error.StaleDrop => self.setNotice("Drop is no longer available"),
-            error.OutOfMemory, error.ReadLimit, error.ReadBudget, error.InputQueueFull, error.InputBackpressured, error.SourceBudget, error.SourceLimit => self.setNotice("Clipboard transfer is busy"),
+            error.OutOfMemory, error.ReadLimit, error.ReadBudget, error.InputQueueFull, error.InputBackpressured, error.SourceBudget, error.SourceLimit, error.ClipboardBusy => self.setNotice("Clipboard transfer is busy"),
             error.CopyLimit => self.setNotice("Selection exceeds copy capacity"),
             error.NoSelection => self.setNotice("No text selected"),
             error.StaleSelection, error.SelectionContextChanged, error.SelectionEvicted => self.setNotice("Selection is no longer available"),
-            error.TextLimit => self.setNotice("Clipboard text exceeds capacity"),
+            error.TextLimit, error.ClipboardLimit => self.setNotice("Clipboard text exceeds capacity"),
+            error.ClipboardMemory, error.ClipboardRead, error.ClipboardPublish => self.setNotice("Native clipboard transfer failed"),
             error.InvalidText => self.setNotice("Paste is not valid for this field"),
             else => self.report(failure),
         }
@@ -1122,19 +1123,34 @@ pub const App = struct {
     }
 
     fn pasteWin32(self: *App) !void {
+        if (self.overlay()) self.localFieldChange();
         const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
         if (destination.paste_event_generation != null) return error.ClipboardUnavailable;
+        if (!try @import("win32_host.zig").clipboardFocused(self.window)) return error.NoClipboardDestination;
         const storage = try allocator.alloc(u8, selection_clipboard.paste_limit);
-        defer allocator.free(storage);
-        const bytes = try @import("wattle_platform").read(try self.window.windowHandle(), storage, storage.len);
+        defer {
+            std.crypto.secureZero(u8, storage);
+            allocator.free(storage);
+        }
+        // UTF-16 can occupy twice the UTF-8 payload plus its terminator and
+        // the movable Windows allocation can have padding.
+        const utf16_limit = std.mem.alignForward(usize, 2 * (selection_clipboard.paste_limit + 1), 4096);
+        const bytes = try @import("wattle_platform").read(try self.window.windowHandle(), storage, utf16_limit);
+        // Delayed rendering can deliver native window facts during the read.
+        if (try self.window.inputPending() or !try @import("win32_host.zig").clipboardFocused(self.window) or
+            (try self.window.status()).close_requested or !std.meta.eql(self.clipboardDestination(), @as(?selection_clipboard.Destination, destination))) return error.NoClipboardDestination;
         if (destination.field) try self.fieldKey(null, null, .{}, bytes) else try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes } });
         self.invalidate();
     }
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
         if (win32) {
-            if (!self.focused) return error.NoClipboardDestination;
-            return @import("wattle_platform").publish(try self.window.windowHandle(), bytes, @import("selection.zig").copy_limit);
+            if (!self.focused or !try @import("win32_host.zig").clipboardFocused(self.window)) return error.NoClipboardDestination;
+            const limit = @import("selection.zig").copy_limit;
+            if (bytes.len > limit) return error.CopyLimit;
+            try @import("wattle_platform").publish(try self.window.windowHandle(), bytes, 2 * (limit + 1));
+            if (try self.window.inputPending() or !try @import("win32_host.zig").clipboardFocused(self.window) or (try self.window.status()).close_requested) return error.NoClipboardDestination;
+            return;
         }
         const clipboard = if (self.wayland.clipboard) |*value| value else return error.ClipboardUnavailable;
         self.clipboardSuperseded(.clipboard);
@@ -1237,7 +1253,10 @@ pub const App = struct {
         switch (result) {
             .copy, .cut => {
                 const selected = (try edit.editor.selected(buffer[0..len.*])) orelse return .ignored;
-                try self.copyClipboard(buffer[selected.start..selected.end]);
+                self.copyClipboard(buffer[selected.start..selected.end]) catch |failure| {
+                    self.reportClipboardTransfer(failure);
+                    return .ignored;
+                };
                 if (result == .cut) {
                     try edit.erase(buffer, len, false);
                     return .changed;

@@ -7,6 +7,7 @@ const shared = @import("main.zig");
 const App = shared.App;
 const Gestures = shared.Gestures;
 const W = api;
+
 const config = @import("config.zig");
 const cli = @import("cli.zig");
 const fonts_module = @import("fonts.zig");
@@ -21,6 +22,15 @@ const ms = std.time.ns_per_ms;
 const Key = @FieldType(api.InputEvent, "key");
 const Modifiers = @FieldType(Key, "modifiers");
 const repeat_limit = 256;
+
+/// Clipboard consent requires the OS foreground window as well as thread focus.
+/// Thread focus can remain stale during a synchronous clipboard provider call.
+pub fn clipboardFocused(surface: *W.Surface) !bool {
+    // zig-audit: acknowledge ptr_cast
+    // reason: The SDK and native Window module represent the same borrowed HWND.
+    const hwnd: win32_abi.HWND = @ptrCast(try surface.windowHandle());
+    return win32_abi.GetForegroundWindow() == hwnd and win32_abi.GetFocus() == hwnd;
+}
 
 fn modifiers(value: Modifiers) key_input.ModifierState {
     return .{
