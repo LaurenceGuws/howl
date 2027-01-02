@@ -107,6 +107,39 @@ pub fn quoteFile(path: []const u8, output: []u8) DropError![]const u8 {
     output[offset + 1] = ' ';
     return output[0 .. offset + 2];
 }
+/// Quote a complete list of local drive-qualified Windows paths for paste.
+/// Double quotes retain spaces; trailing backslashes are escaped for Win32 argv.
+pub fn quoteWindowsFiles(paths: []const u8, output: []u8) DropError![]const u8 {
+    if (paths.len == 0 or paths[paths.len - 1] != 0) return error.InvalidDrop;
+    var names = std.mem.splitScalar(u8, paths[0 .. paths.len - 1], 0);
+    var used: usize = 0;
+    while (names.next()) |path| {
+        if (path.len > file_limit) return error.DropLimit;
+        if (path.len < 3 or !std.ascii.isAlphabetic(path[0]) or path[1] != ':' or path[2] != '\\' or !std.unicode.utf8ValidateSlice(path)) return error.InvalidDrop;
+        for (path) |byte| if (byte < 0x20 or byte == 0x7f or byte == '"') return error.InvalidDrop;
+        const trailing = path.len - std.mem.trimEnd(u8, path, "\\").len;
+        const needed = path.len + trailing + 3;
+        if (needed > output.len - used) return error.DropLimit;
+        output[used] = '"';
+        @memcpy(output[used + 1 ..][0..path.len], path);
+        @memset(output[used + 1 + path.len ..][0..trailing], '\\');
+        output[used + needed - 2] = '"';
+        output[used + needed - 1] = ' ';
+        used += needed;
+    }
+    return output[0..used];
+}
+
+test "Windows file drops preserve complete Unicode paths and reject nonlocal or malformed lists" {
+    var output: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("\"C:\\one file.txt\" \"D:\\日本🦉.png\" ", try quoteWindowsFiles("C:\\one file.txt\x00D:\\日本🦉.png\x00", &output));
+    try std.testing.expectEqualStrings("\"C:" ++ "\\\\" ++ "\" ", try quoteWindowsFiles("C:" ++ "\\" ++ "\x00", &output));
+    for ([_][]const u8{ "", "C:\\file", "relative\x00", "C:relative\x00", "\\\\server\\share\x00", "C:\\line\nfile\x00", "C:\\bad\"quote\x00", "C:\\\xff\x00", "C:\\ok\x00\x00" }) |bad| {
+        try std.testing.expectError(error.InvalidDrop, quoteWindowsFiles(bad, &output));
+    }
+    try std.testing.expectError(error.DropLimit, quoteWindowsFiles("C:\\ok\x00D:\\next\x00", output[0..9]));
+}
+
 /// Validates exact text paste without changing bytes or executing a shell.
 pub fn dropText(text: []const u8) DropError![]const u8 {
     if (text.len > text_limit) return error.DropLimit;

@@ -956,14 +956,17 @@ pub const App = struct {
     };
 
     fn dropPane(self: *App, x_256: i32, y_256: i32) ?*Pane {
-        if (!self.workspace.running or self.windowClosed() or self.workspace.tab_count == 0 or
-            self.overlay() or clipboard_ui.prompt(self) != null or self.capture != null or
-            self.selecting != null or self.scrolling != null or self.drag != .none or self.window_grab) return null;
         const logical = self.window.logical orelse return null;
         if (self.width != @as(f32, @floatFromInt(logical.width)) or self.height != @as(f32, @floatFromInt(logical.height)) or
             self.scale != @as(f32, @floatFromInt(self.window.scale)) / 120) return null;
-        const x = @as(f32, @floatFromInt(x_256)) / 256;
-        const y = @as(f32, @floatFromInt(y_256)) / 256;
+        return self.dropPaneAt(@as(f32, @floatFromInt(x_256)) / 256, @as(f32, @floatFromInt(y_256)) / 256);
+    }
+
+    /// Resolve a complete drop to the existing checked terminal pane hit.
+    pub fn dropPaneAt(self: *App, x: f32, y: f32) ?*Pane {
+        if (!self.workspace.running or self.windowClosed() or self.workspace.tab_count == 0 or
+            self.overlay() or clipboard_ui.prompt(self) != null or self.capture != null or
+            self.selecting != null or self.scrolling != null or self.drag != .none or self.window_grab) return null;
         const slot = Gestures.pointerPane(self, x, y) orelse return null;
         const p = self.tab().panes[slot] orelse return null;
         const owner = p.owner orelse return null;

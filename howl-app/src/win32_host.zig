@@ -373,6 +373,31 @@ fn reconcileIme(app: *App, input_drained: bool) !void {
     }
 }
 
+fn fileDrop(app: *App, marker: W.FileDropMarker) !void {
+    const paths = try allocator.alloc(u8, @import("clipboard.zig").paste_limit);
+    defer allocator.free(paths);
+    const received = app.window.takeFileDrop(marker, paths) catch |failure| return switch (failure) {
+        error.InvalidFileDrop => error.InvalidDrop,
+        error.FileDropLimit => error.DropLimit,
+        error.StaleFileDrop => error.StaleDrop,
+        else => failure,
+    };
+    const status = try app.window.status();
+    const extent = status.extent orelse return error.StaleDrop;
+    if (status.close_requested or !std.meta.eql(extent, received.extent) or status.dpi != received.dpi) return error.StaleDrop;
+    const density = @as(f32, @floatFromInt(status.dpi)) / 96;
+    if (app.scale != density or app.width != @as(f32, @floatFromInt(extent.width)) / density or
+        app.height != @as(f32, @floatFromInt(extent.height)) / density) return error.StaleDrop;
+    const x = @as(f32, @floatFromInt(received.files.x)) / density;
+    const y = @as(f32, @floatFromInt(received.files.y)) / density;
+    const p = app.dropPaneAt(x, y) orelse return error.StaleDrop;
+    const quoted = try allocator.alloc(u8, @import("clipboard.zig").paste_limit);
+    defer allocator.free(quoted);
+    const bytes = try @import("desktop.zig").quoteWindowsFiles(received.files.paths, quoted);
+    app.cancelClipboardRead();
+    try p.submit(.{ .input = .{ .paste = bytes } });
+}
+
 fn input(app: *App, text: *TextBatch) !bool {
     for (0..api.input_capacity) |_| {
         const event = app.window.nextInput() catch |failure| {
@@ -401,6 +426,7 @@ fn input(app: *App, text: *TextBatch) !bool {
             .text => if (app.focused and event.text.source == .ime) app.report(error.ImeField),
             .focus => |focused| try focus(app, focused),
             .layout_changed => try layoutChanged(app),
+            .file_drop => |marker| fileDrop(app, marker) catch |failure| app.reportClipboardTransfer(failure),
             else => if (app.focused) switch (event) {
                 .key => |value| keyInput(app, value) catch |failure| app.report(failure),
                 .pointer_button => |event_button| pointerButton(app, event_button) catch |failure| app.report(failure),
@@ -413,7 +439,7 @@ fn input(app: *App, text: *TextBatch) !bool {
                     }
                 },
                 .wheel => |scroll| wheelInput(app, scroll) catch |failure| app.report(failure),
-                .focus, .layout_changed, .text, .system_character, .ime => {},
+                .focus, .layout_changed, .text, .system_character, .ime, .file_drop => {},
             },
         }
         app.invalidate();
@@ -446,6 +472,7 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
     defer display.destroy() catch |failure| std.debug.panic("display retirement: {t}", .{failure});
     const surface = try W.Surface.create(display, .{ .width = 1000, .height = 650 }, "Howl");
     defer surface.destroy() catch |failure| std.debug.panic("surface retirement: {t}", .{failure});
+    try surface.acceptFileDrops();
     const renderer = try shared.openCpuRenderer();
     defer renderer.deinit();
     const initial = try surface.status();

@@ -3,6 +3,7 @@ const std = @import("std");
 const abi = @import("win32-abi");
 const desktop = @import("desktop.zig");
 const clipboard = @import("clipboard.zig");
+const files = @import("file_drop.zig");
 const keyboard = @import("keyboard.zig");
 const ime = @import("ime.zig");
 const transport = @import("clipboard_transport.zig");
@@ -16,13 +17,13 @@ pub fn main(init: std.process.Init) !void {
         return witness.run(init, std.meta.stringToEnum(witness.Mode, args[2]) orelse return error.QualificationArguments);
     }
     const ime_requested = args.len == 4 and std.mem.eql(u8, args[2], "--ime") and std.mem.eql(u8, args[3], "--clipboard-disposable");
-    if (!ime_requested and (args.len != 3 or (!std.mem.eql(u8, args[2], "--clipboard-disposable") and !std.mem.eql(u8, args[2], "--keyboard")))) {
-        std.debug.print("Usage: howl-qualify-win32 <howl-app.exe> --keyboard | --clipboard-disposable | --ime --clipboard-disposable\nRequires a dedicated interactive desktop. Clipboard and IME tests require permission to replace clipboard contents.\n", .{});
+    if (!ime_requested and (args.len != 3 or (!std.mem.eql(u8, args[2], "--clipboard-disposable") and !std.mem.eql(u8, args[2], "--keyboard") and !std.mem.eql(u8, args[2], "--files")))) {
+        std.debug.print("Usage: howl-qualify-win32 <howl-app.exe> --keyboard | --files | --clipboard-disposable | --ime --clipboard-disposable\nRequires a dedicated interactive desktop. Clipboard and IME tests require permission to replace clipboard contents.\n", .{});
         return error.QualificationArguments;
     }
     if (abi.GetForegroundWindow() == null) return error.InteractiveDesktopRequired;
     const previous_dpi = abi.SetThreadDpiAwarenessContext(abi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) orelse return error.DpiAwareness;
     defer desktop.require(abi.SetThreadDpiAwarenessContext(previous_dpi) != null);
     const session = try desktop.Session.open(init, args[1]);
-    if (ime_requested) try ime.run(session) else if (std.mem.eql(u8, args[2], "--keyboard")) try keyboard.run(session) else try clipboard.run(session);
+    if (ime_requested) try ime.run(session) else if (std.mem.eql(u8, args[2], "--keyboard")) try keyboard.run(session) else if (std.mem.eql(u8, args[2], "--files")) try files.run(session) else try clipboard.run(session);
 }

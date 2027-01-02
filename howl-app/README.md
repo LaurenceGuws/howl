@@ -395,6 +395,7 @@ explicit permission to replace the clipboard contents:
 
 ```powershell
 .\howl-qualify-win32.exe .\howl-app.exe --keyboard
+.\howl-qualify-win32.exe .\howl-app.exe --files
 .\howl-qualify-win32.exe .\howl-app.exe --clipboard-disposable
 .\howl-qualify-win32.exe .\howl-app.exe --ime --clipboard-disposable
 ```
@@ -411,6 +412,9 @@ and verifies that child clipboard requests preserve the native clipboard.
 Independent Unicode markers establish input progress after refusals. The controller
 retires its job, the test clipboard occurrence and the temporary directory.
 Normal `test` runs do not inject input or replace the desktop clipboard.
+The file-drop scenario creates two disposable files, uses the system Shell
+data object and copy drag loop, verifies their exact Unicode paths in the
+console, and exercises refusal over chrome and modal fields.
 The keyboard scenario exercises negotiated enhanced and basic reporting,
 legacy numeric and application keypads, modifier sides, repeat/release,
 native Alt-number and system commands, dead keys, AltGr, Russian identities
@@ -454,9 +458,18 @@ The exact console proof detects changes to that transport contract.
 A host without a selected clipboard broker consumes OSC 52 writes before
 allocating a host payload, and refuses MIME clipboard packets using the
 existing caller policy. An authorized one-way OSC 52 publication needs
-its own selected native input authority. The next Windows capability cuts
-are drag/drop, desktop actions, independent windows and Direct3D 12 presentation. The CPU executable and
-font-linked host proofs use the existing scoped Windows COFF linker exception.
+its own selected native input authority.
+
+Native Shell file drops now route complete, materialized local drive paths
+through the existing checked pane hit and canonical paste. Client extent and
+DPI must match the presented geometry. The paste uses double-quoted Windows
+path references with trailing argument separators. No file is opened,
+created or executed by the application. ANSI, nonclient, malformed or
+oversized lists, UNC paths and drops over unavailable panes or modal
+fields are refused. OLE text and virtual file contents remain capability
+gates, followed by desktop actions, independent windows and Direct3D 12
+presentation. The CPU executable and font-linked host proofs use the
+existing scoped Windows COFF linker exception.
 
 ## Rendering
 
