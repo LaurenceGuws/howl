@@ -79,29 +79,32 @@ pub fn clear(hwnd: abi.HWND, app: abi.HWND) !void {
 const delayed_class = std.unicode.utf8ToUtf16LeStringLiteral("Howl.Qualification.Delayed");
 threadlocal var rendering: ?*Delayed = null;
 
-/// A deliberate delayed-render provider on a separate message thread. Its
-/// finite release gate lets the controller change foreground during the read.
+/// A clipboard provider with a finite gate on a native owner callback.
+pub const Delay = enum { render, destroy };
+
+/// Own the provider thread and all finite native readiness gates.
 pub const Delayed = struct {
+    mode: Delay,
     hwnd: abi.HWND = null,
     ready: abi.HANDLE,
     requested: abi.HANDLE,
     release: abi.HANDLE,
-    rendered: abi.HANDLE,
+    completed: abi.HANDLE,
     thread: ?std.Thread = null,
     failed: std.atomic.Value(bool) = .init(false),
     abandoned: std.atomic.Value(bool) = .init(false),
 
     /// Allocate finite gates and start the provider's private message thread.
-    pub fn start(self: *Delayed) !void {
+    pub fn start(self: *Delayed, mode: Delay) !void {
         const ready = try event();
         errdefer require(abi.CloseHandle(ready) != 0);
         const requested = try event();
         errdefer require(abi.CloseHandle(requested) != 0);
         const release = try event();
         errdefer require(abi.CloseHandle(release) != 0);
-        const rendered = try event();
-        errdefer require(abi.CloseHandle(rendered) != 0);
-        self.* = .{ .ready = ready, .requested = requested, .release = release, .rendered = rendered };
+        const completed = try event();
+        errdefer require(abi.CloseHandle(completed) != 0);
+        self.* = .{ .mode = mode, .ready = ready, .requested = requested, .release = release, .completed = completed };
         self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
     }
 
@@ -113,7 +116,7 @@ pub const Delayed = struct {
     /// Release a pending render, retire the thread and close every event.
     pub fn stop(self: *Delayed) !void {
         self.retireThread();
-        for ([_]abi.HANDLE{ self.rendered, self.release, self.requested, self.ready }) |handle| require(abi.CloseHandle(handle) != 0);
+        for ([_]abi.HANDLE{ self.completed, self.release, self.requested, self.ready }) |handle| require(abi.CloseHandle(handle) != 0);
         if (self.failed.load(.acquire)) return error.DelayedClipboardFailure;
     }
 
@@ -164,11 +167,20 @@ pub const Delayed = struct {
                 require(abi.GlobalFree(excluded) == null);
                 return error.ClipboardPublish;
             }
-            abi.SetLastError(0);
-            // zig-audit: acknowledge discard
-            // reason: A null handle is the deliberate delayed-render declaration; the format inventory proves admission.
-            _ = abi.SetClipboardData(abi.CF_UNICODETEXT, null);
-            if (abi.GetLastError() != 0) return error.ClipboardPublish;
+            if (self.mode == .render) {
+                abi.SetLastError(0);
+                // zig-audit: acknowledge discard
+                // reason: A null handle declares delayed rendering; format inventory proves admission.
+                _ = abi.SetClipboardData(abi.CF_UNICODETEXT, null);
+                if (abi.GetLastError() != 0) return error.ClipboardPublish;
+            } else {
+                const value = std.unicode.utf8ToUtf16LeStringLiteral("publication-provider");
+                const memory = try block(value[0 .. value.len + 1]);
+                if (abi.SetClipboardData(abi.CF_UNICODETEXT, memory) == null) {
+                    require(abi.GlobalFree(memory) == null);
+                    return error.ClipboardPublish;
+                }
+            }
         }
         if (abi.IsClipboardFormatAvailable(abi.CF_UNICODETEXT) == 0) return error.ClipboardPublish;
         self.hwnd = hwnd;
@@ -190,12 +202,20 @@ pub const Delayed = struct {
         const self = rendering orelse return abi.DefWindowProcW(hwnd, message, wp, lp);
         switch (message) {
             abi.WM_RENDERFORMAT => {
-                if (wp != abi.CF_UNICODETEXT) return 0;
+                if (self.mode != .render or wp != abi.CF_UNICODETEXT) return 0;
                 self.renderText() catch |failure| {
                     std.log.err("delayed render: {t}", .{failure});
                     self.failed.store(true, .release);
                 };
-                require(abi.SetEvent(self.rendered) != 0);
+                require(abi.SetEvent(self.completed) != 0);
+                return 0;
+            },
+            abi.WM_DESTROYCLIPBOARD => {
+                if (self.mode != .destroy) return 0;
+                self.awaitRelease() catch {
+                    self.failed.store(true, .release);
+                };
+                require(abi.SetEvent(self.completed) != 0);
                 return 0;
             },
             abi.WM_CLOSE => {
@@ -206,9 +226,13 @@ pub const Delayed = struct {
         }
     }
 
-    fn renderText(self: *Delayed) !void {
+    fn awaitRelease(self: *Delayed) !void {
         require(abi.SetEvent(self.requested) != 0);
         if (abi.WaitForSingleObject(self.release, 6000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardDeadline;
+    }
+
+    fn renderText(self: *Delayed) !void {
+        try self.awaitRelease();
         const text = std.unicode.utf8ToUtf16LeStringLiteral("delayed-payload");
         const memory = try block(text[0 .. text.len + 1]);
         errdefer require(abi.GlobalFree(memory) == null);

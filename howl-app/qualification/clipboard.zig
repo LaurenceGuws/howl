@@ -78,14 +78,8 @@ pub fn run(session: desktop.Session) !void {
     try delayedPaste(&candidate, peer, &expected, .focus_loss);
     try delayedPaste(&candidate, peer, &expected, .input);
     try delayedPaste(&candidate, peer, &expected, .timeout);
-    try qualifyField(io, dir, peer, hwnd, &expected);
-    try clipboard.publish(peer, "terminal-copy-sentinel");
-    try desktop.click(io, hwnd, 25, 59, 2);
-    try chord(hwnd, &.{ abi.VK_CONTROL, abi.VK_SHIFT, 'C' });
-    try clipboard.waitOwner(io, hwnd);
-    try clipboard.expectText(peer, selection);
-    try barrier(io, dir, hwnd, &expected);
-    std.debug.print("PASS terminal selection copy\n", .{});
+    try qualifyField(&candidate, peer, &expected);
+    try delayedCopy(&candidate, peer, &expected);
 
     try clipboard.clear(peer, hwnd);
     try delayedPaste(&candidate, peer, &expected, .close);
@@ -122,35 +116,41 @@ fn waitProcesses(io: Io, candidate: *const desktop.Candidate, count: u32) !void 
     return error.ClipboardProcessRetirement;
 }
 
-fn delayedPaste(candidate: *const desktop.Candidate, peer: abi.HWND, expected: *std.ArrayList(u16), scenario: DelayedCase) !void {
+fn awaitBlocked(candidate: *const desktop.Candidate, delayed: *clipboard.Delayed, baseline: u32, keys: []const u16) !void {
     const io = candidate.session.init.io;
-    const dir = candidate.dir;
     const hwnd = candidate.hwnd;
-    const baseline = try candidate.activeProcesses();
-    var delayed: clipboard.Delayed = undefined;
-    try delayed.start();
-    defer delayed.stop() catch |failure| {
-        std.debug.panic("delayed provider retirement: {t}", .{failure});
-    };
     const start_until = abi.GetTickCount64() + 5000;
     while (abi.WaitForSingleObject(delayed.ready, 0) == abi.WAIT_TIMEOUT and abi.GetTickCount64() < start_until) try pause(io, clipboard_poll_ms);
     if (!delayed.admitted()) return error.DelayedClipboardStart;
-    try chord(hwnd, &.{ abi.VK_CONTROL, abi.VK_SHIFT, 'V' });
+    try chord(hwnd, keys);
     const until = abi.GetTickCount64() + 3000;
     while (abi.WaitForSingleObject(delayed.requested, 0) == abi.WAIT_TIMEOUT and abi.GetTickCount64() < until) try pause(io, clipboard_poll_ms);
     if (abi.WaitForSingleObject(delayed.requested, 0) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRequestDeadline;
     if (abi.GetOpenClipboardWindow() != hwnd) {
-        std.log.err("delayed reader HWND did not match the candidate", .{});
-        return error.DelayedClipboardReader;
+        std.log.err("delayed transfer HWND did not match the candidate", .{});
+        return error.DelayedClipboardOwner;
     }
     const active = try candidate.activeProcesses();
     if (active != baseline + 1) {
         std.log.err("clipboard helper process count: baseline {d}, observed {d}", .{ baseline, active });
         return error.DelayedClipboardProcess;
     }
+}
+
+fn delayedPaste(candidate: *const desktop.Candidate, peer: abi.HWND, expected: *std.ArrayList(u16), scenario: DelayedCase) !void {
+    const io = candidate.session.init.io;
+    const dir = candidate.dir;
+    const hwnd = candidate.hwnd;
+    const baseline = try candidate.activeProcesses();
+    var delayed: clipboard.Delayed = undefined;
+    try delayed.start(.render);
+    defer delayed.stop() catch |failure| {
+        std.debug.panic("delayed provider retirement: {t}", .{failure});
+    };
+    try awaitBlocked(candidate, &delayed, baseline, &.{ abi.VK_CONTROL, abi.VK_SHIFT, 'V' });
     if (scenario == .complete) {
         desktop.require(abi.SetEvent(delayed.release) != 0);
-        if (abi.WaitForSingleObject(delayed.rendered, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
+        if (abi.WaitForSingleObject(delayed.completed, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
         expected.appendSliceAssumeCapacity(paste_start);
         expected.appendSliceAssumeCapacity(std.unicode.utf8ToUtf16LeStringLiteral("delayed-payload"));
         expected.appendSliceAssumeCapacity(paste_end);
@@ -164,9 +164,9 @@ fn delayedPaste(candidate: *const desktop.Candidate, peer: abi.HWND, expected: *
         try candidate.requestClose();
         if (abi.WaitForSingleObject(candidate.process, 2000) != abi.WAIT_OBJECT_0) return error.QualificationCloseDeadline;
         try waitProcesses(io, candidate, 0);
-        if (abi.WaitForSingleObject(delayed.rendered, 0) != abi.WAIT_TIMEOUT) return error.DelayedClipboardPrematureRender;
+        if (abi.WaitForSingleObject(delayed.completed, 0) != abi.WAIT_TIMEOUT) return error.DelayedClipboardPrematureRender;
         desktop.require(abi.SetEvent(delayed.release) != 0);
-        if (abi.WaitForSingleObject(delayed.rendered, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
+        if (abi.WaitForSingleObject(delayed.completed, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
         const cleanup_until = abi.GetTickCount64() + 1000;
         while (abi.GetOpenClipboardWindow() != null and abi.GetTickCount64() < cleanup_until) try pause(io, clipboard_poll_ms);
         try clipboard.clear(peer, delayed.hwnd);
@@ -193,47 +193,120 @@ fn delayedPaste(candidate: *const desktop.Candidate, peer: abi.HWND, expected: *
         _ = abi.ShowWindow(peer, abi.SW_HIDE);
     }
     if (scenario == .timeout) try barrier(io, dir, hwnd, expected);
-    if (abi.WaitForSingleObject(delayed.rendered, 0) != abi.WAIT_TIMEOUT) return error.DelayedClipboardPrematureRender;
+    if (abi.WaitForSingleObject(delayed.completed, 0) != abi.WAIT_TIMEOUT) return error.DelayedClipboardPrematureRender;
     desktop.require(abi.SetEvent(delayed.release) != 0);
-    if (abi.WaitForSingleObject(delayed.rendered, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
+    if (abi.WaitForSingleObject(delayed.completed, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
     try barrier(io, dir, hwnd, expected);
     std.debug.print("PASS delayed clipboard {t} retires the helper before provider rendering\n", .{scenario});
 }
 
-fn qualifyField(io: Io, dir: Io.Dir, peer: abi.HWND, hwnd: abi.HWND, expected: *std.ArrayList(u16)) !void {
+fn confirmPublication(candidate: *const desktop.Candidate, peer: abi.HWND, value: []const u16, baseline: u32) !void {
+    const io = candidate.session.init.io;
+    try clipboard.waitOwner(io, candidate.hwnd);
+    try clipboard.expectText(peer, value);
+    try waitProcesses(io, candidate, baseline);
+    // Allow the native loop to consume the signalled transfer before next input.
+    try pause(io, 100);
+}
+
+fn copyField(candidate: *const desktop.Candidate, peer: abi.HWND, baseline: u32) !void {
+    try clipboard.publish(peer, "field-copy-sentinel");
+    try chord(candidate.hwnd, &.{ abi.VK_CONTROL, 'A' });
+    try chord(candidate.hwnd, &.{ abi.VK_CONTROL, 'C' });
+    try confirmPublication(candidate, peer, title, baseline);
+}
+
+fn expectEmptyField(candidate: *const desktop.Candidate, peer: abi.HWND) !void {
+    try clipboard.publish(peer, "empty-field-sentinel");
+    try chord(candidate.hwnd, &.{ abi.VK_CONTROL, 'A' });
+    try chord(candidate.hwnd, &.{ abi.VK_CONTROL, 'C' });
+    try pause(candidate.session.init.io, 1200);
+    if (abi.GetClipboardOwner() != peer) return error.FieldCutNotCommitted;
+    try clipboard.expectText(peer, std.unicode.utf8ToUtf16LeStringLiteral("empty-field-sentinel"));
+}
+
+fn qualifyField(candidate: *const desktop.Candidate, peer: abi.HWND, expected: *std.ArrayList(u16)) !void {
+    const io = candidate.session.init.io;
+    const hwnd = candidate.hwnd;
+    const baseline = try candidate.activeProcesses();
     try desktop.click(io, hwnd, 30, 19, 2);
     try chord(hwnd, &.{ abi.VK_CONTROL, 'A' });
     try clipboard.publish(peer, witness.title);
     try chord(hwnd, &.{ abi.VK_CONTROL, 'V' });
     try pause(io, 500);
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'A' });
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'C' });
-    try clipboard.waitOwner(io, hwnd);
-    try clipboard.expectText(peer, title);
+    try copyField(candidate, peer, baseline);
 
     try clipboard.publish(peer, "busy-cut");
     if (abi.OpenClipboard(peer) == 0) return error.ClipboardBusy;
     {
         defer desktop.require(abi.CloseClipboard() != 0);
         try chord(hwnd, &.{ abi.VK_CONTROL, 'X' });
-        try pause(io, 250);
+        try pause(io, 1200);
     }
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'A' });
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'C' });
-    try clipboard.waitOwner(io, hwnd);
-    try clipboard.expectText(peer, title);
-    try clipboard.publish(peer, "cut-sentinel");
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'X' });
-    try clipboard.waitOwner(io, hwnd);
-    try clipboard.expectText(peer, title);
+    try copyField(candidate, peer, baseline);
+    try delayedCut(candidate, peer, baseline, .input);
+    try delayedCut(candidate, peer, baseline, .focus_loss);
+    try delayedCut(candidate, peer, baseline, .timeout);
+    try delayedCut(candidate, peer, baseline, .complete);
+    try expectEmptyField(candidate, peer);
     try clipboard.publish(peer, witness.title);
     try chord(hwnd, &.{ abi.VK_CONTROL, 'V' });
     try pause(io, 500);
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'A' });
-    try chord(hwnd, &.{ abi.VK_CONTROL, 'C' });
-    try clipboard.waitOwner(io, hwnd);
-    try clipboard.expectText(peer, title);
+    try copyField(candidate, peer, baseline);
     try chord(hwnd, &.{abi.VK_RETURN});
-    try barrier(io, dir, hwnd, expected);
+    try barrier(io, candidate.dir, hwnd, expected);
     std.debug.print("PASS field copy, paste, cut, busy cut and terminal isolation\n", .{});
+}
+
+fn delayedCut(candidate: *const desktop.Candidate, peer: abi.HWND, baseline: u32, scenario: DelayedCase) !void {
+    const io = candidate.session.init.io;
+    const hwnd = candidate.hwnd;
+    var delayed: clipboard.Delayed = undefined;
+    try delayed.start(.destroy);
+    defer delayed.stop() catch |failure| std.debug.panic("delayed provider retirement: {t}", .{failure});
+    try awaitBlocked(candidate, &delayed, baseline, &.{ abi.VK_CONTROL, 'X' });
+    switch (scenario) {
+        .complete => {},
+        .input => try chord(hwnd, &.{ abi.VK_CONTROL, 'A' }),
+        .focus_loss => {
+            // zig-audit: acknowledge discard
+            // reason: focus independently verifies foreground ownership.
+            _ = abi.ShowWindow(peer, abi.SW_SHOW);
+            try focus(io, peer);
+        },
+        .timeout => try waitProcesses(io, candidate, baseline),
+        .close => return error.DelayedClipboardProcess,
+    }
+    if (abi.WaitForSingleObject(delayed.completed, 0) != abi.WAIT_TIMEOUT) return error.DelayedClipboardPrematureRender;
+    // Present subsequent input and focus facts while publication remains blocked.
+    if (scenario == .input or scenario == .focus_loss) try pause(io, 100);
+    desktop.require(abi.SetEvent(delayed.release) != 0);
+    if (abi.WaitForSingleObject(delayed.completed, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
+    if (scenario != .timeout) try confirmPublication(candidate, peer, title, baseline);
+    if (scenario == .focus_loss) {
+        try focus(io, hwnd);
+        // zig-audit: acknowledge discard
+        // reason: The peer is hidden and subsequently destroyed by its unique owner.
+        _ = abi.ShowWindow(peer, abi.SW_HIDE);
+    }
+    if (scenario != .complete) try copyField(candidate, peer, baseline);
+    std.debug.print("PASS delayed publication {t} and checked cut\n", .{scenario});
+}
+
+fn delayedCopy(candidate: *const desktop.Candidate, peer: abi.HWND, expected: *std.ArrayList(u16)) !void {
+    const io = candidate.session.init.io;
+    const hwnd = candidate.hwnd;
+    const baseline = try candidate.activeProcesses();
+    try desktop.click(io, hwnd, 25, 59, 2);
+    var delayed: clipboard.Delayed = undefined;
+    try delayed.start(.destroy);
+    defer delayed.stop() catch |failure| std.debug.panic("delayed provider retirement: {t}", .{failure});
+    try awaitBlocked(candidate, &delayed, baseline, &.{ abi.VK_CONTROL, abi.VK_SHIFT, 'C' });
+    try barrier(io, candidate.dir, hwnd, expected);
+    if (abi.WaitForSingleObject(delayed.completed, 0) != abi.WAIT_TIMEOUT) return error.DelayedClipboardPrematureRender;
+    if (try candidate.activeProcesses() != baseline + 1) return error.DelayedClipboardProcess;
+    desktop.require(abi.SetEvent(delayed.release) != 0);
+    if (abi.WaitForSingleObject(delayed.completed, 3000) != abi.WAIT_OBJECT_0) return error.DelayedClipboardRender;
+    try confirmPublication(candidate, peer, selection, baseline);
+    std.debug.print("PASS terminal selection copy with input progress before owner release\n", .{});
 }

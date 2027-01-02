@@ -344,6 +344,16 @@ pub const App = struct {
     const Win32State = struct {
         const ImeAnchor = struct { epoch: u64, worker: ?u64, caret: api.ImeCaret };
         const ImeField = struct { field: api.ImeField, anchor: ImeAnchor };
+        const CutTarget = struct {
+            destination: selection_clipboard.Destination,
+            range: @import("wattle_ui_editor").Range,
+        };
+        const ClipboardEffect = union(enum) { paste: selection_clipboard.Destination, publish: ?CutTarget };
+        const PendingTransfer = struct {
+            transfer: @import("wattle_platform").transfer.Transfer,
+            effect: ?ClipboardEffect,
+            deadline: u64,
+        };
         painted_ime: ?ImeAnchor = null,
         ime_field: ?ImeField = null,
         ime_refused_epoch: ?u64 = null,
@@ -352,11 +362,7 @@ pub const App = struct {
         drawable: bool = true,
         pointer_buttons: u8 = 0,
         modifier_holds: @import("win32_host.zig").ModifierHolds = .{},
-        clipboard_read: ?struct {
-            transfer: @import("wattle_platform").transfer.Read,
-            destination: ?selection_clipboard.Destination,
-            deadline: u64,
-        } = null,
+        clipboard_transfer: ?PendingTransfer = null,
     };
     wayland: if (win32) void else WaylandState = if (win32) {} else .{},
     win32_state: if (win32) Win32State else void = if (win32) .{} else {},
@@ -1032,15 +1038,20 @@ pub const App = struct {
         self.wayland.drop_choice = .{ .id = hover.id, .target = destination_target, .format = format };
     }
 
-    /// Retire the exact pending read on input or logical destination change.
+    /// Retire the pending read or deferred cut authority on destination change.
     pub fn cancelClipboardRead(self: *App) void {
         if (win32) {
-            if (self.win32_state.clipboard_read) |*pending| {
-                pending.destination = null;
-                pending.transfer.cancel() catch |failure| self.reportClipboardTransfer(failure);
-                if (pending.transfer.ready() catch false) {
+            if (self.win32_state.clipboard_transfer) |*pending| {
+                if (pending.effect) |*effect| switch (effect.*) {
+                    .paste => {
+                        pending.effect = null;
+                        pending.transfer.cancel() catch |failure| self.reportClipboardTransfer(failure);
+                    },
+                    .publish => |*cut| cut.* = null,
+                };
+                if (pending.effect == null and (pending.transfer.ready() catch false)) {
                     pending.transfer.deinit();
-                    self.win32_state.clipboard_read = null;
+                    self.win32_state.clipboard_transfer = null;
                 }
             }
             return;
@@ -1142,44 +1153,73 @@ pub const App = struct {
         if (self.overlay()) self.localFieldChange();
         const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
         if (destination.paste_event_generation != null) return error.ClipboardUnavailable;
-        if (!try @import("win32_host.zig").clipboardFocused(self.window)) return error.NoClipboardDestination;
-        if (self.win32_state.clipboard_read != null) return error.ClipboardBusy;
-        const expires = self.clipboardNow() +| std.time.ns_per_s;
-        const transfer = try @import("wattle_platform").transfer.Read.start(allocator, self.init.io, try self.window.windowHandle(), selection_clipboard.paste_limit);
-        self.win32_state.clipboard_read = .{ .transfer = transfer, .destination = destination, .deadline = expires };
+        try self.startWin32Transfer(.{ .read = selection_clipboard.paste_limit }, .{ .paste = destination });
     }
 
-    /// Service the isolated read after ordered native input has been drained.
-    pub fn clipboardWin32Turn(self: *App, input_drained: bool) !void {
-        const pending = if (self.win32_state.clipboard_read) |*value| value else return;
-        if (pending.destination != null and self.clipboardNow() >= pending.deadline) {
-            self.cancelClipboardRead();
-            self.reportClipboardTransfer(error.Timeout);
-            return;
+    fn startWin32Transfer(self: *App, request: @import("wattle_platform").transfer.Request, effect: Win32State.ClipboardEffect) !void {
+        if (!self.focused or !try @import("win32_host.zig").clipboardFocused(self.window)) return error.NoClipboardDestination;
+        self.cancelClipboardRead();
+        if (try self.takeWin32Transfer(false)) |completed| {
+            defer completed.transfer.deinit();
+            if (completed.effect != null) {
+                std.debug.assert(completed.effect.? == .publish and completed.effect.?.publish == null);
+                if (completed.transfer.collect()) |_| {} else |failure| self.reportClipboardTransfer(failure);
+            }
         }
-        if (!try pending.transfer.ready() or (pending.destination != null and !input_drained)) return;
+        if (self.win32_state.clipboard_transfer != null) return error.ClipboardBusy;
+        const expires = self.clipboardNow() +| std.time.ns_per_s;
+        const transfer = try @import("wattle_platform").transfer.Transfer.start(allocator, self.init.io, try self.window.windowHandle(), request);
+        self.win32_state.clipboard_transfer = .{ .transfer = transfer, .effect = effect, .deadline = expires };
+    }
+
+    fn takeWin32Transfer(self: *App, input_drained: bool) !?Win32State.PendingTransfer {
+        const pending = if (self.win32_state.clipboard_transfer) |*value| value else return null;
+        if (pending.effect != null and self.clipboardNow() >= pending.deadline) {
+            pending.effect = null;
+            pending.transfer.cancel() catch |failure| self.reportClipboardTransfer(failure);
+            self.reportClipboardTransfer(error.Timeout);
+        }
+        if (!try pending.transfer.ready()) return null;
+        if (!input_drained) if (pending.effect) |effect| switch (effect) {
+            .paste => return null,
+            .publish => |cut| if (cut != null) return null,
+        };
         const completed = pending.*;
-        self.win32_state.clipboard_read = null;
+        self.win32_state.clipboard_transfer = null;
+        return completed;
+    }
+
+    /// Service isolated clipboard completion after ordered native input.
+    pub fn clipboardWin32Turn(self: *App, input_drained: bool) !void {
+        const completed = (try self.takeWin32Transfer(input_drained)) orelse return;
         defer completed.transfer.deinit();
-        const destination = completed.destination orelse return;
-        if (!try @import("win32_host.zig").clipboardFocused(self.window) or
-            !std.meta.eql(self.clipboardDestination(), @as(?selection_clipboard.Destination, destination))) return error.NoClipboardDestination;
+        const effect = completed.effect orelse return;
         const bytes = completed.transfer.collect() catch |failure| switch (failure) {
             error.InvalidText => return error.InvalidClipboardText,
             else => return failure,
         };
-        if (destination.field) try self.fieldKey(null, null, .{}, bytes) else try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes } });
+        switch (effect) {
+            .paste => |destination| {
+                try self.checkWin32Destination(destination);
+                if (destination.field) try self.fieldKey(null, null, .{}, bytes) else try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes } });
+            },
+            .publish => |maybe_cut| if (maybe_cut) |cut| {
+                try self.checkWin32Destination(cut.destination);
+                try self.fieldInput(.{ .confirmed_cut = .{ .range = cut.range, .bytes = bytes } });
+            },
+        }
         self.invalidate();
+    }
+
+    fn checkWin32Destination(self: *App, destination: selection_clipboard.Destination) !void {
+        if (!try @import("win32_host.zig").clipboardFocused(self.window) or
+            !std.meta.eql(self.clipboardDestination(), @as(?selection_clipboard.Destination, destination))) return error.NoClipboardDestination;
     }
 
     fn copyClipboard(self: *App, bytes: []const u8) !void {
         if (win32) {
-            if (!self.focused or !try @import("win32_host.zig").clipboardFocused(self.window)) return error.NoClipboardDestination;
-            const limit = @import("selection.zig").copy_limit;
-            if (bytes.len > limit) return error.CopyLimit;
-            try @import("wattle_platform").publish(try self.window.windowHandle(), bytes, 2 * (limit + 1));
-            if (try self.window.inputPending() or !try @import("win32_host.zig").clipboardFocused(self.window) or (try self.window.status()).close_requested) return error.NoClipboardDestination;
-            return;
+            if (bytes.len > @import("selection.zig").copy_limit) return error.CopyLimit;
+            return self.startWin32Transfer(.{ .publish = bytes }, .{ .publish = null });
         }
         const clipboard = if (self.wayland.clipboard) |*value| value else return error.ClipboardUnavailable;
         self.clipboardSuperseded(.clipboard);
@@ -1277,11 +1317,20 @@ pub const App = struct {
 
     // Apply the existing checked editor, with effects admitted by the
     // selected clipboard owner. A failed copy cannot cut the field.
-    fn editField(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !fields.KeyEdit {
-        const result = try fields.keyEdit(edit, buffer, len, shortcut, mods);
+    fn editField(self: *App, edit: *widgets.Text, buffer: []u8, len: *usize, input: fields.EditInput) !fields.KeyEdit {
+        if (input == .confirmed_cut) return fields.completeCut(edit, buffer, len, input.confirmed_cut);
+        const key_input_facts = input.key;
+        const result = try fields.keyEdit(edit, buffer, len, key_input_facts.shortcut, key_input_facts.mods);
         switch (result) {
             .copy, .cut => {
                 const selected = (try edit.editor.selected(buffer[0..len.*])) orelse return .ignored;
+                if (win32 and result == .cut) {
+                    self.localFieldChange();
+                    const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+                    if (!destination.field) return error.NoClipboardDestination;
+                    self.startWin32Transfer(.{ .publish = buffer[selected.start..selected.end] }, .{ .publish = .{ .destination = destination, .range = selected } }) catch |failure| self.reportClipboardTransfer(failure);
+                    return .ignored;
+                }
                 self.copyClipboard(buffer[selected.start..selected.end]) catch |failure| {
                     self.reportClipboardTransfer(failure);
                     return .ignored;
@@ -1296,7 +1345,7 @@ pub const App = struct {
                 self.beginClipboardPaste();
                 return .ignored;
             },
-            .ignored => if (bytes) |text_bytes| {
+            .ignored => if (key_input_facts.bytes) |text_bytes| {
                 try edit.insert(buffer, len, text_bytes);
                 return .changed;
             },
@@ -1306,8 +1355,8 @@ pub const App = struct {
     }
 
     /// Use actual local text and the same checked editor for Settings.
-    pub fn settingsTextKey(self: *App, edit: *widgets.Text, bytes: []u8, len: *usize, shortcut: ?bindings_module.Key, mods: VT.InputModifier, committed: ?[]const u8) !bool {
-        const result = try self.editField(edit, bytes, len, shortcut, mods, committed);
+    pub fn settingsTextInput(self: *App, edit: *widgets.Text, bytes: []u8, len: *usize, input: fields.EditInput) !bool {
+        const result = try self.editField(edit, bytes, len, input);
         if (result != .ignored) self.localFieldChange();
         return result == .changed;
     }
@@ -1329,24 +1378,31 @@ pub const App = struct {
 
     /// Deliver a named key or an independently admitted text commit to the active editor.
     pub fn fieldKey(self: *App, named: ?VT.NamedKey, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
+        return self.fieldInput(.{ .key = .{ .named = named, .shortcut = shortcut, .mods = mods, .bytes = bytes } });
+    }
+
+    fn fieldInput(self: *App, input: fields.EditInput) !void {
+        const key_input_facts = input.keyFacts();
+        const named = key_input_facts.named;
+        const mods = key_input_facts.mods;
         if (self.rename_editor) |*editor| {
             if (named == .escape) return fields.finishRename(self, false);
             if (named == .enter) return fields.finishRename(self, true);
-            if (try self.editField(&editor.edit, &editor.bytes, &editor.len, shortcut, mods, bytes) != .ignored) self.localFieldChange();
+            if (try self.editField(&editor.edit, &editor.bytes, &editor.len, input) != .ignored) self.localFieldChange();
             return;
         }
-        if (self.chooser != null) return font_chooser.chooserKey(self, shortcut, mods, bytes);
+        if (self.chooser != null) return font_chooser.chooserInput(self, input);
         if (self.settings_editor != null) {
             const before = self.settingsFieldOwner();
             defer self.reconcileSettingsField(before);
-            return settings_input.settingsKey(self, shortcut, mods, bytes);
+            return settings_input.settingsInput(self, input);
         }
         if (self.palette) |*value| {
             if (try picker.paletteNavigate(self, named, mods)) {
                 try picker.paletteReconcile(self);
                 return;
             }
-            const result = try self.editField(&value.edit, &value.query, &value.len, shortcut, mods, bytes);
+            const result = try self.editField(&value.edit, &value.query, &value.len, input);
             if (result == .changed) value.reset();
             if (result != .ignored) self.localFieldChange();
             try picker.paletteReconcile(self);
@@ -1360,7 +1416,7 @@ pub const App = struct {
             return fields.findRequest(self, p, .{ .serial = 0, .kind = if (named == .up or mods.shift) .previous else .next });
         }
         var candidate = p.finder.?;
-        const result = try self.editField(&candidate.edit, &candidate.bytes, &candidate.len, shortcut, mods, bytes);
+        const result = try self.editField(&candidate.edit, &candidate.bytes, &candidate.len, input);
         if (result == .ignored) return;
         // Retire preedit before findRequest clears it. Do not publish a
         // candidate query unless the actual worker admits its serial.
@@ -2289,8 +2345,8 @@ pub const App = struct {
     /// Combine the host deadline with eligible app-owned paint and gesture clocks.
     pub fn deadline(self: *const App, earliest: u64, paint_clock_eligible: bool) u64 {
         var due = earliest;
-        if (win32) if (self.win32_state.clipboard_read) |pending| {
-            if (pending.destination != null) due = @min(due, pending.deadline);
+        if (win32) if (self.win32_state.clipboard_transfer) |pending| {
+            if (pending.effect != null) due = @min(due, pending.deadline);
         };
         if (paint_clock_eligible) {
             if (self.cursor_deadline) |d| due = @min(due, d * ms);
@@ -2306,9 +2362,9 @@ pub const App = struct {
     /// Retire editors, panes and painter before the host releases their borrowed resources.
     pub fn deinit(self: *App) void {
         self.setClipboardFocus(null);
-        if (win32) if (self.win32_state.clipboard_read) |pending| {
+        if (win32) if (self.win32_state.clipboard_transfer) |pending| {
             pending.transfer.deinit();
-            self.win32_state.clipboard_read = null;
+            self.win32_state.clipboard_transfer = null;
         };
         if (!win32) {
             if (self.wayland.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});

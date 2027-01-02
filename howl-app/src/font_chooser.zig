@@ -523,7 +523,10 @@ pub fn releaseChooser(self: *Host) void {
     self.settingsFieldBoundary();
 }
 /// Handle logical keys and committed text in the chooser's own modal occurrence.
-pub fn chooserKey(self: *Host, shortcut: ?keybindings.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
+pub fn chooserInput(self: *Host, input: @import("field_policy.zig").EditInput) !void {
+    const facts = input.keyFacts();
+    const shortcut = facts.shortcut;
+    const mods = facts.mods;
     const chooser = self.chooser.?;
     const named = if (shortcut) |value| if (value == .named) value.named else null else null;
     if (named == .escape) return chooserCancel(self);
@@ -543,11 +546,11 @@ pub fn chooserKey(self: *Host, shortcut: ?keybindings.Key, mods: VT.InputModifie
         .down => chooser.move(1),
         .page_up => chooser.move(-@as(i16, @intCast(chooserVisible(self)))),
         .page_down => chooser.move(@intCast(chooserVisible(self))),
-        else => if (chooser.button == null and try self.settingsTextKey(&chooser.edit, chooser.query[0 .. chooser.query.len - 1], &chooser.query_len, shortcut, mods, bytes)) {
+        else => if (chooser.button == null and try self.settingsTextInput(&chooser.edit, chooser.query[0 .. chooser.query.len - 1], &chooser.query_len, input)) {
             chooser.list = .{};
             chooser.refresh();
         },
-    } else if (chooser.button == null and try self.settingsTextKey(&chooser.edit, chooser.query[0 .. chooser.query.len - 1], &chooser.query_len, shortcut, mods, bytes)) {
+    } else if (chooser.button == null and try self.settingsTextInput(&chooser.edit, chooser.query[0 .. chooser.query.len - 1], &chooser.query_len, input)) {
         chooser.list = .{};
         chooser.refresh();
     }

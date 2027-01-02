@@ -519,7 +519,7 @@ pub fn serve(init: std.process.Init, request: cli.Launch) !u8 {
         const deadline = app.deadline(std.math.maxInt(u64), status.extent != null);
         const now = app.clipboardNow();
         var handles: [2]wake.Descriptor = .{ notification, notification };
-        const count: usize = if (app.win32_state.clipboard_read) |pending| count: {
+        const count: usize = if (app.win32_state.clipboard_transfer) |pending| count: {
             handles[1] = pending.transfer.handle();
             break :count 2;
         } else 1;

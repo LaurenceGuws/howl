@@ -921,7 +921,11 @@ pub fn settingsProfilesClick(self: *Host, x: f32, y: f32, clicks: u8) !void {
 }
 
 /// Route neutral keyboard identity and text through the existing Settings editor.
-pub fn settingsKey(self: *Host, key: ?keybindings.Key, mods: vt.Terminal.InputModifier, bytes: ?[]const u8) !void {
+pub fn settingsInput(self: *Host, input: fields.EditInput) !void {
+    const facts = input.keyFacts();
+    const key = facts.shortcut;
+    const mods = facts.mods;
+    const bytes = facts.bytes;
     const e = &self.settings_editor.?;
     const named = if (key) |k| if (k == .named) k.named else null else null;
     const ascii = if (key) |k| if (k == .ascii) k.ascii else null else null;
@@ -961,7 +965,7 @@ pub fn settingsKey(self: *Host, key: ?keybindings.Key, mods: vt.Terminal.InputMo
             const row: settings.Row = .{ .page = e.page, .label = "", .target = target };
             if (row.choice()) {
                 if (named == .left or named == .up or named == .right or named == .down or ascii == ' ') try e.cycle(self.settingsConfiguration(), if (named == .left or named == .up) -1 else 1);
-            } else if (try self.settingsTextKey(&e.edit, e.buffer[0 .. e.buffer.len - 1], &e.len, key, mods, bytes)) self.cancelComposition();
+            } else if (try self.settingsTextInput(&e.edit, e.buffer[0 .. e.buffer.len - 1], &e.len, input)) self.cancelComposition();
         }
         return;
     }
@@ -972,8 +976,8 @@ pub fn settingsKey(self: *Host, key: ?keybindings.Key, mods: vt.Terminal.InputMo
         } else try toggleSettings(self);
         return;
     }
-    if (e.search and (bytes != null or named == .left or named == .right or named == .home or named == .end or named == .delete or named == .backspace or (mods.control and (ascii == 'a' or ascii == 'c' or ascii == 'x' or ascii == 'v')))) {
-        if (try self.settingsTextKey(&e.query_edit, &e.query, &e.query_len, key, mods, bytes)) {
+    if (e.search and (input == .confirmed_cut or bytes != null or named == .left or named == .right or named == .home or named == .end or named == .delete or named == .backspace or (mods.control and (ascii == 'a' or ascii == 'c' or ascii == 'x' or ascii == 'v')))) {
+        if (try self.settingsTextInput(&e.query_edit, &e.query, &e.query_len, input)) {
             e.list = .{};
             e.delete_pending = null;
         }

@@ -11,6 +11,60 @@ const tab_title = @import("tab_title.zig");
 /// Result distinguishes movement, mutation and the host's clipboard effects.
 pub const KeyEdit = enum { ignored, navigated, select_all, changed, copy, cut, paste };
 
+/// An admitted clipboard publication may delete only this exact retained selection.
+pub const ConfirmedCut = struct {
+    range: @import("wattle_ui_editor").Range,
+    bytes: []const u8,
+};
+
+/// Physical/logical field inputs retain their existing key and text vocabulary.
+pub const KeyInput = struct {
+    named: ?vt.NamedKey = null,
+    shortcut: ?bindings.Key = null,
+    mods: vt.InputModifier = .{},
+    bytes: ?[]const u8 = null,
+};
+
+/// An editor action is ordinary input or the successful publication receipt.
+pub const EditInput = union(enum) {
+    key: KeyInput,
+    confirmed_cut: ConfirmedCut,
+
+    /// Modal key handling is ineligible for a confirmed cut.
+    pub fn keyFacts(self: EditInput) KeyInput {
+        return switch (self) {
+            .key => |value| value,
+            .confirmed_cut => .{},
+        };
+    }
+};
+
+/// Admit removal only when the current checked selection matches both the
+/// range and the immutable UTF-8 payload confirmed by the clipboard owner.
+pub fn completeCut(edit: *widgets.Text, buffer: []u8, len: *usize, cut: ConfirmedCut) !KeyEdit {
+    const selected = (try edit.editor.selected(buffer[0..len.*])) orelse return error.StaleSelection;
+    if (!std.meta.eql(selected, cut.range) or !std.mem.eql(u8, buffer[selected.start..selected.end], cut.bytes)) return error.StaleSelection;
+    try edit.erase(buffer, len, false);
+    return .changed;
+}
+
+test "confirmed cut requires exact selected bytes and range before mutation" {
+    const initial = "aéz";
+    var buffer: [16]u8 = @splat(0);
+    @memcpy(buffer[0..initial.len], initial);
+    var len: usize = initial.len;
+    var field: widgets.Text = .{ .editor = try @import("wattle_ui_editor").Editor.init(initial, 3, 1) };
+    const original = field;
+    try std.testing.expectError(error.StaleSelection, completeCut(&field, &buffer, &len, .{ .range = .{ .start = 0, .end = 2 }, .bytes = "é" }));
+    try std.testing.expectError(error.StaleSelection, completeCut(&field, &buffer, &len, .{ .range = .{ .start = 1, .end = 3 }, .bytes = "xx" }));
+    try std.testing.expectEqualStrings(initial, buffer[0..len]);
+    try std.testing.expectEqualDeep(original, field);
+    try std.testing.expectEqual(KeyEdit.changed, try completeCut(&field, &buffer, &len, .{ .range = .{ .start = 1, .end = 3 }, .bytes = "é" }));
+    try std.testing.expectEqualStrings("az", buffer[0..len]);
+    try std.testing.expectError(error.StaleSelection, completeCut(&field, &buffer, &len, .{ .range = .{ .start = 1, .end = 3 }, .bytes = "é" }));
+    try std.testing.expectEqualStrings("az", buffer[0..len]);
+}
+
 /// Apply the same logical editor shortcuts on either graphical host.
 pub fn keyEdit(edit: *widgets.Text, buffer: []u8, len: *usize, key: ?bindings.Key, mods: vt.InputModifier) !KeyEdit {
     const k = key orelse return .ignored;

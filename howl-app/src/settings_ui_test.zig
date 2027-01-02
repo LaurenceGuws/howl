@@ -124,7 +124,7 @@ test "sidebar anchors, New profile and Search retain one document and one draft"
     const field = InputUI.settingsField(&app);
     try std.testing.expect(InputUI.settingsBody(&app).contains(field.x + 4, field.y + 4));
     try app.settings_editor.?.append("Dev");
-    try InputUI.settingsKey(&app, .{ .named = .enter }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .enter }, .mods = .{} } });
     try std.testing.expectEqualStrings("Dev", app.settingsConfiguration().value.profiles[0].name);
     try std.testing.expectEqual(@as(usize, 0), configuration.value.profiles.len);
     InputUI.settingsCancel(&app);
@@ -184,7 +184,7 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     var app = try testApp(&display, &window, &configuration, .{ .content_focus = true });
     app.width = 1000;
     app.height = 650;
-    try InputUI.settingsKey(&app, .{ .named = .enter }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .enter }, .mods = .{} } });
     try std.testing.expect(app.settings_editor.?.editing == null);
     const startup_label = InputUI.startupForm(&app).row(0);
     try InputUI.settingsClick(&app, startup_label.x + 8, startup_label.y + 10, 1);
@@ -196,10 +196,10 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     try std.testing.expectEqual(settings.Target.default_profile, app.settings_editor.?.editing.?);
     try app.settings_editor.?.append("not a profile");
     try std.testing.expectEqualStrings("local", app.settings_editor.?.buffer[0..app.settings_editor.?.len]);
-    try InputUI.settingsKey(&app, .{ .named = .down }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .down }, .mods = .{} } });
     try std.testing.expectEqualStrings("build", app.settings_editor.?.buffer[0..app.settings_editor.?.len]);
     try std.testing.expectEqualStrings("local", (try configuration.defaultProfile()).id);
-    try InputUI.settingsKey(&app, .{ .named = .escape }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .escape }, .mods = .{} } });
     try std.testing.expect(app.settings_editor.?.editing == null);
 
     try InputUI.settingsClick(&app, control.x + 10, control.y + 10, 1);
@@ -211,9 +211,9 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     try InputUI.settingsClick(&app, control.x + 10, control.y + 10, 1);
     try std.testing.expectEqual(settings.Target.default_profile, app.settings_editor.?.editing.?);
     try std.testing.expect(!configuration.value.discover_shells);
-    try InputUI.settingsKey(&app, .{ .named = .escape }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .escape }, .mods = .{} } });
     try std.testing.expect(app.settings_editor.?.editing == null);
-    try InputUI.settingsKey(&app, .{ .named = .down }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .down }, .mods = .{} } });
     try std.testing.expectEqual(@as(usize, 0), app.settings_editor.?.list.selected);
 
     app.settings_editor.?.page = .defaults;
@@ -263,12 +263,12 @@ test "startup controls own clicks; choice editing and global Cancel preserve the
     try InputUI.settingsClick(&app, search_button.x + 10, search_button.y + 10, 1);
     try std.testing.expect(!app.settings_editor.?.search);
 
-    try InputUI.settingsKey(&app, .{ .ascii = 'f' }, .{ .control = true }, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .ascii = 'f' }, .mods = .{ .control = true } } });
     try app.settings_editor.?.append("palette");
     try std.testing.expect(app.settings_editor.?.search);
-    try InputUI.settingsKey(&app, .{ .named = .escape }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .escape }, .mods = .{} } });
     try std.testing.expect(!app.settings_editor.?.search and app.settings_editor.?.content_focus);
-    try InputUI.settingsKey(&app, .{ .named = .escape }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .escape }, .mods = .{} } });
     try std.testing.expect(app.settings_editor == null);
 }
 
@@ -462,7 +462,7 @@ test "inline Profile editing, deletion and search preserve the global draft tran
     try InputUI.settingsClick(&app, name_edit.x + 10, name_edit.y + 10, 1);
     try std.testing.expectEqual(settings.Target{ .profile = .{ .index = 1, .field = .name } }, app.settings_editor.?.editing.?);
     try app.settings_editor.?.append("Renamed");
-    try InputUI.settingsKey(&app, .{ .named = .enter }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .enter }, .mods = .{} } });
     try std.testing.expect(app.settings_editor.?.editing == null);
     try std.testing.expectEqualStrings("Renamed", app.settingsConfiguration().value.profiles[0].name);
     try std.testing.expectEqualStrings("Build", configuration.value.profiles[0].name);
@@ -976,7 +976,7 @@ test "settings cards share symmetric painted and pointer geometry" {
     try std.testing.expectEqual(@as(usize, 7), app.settings_editor.?.len);
     try std.testing.expectEqual(@as(u8, '#'), app.settings_editor.?.buffer[0]);
     app.color_drag = null;
-    try InputUI.settingsKey(&app, .{ .named = .escape }, .{}, null);
+    try InputUI.settingsInput(&app, .{ .key = .{ .shortcut = .{ .named = .escape }, .mods = .{} } });
     try std.testing.expect(app.settings_editor.?.editing == null);
     const reopened = InputUI.settingsEditButton(InputUI.colorForm(&app).row(1));
     try InputUI.settingsClick(&app, reopened.x + 8, reopened.y + 8, 1);
