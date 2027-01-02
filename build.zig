@@ -25,6 +25,9 @@ pub fn build(b: *std.Build) void {
             const race = b.addRunFile(child.namedLazyPath("howl-bench"));
             race.addPassthruArgs();
             b.step("benchmark:app", "Run the terminal racing track").dependOn(&race.step);
+            if (target.result.os.tag == .windows) {
+                b.step("test-build:qualification", "Build Howl's native foreground qualification").dependOn(childStep(child, "test-build:qualification"));
+            }
         }
         audit.dependOn(childStep(child, "audit"));
     }

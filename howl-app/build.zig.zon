@@ -15,5 +15,5 @@
         .wattle_window = .{ .path = "../../wattle/wattle-window" },
         .wattle_platform = .{ .path = "../../wattle/wattle-platform" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "bench", "assets", "install.sh", "test_install.py", "test_cli.py", "README.md", ".zig-audit.json" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "bench", "qualification", "assets", "install.sh", "test_install.py", "test_cli.py", "README.md", ".zig-audit.json" },
 }

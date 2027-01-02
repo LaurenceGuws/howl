@@ -1,0 +1,43 @@
+//! An independent console child for the actual foreground clipboard proof.
+const std = @import("std");
+const abi = @import("win32-abi");
+
+/// The admitted standalone paste size, independent of the application implementation.
+pub const paste_limit = 65_524;
+/// Native Unicode text with CRLF and supplementary UTF-16.
+pub const sample = "café 日本 🦉\r\nsecond";
+/// Exact text for the checked rename editor.
+pub const title = "rename café 🦉";
+/// Expected replies to the bracketed-paste and enhanced-keyboard mode queries.
+pub const query_reply = "\x1b[?2004;1$y\x1b[?0u";
+/// Independently rendered terminal word for selection and copy.
+pub const marker = "HOWL_CLIPBOARD_READY";
+/// Child-owned exact wide console evidence.
+pub const wire_file = "wire.bin";
+
+/// The child observes the actual wide console stream, including surrogate pairs.
+pub fn run(init: std.process.Init) !void {
+    const input = abi.GetStdHandle(abi.STD_INPUT_HANDLE) orelse return error.ConsoleInput;
+    const output = abi.GetStdHandle(abi.STD_OUTPUT_HANDLE) orelse return error.ConsoleOutput;
+    var mode: u32 = 0;
+    if (abi.GetConsoleMode(output, &mode) == 0 or abi.SetConsoleMode(output, mode | 5) == 0 or
+        abi.SetConsoleMode(input, abi.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0) return error.ConsoleMode;
+    const dir = std.Io.Dir.cwd();
+    const wire = try dir.createFile(init.io, wire_file, .{ .exclusive = true });
+    defer wire.close(init.io);
+    try std.Io.File.stdout().writeStreamingAll(init.io, "\x1b[?2004h\x1b[?2004$p\x1b[?u" ++
+        "\x1b]52;c;RXZpbA==\x07\x1b]52;c;?\x07" ++
+        "\x1b]5522;type=read:id=win;dGV4dC9wbGFpbg==\x07" ++
+        "\x1b]5522;type=write:id=win:pw=QQ==:name=QQ==\x07" ++
+        "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;QQ==\x07\x1b]5522;type=wdata\x07" ++
+        "\x1b[2J\x1b[HCOPYME cafe\r\n" ++ marker ++ "\r\n");
+    const ready = try dir.createFile(init.io, "ready", .{ .exclusive = true });
+    ready.close(init.io);
+    for (0..262_144) |_| {
+        var units: [64]u16 = undefined;
+        var count: u32 = 0;
+        if (abi.ReadConsoleW(input, &units, units.len, &count, null) == 0 or count == 0 or count > units.len) return error.ConsoleRead;
+        try wire.writeStreamingAll(init.io, std.mem.sliceAsBytes(units[0..count]));
+    }
+    return error.ConsoleReadBudget;
+}

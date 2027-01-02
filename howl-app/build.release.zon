@@ -15,5 +15,5 @@
         .wattle_window = .{ .url = "https://github.com/LaurenceGuws/wattle/releases/download/wattle-window-v0.1.0-dev/wattle-window-0.1.0-dev.tar.gz", .hash = "wattle_window-0.1.0-dev-IHY95T6XJQAPm7PawyDdG3DPfNwR9djC8jE6ybEMhmYb" },
         .wattle_platform = .{ .url = "https://github.com/LaurenceGuws/wattle/releases/download/wattle-platform-v0.1.0-dev/wattle-platform-0.1.0-dev.tar.gz", .hash = "wattle_platform-0.1.0-dev--eR4Gk27AQBQ-X3XakccqJs4pqGVZcaxbqD6Kq9kA4ct" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "bench", "assets", "install.sh", "test_install.py", "test_cli.py", "README.md", ".zig-audit.json" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "bench", "qualification", "assets", "install.sh", "test_install.py", "test_cli.py", "README.md", ".zig-audit.json" },
 }

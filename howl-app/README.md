@@ -382,6 +382,35 @@ event. Build the executable and its host proofs with:
 zig build test-build:host -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 ```
 
+The native end-to-end qualification has its own build entrypoint. Build the
+actual candidate and controller together (also available at the workspace root):
+
+```sh
+zig build test-build:qualification -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+```
+
+On a dedicated interactive Windows desktop, run from the installed `bin`
+directory with explicit permission to replace its clipboard:
+
+```powershell
+.\howl-qualify-win32.exe .\howl-app.exe --clipboard-disposable
+```
+
+The controller launches the exact candidate in a kill-on-close Windows job,
+with an exclusive temporary configuration and its own ConPTY console child.
+It checks the foreground HWND before injecting input and compares the exact
+wide console stream. The shared debug-mod evidence functions report candidate,
+controller and wire SHA-256 identities. Its clipboard proof covers Unicode and
+CRLF, the full paste capacity, hostile formats and busy providers, delayed rendering across
+focus loss, editor copy/cut/paste, and terminal selection copy. Independent
+Unicode markers establish input progress after refusals. The controller
+retires its job, the test clipboard occurrence and the temporary directory.
+Normal `test` runs do not inject input or replace the desktop clipboard.
+The native qualification executable is built with Zig code generation and
+linking, independently of the candidate's font linker requirements. Native
+keyboard-layout and physical IME scenarios still have separate qualification
+evidence and will join this graph as their scenarios are migrated.
+
 The Windows host admits native committed text, conventional named keys and
 ASCII control shortcuts, printable and navigation keypad identities, pointer gestures and
 direct user-authorized text copy/paste. Ordinary local keydowns carry the
@@ -398,7 +427,7 @@ snapshot retires a grouped release omitted by Win32. Managed IMM32 composition u
 editor caret and the exact logical field occurrence. Result text is committed
 once; preedit, layout retirement and field retirement remain independently
 owned. The native title bar owns window movement and resizing. The next
-Windows capability cuts are clipboard qualification, protocol consent and
+Windows capability cuts are bounded clipboard transfer lifetime, protocol consent and
 drag/drop, desktop
 actions, independent windows and Direct3D 12 presentation. The CPU executable and
 font-linked host proofs use the existing scoped Windows COFF linker exception.
