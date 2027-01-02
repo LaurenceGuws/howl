@@ -5,13 +5,12 @@ const window = @import("wattle_window");
 const xkb = window.keysyms;
 const common = @import("input.zig");
 const bindings = @import("keybindings.zig");
-const terminal = @import("terminal.zig");
 const VT = @import("howl_vt").Terminal;
 
-/// App-selected bounded Linux physical key domain.
-pub const capacity = 768;
+// The Linux adapter uses the shared app physical inventory.
+const capacity = common.physical_key_capacity;
 /// The application owns held keys across window events.
-pub const Keyboard = common.Keyboard(capacity);
+const Keyboard = common.AppKeyboard;
 
 /// Convert only the factual conventional modifiers exposed by Window.
 /// Meta/Hyper keysyms have named identities, not invented aggregate bits.
@@ -134,22 +133,7 @@ fn normalizedAscii(code: u32, layout: window.input.LayoutIdentity) ?u7 {
     return @intCast(std.ascii.toLower(@intCast(primary)));
 }
 
-/// Complete copied physical fact; associated text borrows only this value.
-/// IME field occurrence is informational, not evidence of a provider grab.
-pub const Fact = struct {
-    transition: common.Transition,
-    shortcut: ?bindings.Key = null,
-    text_bytes: [64]u8 = undefined,
-    text_len: u8 = 0,
-    compose_consumed: bool = false,
-    ime_field: u64 = 0,
-    repeatable: bool = false,
-
-    /// Exact local text, distinct from provider IME transactions.
-    pub fn text(self: *const Fact) []const u8 {
-        return self.text_bytes[0..self.text_len];
-    }
-};
+const Fact = common.Fact;
 
 const Side = enum(u4) { left_shift, right_shift, left_control, right_control, left_alt, right_alt, left_super, right_super };
 
@@ -341,21 +325,7 @@ pub const Adapter = struct {
     }
 };
 
-/// Shared-owner routing result with any unassociated local text still
-/// belonging to the caller-selected application field or terminal.
-pub const Delivery = struct { route: common.Route, text: ?[]const u8 = null };
-
-/// Route one complete physical fact through the singular keyboard owner.
-/// Immediate Wattle text never waits for an unrelated provider commit.
-/// The caller applies any unassociated text through its existing policy.
-pub fn route(router: *Keyboard, fact: *const Fact, owner: ?*terminal.Terminal, command: ?bindings.Target, overlay: bool) !Delivery {
-    if (fact.compose_consumed and command != null) return error.ComposeShortcut;
-    const routed = try router.route(fact.transition, owner, command, overlay);
-    const text = fact.text();
-    const unassociated = if (text.len != 0 and !try router.commitText(text)) text else null;
-    try router.flushPending();
-    return .{ .route = routed, .text = unassociated };
-}
+const route = common.routeFact;
 
 fn fixtureMasks(value: window.input.Modifiers) window.input.Modifiers {
     var result = value;

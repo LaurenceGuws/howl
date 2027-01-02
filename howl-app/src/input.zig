@@ -131,6 +131,44 @@ pub const Transition = struct {
 /// Keyboard routing result; terminal delivery happens synchronously through bounded admission.
 pub const Route = union(enum) { handled, overlay, command: mappings.Target };
 
+/// Shared physical key inventory covers Linux evdev and Win32 scan/extended identities.
+pub const physical_key_capacity = 768;
+/// One application keyboard route over the admitted physical domain.
+pub const AppKeyboard = Keyboard(physical_key_capacity);
+
+/// Complete copied physical fact; associated text borrows only this value.
+/// IME field occurrence is informational, not evidence of a provider grab.
+pub const Fact = struct {
+    transition: Transition,
+    shortcut: ?mappings.Key = null,
+    text_bytes: [64]u8 = undefined,
+    text_len: u8 = 0,
+    compose_consumed: bool = false,
+    ime_field: u64 = 0,
+    repeatable: bool = false,
+
+    /// Exact local text, distinct from provider IME transactions.
+    pub fn text(self: *const Fact) []const u8 {
+        return self.text_bytes[0..self.text_len];
+    }
+};
+
+/// Shared-owner routing result with any unassociated local text still
+/// belonging to the caller-selected application field or terminal.
+pub const Delivery = struct { route: Route, text: ?[]const u8 = null };
+
+/// Route one complete physical fact through the singular keyboard owner.
+/// Immediate Wattle text never waits for an unrelated provider commit.
+/// The caller applies any unassociated text through its existing policy.
+pub fn routeFact(router: *AppKeyboard, fact: *const Fact, owner: ?*terminal.Terminal, command: ?mappings.Target, overlay: bool) !Delivery {
+    if (fact.compose_consumed and command != null) return error.ComposeShortcut;
+    const routed = try router.route(fact.transition, owner, command, overlay);
+    const text = fact.text();
+    const unassociated = if (text.len != 0 and !try router.commitText(text)) text else null;
+    try router.flushPending();
+    return .{ .route = routed, .text = unassociated };
+}
+
 /// Owns each physical key's press/repeat/release route and prevents half app chords.
 pub fn Keyboard(comptime slots: usize) type {
     return struct {

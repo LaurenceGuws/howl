@@ -374,7 +374,21 @@ fallback raster path. Windows scans use native `.exe` paths, the semicolon
 PATH separator, and OpenSSH's user and ProgramData configuration locations.
 Include component matching supports `*`, `?` and bracket ranges, with explicit
 refusal of POSIX named character classes and collation forms on Windows.
-The Win32 CPU window host is the next application qualification gate.
+The Windows CPU application uses a single Win32 decorated window, the same
+workspace and pane scene, and a message wait over the worker's auto-reset
+event. Build the executable and its host proofs with:
+
+```sh
+zig build test-build:host -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+```
+
+The Windows host admits native committed text, conventional named keys and
+ASCII control shortcuts, pointer gestures and direct user-authorized text
+copy/paste. The native title bar owns window movement and resizing. The next
+Windows capability cuts are exact enhanced keyboard/layout and managed IME
+ownership, clipboard protocol consent and drag/drop, desktop actions,
+independent windows and Direct3D 12 presentation. The CPU executable and
+font-linked host proofs use the existing scoped Windows COFF linker exception.
 
 ## Rendering
 

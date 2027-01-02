@@ -115,7 +115,7 @@ pub fn capture(self: *Host) !Picture {
         },
         .dragging_tab = self.drag == .tab,
         .drag_x = if (self.drag == .tab) self.drag.tab.x else 0,
-        .maximized = self.window.toplevel_state.maximized,
+        .maximized = if (@import("builtin").os.tag == .windows) false else self.window.toplevel_state.maximized,
         .colors = try self.uiPalette(),
     };
     for (0..self.workspace.tab_count) |index| {
@@ -153,7 +153,7 @@ pub fn draw(sink: Chrome, picture: *const Picture) !void {
         if (std.meta.eql(picture.action_hover, hit)) try sink.rounded(rect, Palette.hover(colors.idle), chrome.Geometry.chip_radius);
         try sink.icon(glyph, .{ .x = rect.x + 6, .y = rect.y + 5, .width = 20, .height = 20 }, colors.text);
     }
-    try drawWindowControls(sink, picture);
+    if (chrome.client_caption) try drawWindowControls(sink, picture);
 }
 
 test "top-right OSC 7501 toast leaves tab labels unchanged" {

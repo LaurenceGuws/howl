@@ -2,19 +2,21 @@
 //! Workspace, chrome, terminal input and gestures remain app-owned.
 const std = @import("std");
 const api = @import("wattle_window");
-const W = api.Window;
+const win32 = @import("builtin").os.tag == .windows;
+const W = if (win32) api else api.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const options = @import("app_options");
 const cli = @import("cli.zig");
-// Host tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
+// WaylandHost tests inspect CPU pixels. The explicit GPU proofs compare the same cuts on hardware.
 const backend: canvas.Backend = if (@import("builtin").is_test) .cpu else options.renderer;
 const gpu_window = backend != .cpu;
 const window_limit = if (backend == .compute_direct or backend == .gles) 8 else 1;
 const FramePool = if (gpu_window) @import("frame_pool.zig") else void;
 const release_poll_capacity = if (gpu_window) FramePool.capacity else 0;
 const graphics = canvas.drawingModule(backend);
-const Renderer = graphics.Renderer;
+/// The renderer selected by the application build.
+pub const Renderer = graphics.Renderer;
 const DrawingCanvas = graphics.Canvas;
 const Painter = ui.PainterFor(Renderer, DrawingCanvas);
 const icons = @import("wattle_icons");
@@ -42,6 +44,7 @@ const desktop = @import("desktop.zig");
 const fonts_module = @import("fonts.zig");
 const wake = @import("host_wake.zig");
 const key = @import("keyboard.zig");
+const key_input = @import("input.zig");
 const mouse = @import("axis.zig");
 const bindings_module = @import("keybindings.zig");
 const pointer = @import("pointer.zig");
@@ -60,7 +63,8 @@ const HeaderIcon = Header.Icon;
 /// Pane storage specialized for the selected renderer.
 pub const PaneCanvas = canvas.CanvasFor(backend);
 const Pane = workspace.Pane;
-const Gestures = gestures.ForHost(App, Pane);
+/// Shared logical pointer gestures for the app-owned pane.
+pub const Gestures = gestures.ForHost(App, Pane);
 const ms = std.time.ns_per_ms;
 
 fn rgb(c: Color) render.Rgb {
@@ -75,7 +79,8 @@ fn clip(r: layout.Rect, s: f32) render.Rect {
     const y = @floor(p.y);
     return .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = @intFromFloat(@max(0, @ceil(p.x + p.width) - x)), .height = @intFromFloat(@max(0, @ceil(p.y + p.height) - y)) };
 }
-fn target(bytes: []u8, w: u32, h: u32, stride: usize) !render.Target {
+/// Admit one caller-owned physical pixel mapping to the selected CPU renderer.
+pub fn target(bytes: []u8, w: u32, h: u32, stride: usize) !render.Target {
     return render.Target.init(bytes, .{ .width_px = w, .height_px = h, .stride_bytes = stride, .max_bytes = bytes.len });
 }
 
@@ -308,6 +313,42 @@ pub const App = struct {
             };
         }
     };
+    const WaylandState = struct {
+        adapter: key.Adapter = .{},
+        axes: mouse.AxisFrame = .{},
+        pending_sync: bool = false,
+        sync_covers_modifier: bool = false,
+        clipboard: ?selection_clipboard.Clipboard = null,
+        primary: ?selection_clipboard.Primary = null,
+        drop_choice: ?DropChoice = null,
+        clipboard_trigger: ?W.DataTrigger = null,
+        osc52_trigger: ?W.DataTrigger = null,
+        clipboard_selection: Selection = .unavailable,
+        primary_selection: Selection = .unavailable,
+        clipboard_input_prompt: ?clipboard_broker.Ticket = null,
+        clipboard_displayed: ?clipboard_ui.Consent = null,
+        clipboard_press: ?clipboard_ui.Press = null,
+        clipboard_consume_release: bool = false,
+        clipboard_painted: ?clipboard_ui.Consent = null,
+        clipboard_candidate: ?clipboard_ui.Consent = null,
+        clipboard_configures: u64 = 0,
+        clipboard_scale: u32 = 0,
+        paste_offers: std.EnumArray(VT.KittyLocation, ?struct { digest: [32]u8, offer: ?selection_clipboard.Offer }) = .initFill(null),
+        clipboard_repeat: std.EnumArray(VT.KittyLocation, ?struct { ticket: clipboard_broker.Ticket, offer: selection_clipboard.Offer }) = .initFill(null),
+        clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger, offer: ?selection_clipboard.Offer } = null,
+        painted_context: ?FieldContext = null,
+        published_context: ?FieldContext = null,
+        ime_field: ?struct { field: api.ime.Field, epoch: u64, worker: ?u64 = null } = null,
+        context_cause: @FieldType(api.ime.Context, "cause") = .other,
+    };
+    const Win32State = struct {
+        dirty: bool = true,
+        closed: bool = false,
+        drawable: bool = true,
+        pointer_buttons: u8 = 0,
+    };
+    wayland: if (win32) void else WaylandState = if (win32) {} else .{},
+    win32_state: if (win32) Win32State else void = if (win32) .{} else {},
     init: std.process.Init,
     configuration: *config.Config,
     fonts: *fonts_module.Fonts,
@@ -323,11 +364,7 @@ pub const App = struct {
     scale: f32 = 1,
     now: u64 = 0,
     workspace: workspace.State = .{},
-    keyboard: key.Keyboard = .{},
-    adapter: key.Adapter = .{},
-    axes: mouse.AxisFrame = .{},
-    pending_sync: bool = false,
-    sync_covers_modifier: bool = false,
+    keyboard: key_input.AppKeyboard = .{},
     focused: bool = false,
     visibility_retry_pending: bool = false,
     rename_editor: ?workspace.RenameEditor = null,
@@ -337,25 +374,7 @@ pub const App = struct {
     chooser: ?*font_chooser.Chooser = null,
     chooser_preview_base: ?config.Config = null,
     chooser_sample: ?struct { key: font_chooser.SampleKey, painter: *Painter } = null,
-    clipboard: ?selection_clipboard.Clipboard = null,
-    primary: ?selection_clipboard.Primary = null,
-    drop_choice: ?DropChoice = null,
-    clipboard_trigger: ?W.DataTrigger = null,
-    osc52_trigger: ?W.DataTrigger = null,
     broker: ?*clipboard_broker.Broker = null,
-    clipboard_selection: Selection = .unavailable,
-    primary_selection: Selection = .unavailable,
-    clipboard_input_prompt: ?clipboard_broker.Ticket = null,
-    clipboard_displayed: ?clipboard_ui.Consent = null,
-    clipboard_press: ?clipboard_ui.Press = null,
-    clipboard_consume_release: bool = false,
-    clipboard_painted: ?clipboard_ui.Consent = null,
-    clipboard_candidate: ?clipboard_ui.Consent = null,
-    clipboard_configures: u64 = 0,
-    clipboard_scale: u32 = 0,
-    paste_offers: std.EnumArray(VT.KittyLocation, ?struct { digest: [32]u8, offer: ?selection_clipboard.Offer }) = .initFill(null),
-    clipboard_repeat: std.EnumArray(VT.KittyLocation, ?struct { ticket: clipboard_broker.Ticket, offer: selection_clipboard.Offer }) = .initFill(null),
-    clipboard_approval: ?struct { ticket: clipboard_broker.Ticket, trigger: W.DataTrigger, offer: ?selection_clipboard.Offer } = null,
     settings_scroll_offset: f32 = 0,
     settings_scroll_grab: ?f32 = null,
     color_drag: ?u8 = null,
@@ -363,10 +382,6 @@ pub const App = struct {
     field_used: bool = false,
     field_epoch: u64 = 1,
     preedit: field_view.Preedit = .{},
-    painted_context: ?FieldContext = null,
-    published_context: ?FieldContext = null,
-    ime_field: ?struct { field: api.ime.Field, epoch: u64, worker: ?u64 = null } = null,
-    context_cause: @FieldType(api.ime.Context, "cause") = .other,
 
     capture: ?Gestures.PointerCapture = null,
     wheel: pointer.WheelOwner(Pane) = .{},
@@ -389,6 +404,22 @@ pub const App = struct {
     toast_done_until: u64 = 0,
     header: HeaderCache = .{},
     icon_textures: if (gpu_window) [Catalog.included.len][icons.sizes.len]?render.Texture else void = if (gpu_window) @splat(@splat(null)) else {},
+    /// Construct the shared workspace with the selected native window and borrowed renderer.
+    pub fn create(init: std.process.Init, configuration: *config.Config, fonts: *fonts_module.Fonts, display: *W.Display, surface: *W.Surface, renderer: *Renderer, notification: wake.Descriptor, scale: f32) !App {
+        return .{ .init = init, .configuration = configuration, .fonts = fonts, .display = display, .window = surface, .renderer = renderer, .wake_descriptor = notification, .bindings = try bindings_module.Bindings.fromOverrides(configuration.value.keybindings), .ui_painter = try painter(renderer, fonts, scale), .scale = scale };
+    }
+    /// A terminal or UI mutation makes its selected window eligible for repaint.
+    pub fn invalidate(self: *App) void {
+        if (win32) self.win32_state.dirty = true else self.window.invalidate();
+    }
+    /// The current host-owned close observation.
+    pub fn windowClosed(self: *const App) bool {
+        return if (win32) self.win32_state.closed else self.window.closed;
+    }
+    /// Presentation visibility is independent of keyboard focus.
+    pub fn windowVisible(self: *const App) bool {
+        return !self.windowClosed() and (if (win32) self.win32_state.drawable else true);
+    }
     /// Borrow the current active tab.
     pub const tab = workspace.tab;
     /// Borrow the current active pane.
@@ -417,8 +448,8 @@ pub const App = struct {
     /// Copy metadata from exactly the requested selection.
     pub fn clipboardInventory(self: *App, location: VT.KittyLocation) clipboard_broker.InventoryResult {
         return switch (location) {
-            .clipboard => if (self.clipboard) |*channel| channel.inventory() else .unavailable,
-            .primary => if (self.primary) |*channel| channel.inventory() else .unavailable,
+            .clipboard => if (self.wayland.clipboard) |*channel| channel.inventory() else .unavailable,
+            .primary => if (self.wayland.primary) |*channel| channel.inventory() else .unavailable,
         };
     }
     /// Timed and paste reads can receive only from the original offer.
@@ -426,26 +457,26 @@ pub const App = struct {
     pub fn beginKittyRead(self: *App, ticket: clipboard_broker.Ticket, admission: clipboard_broker.ReadAdmission) !?*clipboard_broker.Batch {
         const offer: ?selection_clipboard.Offer = switch (admission.authority) {
             .paste => |digest| blk: {
-                const saved = self.paste_offers.get(ticket.location) orelse return error.StaleDataTrigger;
+                const saved = self.wayland.paste_offers.get(ticket.location) orelse return error.StaleDataTrigger;
                 if (!std.crypto.timing_safe.eql([32]u8, saved.digest, digest)) return error.StaleDataTrigger;
-                self.paste_offers.set(ticket.location, null);
+                self.wayland.paste_offers.set(ticket.location, null);
                 break :blk saved.offer;
             },
             .timed => |original| blk: {
-                const saved = self.clipboard_repeat.get(ticket.location) orelse return error.StaleDataTrigger;
+                const saved = self.wayland.clipboard_repeat.get(ticket.location) orelse return error.StaleDataTrigger;
                 if (!std.meta.eql(original, saved.ticket)) return error.StaleDataTrigger;
                 break :blk saved.offer;
             },
             .gesture => blk: {
-                const approval = self.clipboard_approval orelse return error.StaleDataTrigger;
+                const approval = self.wayland.clipboard_approval orelse return error.StaleDataTrigger;
                 if (!std.meta.eql(approval.ticket, ticket)) return error.StaleDataTrigger;
                 try self.checkClipboardTrigger(ticket.location, approval.trigger);
                 break :blk approval.offer;
             },
         };
         return switch (ticket.location) {
-            .clipboard => if (self.clipboard) |*channel| channel.beginKitty(&self.broker.?.read_budget, ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
-            .primary => if (self.primary) |*channel| channel.beginKitty(&self.broker.?.read_budget, ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
+            .clipboard => if (self.wayland.clipboard) |*channel| channel.beginKitty(&self.broker.?.read_budget, ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
+            .primary => if (self.wayland.primary) |*channel| channel.beginKitty(&self.broker.?.read_budget, ticket, offer, admission.requested, self.now) else error.ClipboardUnavailable,
         };
     }
 
@@ -466,45 +497,45 @@ pub const App = struct {
 
     /// Publish using only the real release ticket of this exact consent.
     pub fn clipboardPublish(self: *App, ticket: clipboard_broker.Ticket, data: *VT.KittyWriteData) VT.KittyWriteStatus {
-        const approved = self.clipboard_approval orelse return .EPERM;
+        const approved = self.wayland.clipboard_approval orelse return .EPERM;
         if (!std.meta.eql(approved.ticket, ticket)) return .EPERM;
         return switch (ticket.location) {
-            .clipboard => if (self.clipboard) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
-            .primary => if (self.primary) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
+            .clipboard => if (self.wayland.clipboard) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
+            .primary => if (self.wayland.primary) |*channel| channel.publishKitty(approved.trigger, data) else .ENOSYS,
         };
     }
     /// Observe only the explicitly requested selection.
     pub fn clipboardSelection(self: *const App, location: VT.KittyLocation) Selection {
         return switch (location) {
-            .clipboard => self.clipboard_selection,
-            .primary => self.primary_selection,
+            .clipboard => self.wayland.clipboard_selection,
+            .primary => self.wayland.primary_selection,
         };
     }
 
     /// Record the real, already delivered approval release occurrence.
     pub fn admitClipboardApproval(self: *App, ticket: clipboard_broker.Ticket) bool {
-        const trigger = self.clipboard_trigger orelse return false;
+        const trigger = self.wayland.clipboard_trigger orelse return false;
         self.checkClipboardTrigger(ticket.location, trigger) catch return false;
         const selected = self.clipboardSelection(ticket.location);
         if (selected != .known) return false;
-        self.clipboard_approval = .{ .ticket = ticket, .trigger = trigger, .offer = selected.known };
+        self.wayland.clipboard_approval = .{ .ticket = ticket, .trigger = trigger, .offer = selected.known };
         return true;
     }
     /// Retire transport authority independently of the broker's copied payload.
     pub fn retireClipboardApproval(self: *App) void {
-        self.clipboard_approval = null;
-        self.osc52_trigger = null;
+        self.wayland.clipboard_approval = null;
+        self.wayland.osc52_trigger = null;
         if (self.broker) |broker| broker.setWriteTicket(0);
     }
     /// Clear unarmed paint receipts and modal input without spinning idle.
     pub fn retireClipboardPresentation(self: *App) void {
-        const had_prompt = self.clipboard_input_prompt != null or self.clipboard_painted != null or self.clipboard_candidate != null;
-        self.clipboard_painted = null;
-        self.clipboard_candidate = null;
+        const had_prompt = self.wayland.clipboard_input_prompt != null or self.wayland.clipboard_painted != null or self.wayland.clipboard_candidate != null;
+        self.wayland.clipboard_painted = null;
+        self.wayland.clipboard_candidate = null;
         if (had_prompt) {
             self.keyboard.retireOverlay();
             self.display.input.cancelActiveRepeat();
-            self.window.invalidate();
+            self.invalidate();
         }
     }
     /// Yield all current terminal input to the exact consent occurrence.
@@ -514,18 +545,20 @@ pub const App = struct {
         self.chrome_pressed = .none;
         self.window_grab = false;
         self.wheel.reset();
-        self.axes = .{};
+        self.wayland.axes = .{};
         try Gestures.finishPointer(self);
         self.display.input.cancelActiveRepeat();
         try self.keyboard.releaseTerminal();
-        self.window.invalidate();
+        self.invalidate();
     }
-    const setClipboardFocus = clipboard_ui.setClipboardFocus;
+    fn setClipboardFocus(self: *App, owner: ?u64) void {
+        if (!win32) clipboard_ui.setClipboardFocus(self, owner);
+    }
     const clipboardSuperseded = clipboard_ui.clipboardSuperseded;
 
     fn observeClipboard(self: *App) void {
         var changed = false;
-        inline for (.{ &self.clipboard, &self.primary }, .{ &self.clipboard_selection, &self.primary_selection }, .{ VT.KittyLocation.clipboard, VT.KittyLocation.primary }) |channel, observed, location| {
+        inline for (.{ &self.wayland.clipboard, &self.wayland.primary }, .{ &self.wayland.clipboard_selection, &self.wayland.primary_selection }, .{ VT.KittyLocation.clipboard, VT.KittyLocation.primary }) |channel, observed, location| {
             if (channel.*) |*owner| {
                 const selected: Selection = if (owner.selection()) |offer|
                     .{ .known = offer }
@@ -545,16 +578,16 @@ pub const App = struct {
     }
 
     fn clipboardGeometryCurrent(self: *const App) bool {
-        return self.window.configures == self.clipboard_configures and self.window.scale == self.clipboard_scale;
+        return self.window.configures == self.wayland.clipboard_configures and self.window.scale == self.wayland.clipboard_scale;
     }
 
     // A committed draw is not itself input authority. Wait for its frame
     // callback and drain earlier input before arming the visible prompt.
     fn armClipboardConsent(self: *App) void {
-        const candidate = self.clipboard_candidate orelse return;
+        const candidate = self.wayland.clipboard_candidate orelse return;
         if (!self.clipboardGeometryCurrent()) {
-            self.clipboard_displayed = null;
-            self.clipboard_press = null;
+            self.wayland.clipboard_displayed = null;
+            self.wayland.clipboard_press = null;
             self.retireClipboardPresentation();
             return;
         }
@@ -563,8 +596,8 @@ pub const App = struct {
         if (!std.meta.eql(candidate.ticket, prompt.ticket) or !self.focused) return;
         // Includes any un-delivered input tickets still in a framed queue.
         self.display.input.revokeDataTrigger();
-        self.clipboard_displayed = candidate;
-        self.clipboard_candidate = null;
+        self.wayland.clipboard_displayed = candidate;
+        self.wayland.clipboard_candidate = null;
     }
 
     fn clipboardPointer(self: *App, event: api.input.Event) bool {
@@ -573,18 +606,18 @@ pub const App = struct {
         switch (event.value) {
             .pointer_enter => return false,
             .pointer_leave => {
-                self.clipboard_press = null;
+                self.wayland.clipboard_press = null;
                 return false;
             },
             .button => |b| {
                 if (mouse.button(b.code) != .left) {
-                    self.clipboard_press = null;
+                    self.wayland.clipboard_press = null;
                     return prompt != null;
                 }
                 const x = mouse.logical(b.at.x);
                 const y = mouse.logical(b.at.y);
                 var fresh = self.clipboardGeometryCurrent();
-                if (self.clipboard_trigger) |trigger| {
+                if (self.wayland.clipboard_trigger) |trigger| {
                     self.checkClipboardTrigger(if (prompt) |value| value.ticket.location else .clipboard, trigger) catch {
                         fresh = false;
                     };
@@ -634,9 +667,9 @@ pub const App = struct {
         };
         if (self.wheel.target == p) self.wheel.reset();
         if (p.owner) |owner| {
-            if (self.ime_field) |held| {
+            if (!win32) if (self.wayland.ime_field) |held| {
                 if (held.epoch == self.field_epoch and held.worker == owner.occurrenceIdentity()) self.retireFieldPresentation();
-            }
+            };
             self.keyboard.forget(owner);
         }
     }
@@ -662,7 +695,7 @@ pub const App = struct {
         try Gestures.finishPointer(self);
         self.wheel.reset();
         self.retireLayoutGestures();
-        self.display.input.cancelActiveRepeat();
+        if (!win32) self.display.input.cancelActiveRepeat();
         try self.keyboard.releaseTerminal();
         if (self.workspace.tab_count == 0 or !self.focused or was_overlay) return;
         const owner = self.pane().owner orelse return;
@@ -671,7 +704,7 @@ pub const App = struct {
     }
     /// Route actual focus only when a terminal owns input.
     pub fn gainKeyboard(self: *App) !void {
-        clipboard_ui.syncClipboardFocus(self);
+        if (!win32) clipboard_ui.syncClipboardFocus(self);
         if (self.workspace.tab_count == 0 or !self.focused or self.overlay()) return;
         const owner = self.pane().owner orelse return;
         const status = owner.snapshot();
@@ -697,17 +730,20 @@ pub const App = struct {
         std.debug.assert(self.field_epoch != std.math.maxInt(u64));
         self.field_epoch += 1;
         self.cancelComposition();
-        self.published_context = null;
-        self.context_cause = .other;
+        if (!win32) {
+            self.wayland.published_context = null;
+            self.wayland.context_cause = .other;
+        }
     }
 
     /// Clear transient field composition, not committed bytes.
     pub fn cancelComposition(self: *App) void {
         self.preedit.clear();
-        self.painted_context = null;
+        if (!win32) self.wayland.painted_context = null;
     }
 
-    fn overlay(self: *const App) bool {
+    /// Whether a local editor currently owns the keyboard.
+    pub fn overlay(self: *const App) bool {
         return self.workspace.tab_count != 0 and
             (self.rename_editor != null or self.palette != null or self.settings_editor != null or self.chooser != null or self.workspace.tabs[self.workspace.active].?.panes[self.workspace.tabs[self.workspace.active].?.tree.active].?.finder != null);
     }
@@ -715,8 +751,8 @@ pub const App = struct {
     fn localFieldChange(self: *App) void {
         self.cancelClipboardRead();
         if (self.preedit.len != 0) self.retireFieldPresentation() else self.cancelComposition();
-        self.context_cause = .other;
-        self.window.invalidate();
+        if (!win32) self.wayland.context_cause = .other;
+        self.invalidate();
     }
 
     fn fieldWorkspace(self: *App) !*field_view.Workspace {
@@ -748,7 +784,7 @@ pub const App = struct {
     pub fn settingsFieldBoundary(self: *App) void {
         self.retireFieldPresentation();
         self.keyboard.retireOverlay();
-        self.display.input.cancelActiveRepeat();
+        if (!win32) self.display.input.cancelActiveRepeat();
     }
     /// Retire the exact selected-face painter and its retained glyph resources.
     pub fn retireChooserSample(self: *App) void {
@@ -777,6 +813,7 @@ pub const App = struct {
 
     /// Delegate the admitted URI to the ordinary desktop handler.
     pub fn launchHyperlink(self: *App, bytes: []const u8) !void {
+        if (win32) return error.DesktopLaunchUnavailable;
         try desktop.openUri(self.init.io, bytes);
     }
     /// Record a bounded visible notice.
@@ -784,7 +821,7 @@ pub const App = struct {
         self.notice_len = @min(message.len, self.notice.len);
         @memcpy(self.notice[0..self.notice_len], message[0..self.notice_len]);
         self.notice_until = self.now / ms +| 5000;
-        self.window.invalidate();
+        self.invalidate();
     }
     /// Expire on the same clock as cursor and status.
     pub fn expireNotice(self: *App, now: u64) void {
@@ -829,7 +866,7 @@ pub const App = struct {
     pub fn dispatch(self: *App, action: bindings_module.Target) !void {
         if (self.chooser != null) return error.FontChooserActive;
         if (!workspace.targetEnabled(self, action)) return;
-        if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation();
+        if (!win32 and !self.overlay() and self.wayland.ime_field != null) self.retireFieldPresentation();
         self.notice_len = 0;
         if (!(action == .action and action.action == .rename_tab)) try fields.finishRename(self, false);
         if (self.settings_editor != null and !(action == .action and action.action == .open_settings)) {
@@ -841,8 +878,9 @@ pub const App = struct {
         if (try workspace.dispatchCommon(self, action)) return;
         switch (action) {
             .action => |a| switch (a) {
-                .toggle_fullscreen => try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
+                .toggle_fullscreen => if (win32) return error.WindowActionUnavailable else try self.window.setFullscreen(!self.window.toplevel_state.fullscreen),
                 .new_window => {
+                    if (win32) return error.WindowActionUnavailable;
                     if (window_limit == 1) return desktop.newWindow(self.init.io);
                     if (self.new_windows == window_limit) return error.WindowLimit;
                     self.new_windows += 1;
@@ -865,7 +903,7 @@ pub const App = struct {
         }
     }
     fn clipboardDestination(self: *App) ?selection_clipboard.Destination {
-        if (!self.focused or !self.workspace.running or self.workspace.tab_count == 0 or self.window.closed) return null;
+        if (!self.focused or !self.workspace.running or self.workspace.tab_count == 0 or self.windowClosed()) return null;
         const owner = self.pane().owner orelse return null;
         const status = owner.snapshot();
         if (status.closed or status.child_exit != null or status.failure != null) return null;
@@ -896,7 +934,7 @@ pub const App = struct {
     };
 
     fn dropPane(self: *App, x_256: i32, y_256: i32) ?*Pane {
-        if (!self.workspace.running or self.window.closed or self.workspace.tab_count == 0 or
+        if (!self.workspace.running or self.windowClosed() or self.workspace.tab_count == 0 or
             self.overlay() or clipboard_ui.prompt(self) != null or self.capture != null or
             self.selecting != null or self.scrolling != null or self.drag != .none or self.window_grab) return null;
         const logical = self.window.logical orelse return null;
@@ -926,16 +964,16 @@ pub const App = struct {
                 if (clipboard.pendingDrop() catch null) |pending| {
                     if (std.meta.eql(pending.id, drop.id)) clipboard.discardDrop(drop.id) catch |failure| self.report(failure);
                 }
-                self.drop_choice = null;
+                self.wayland.drop_choice = null;
             }
-            const choice = self.drop_choice orelse return error.StaleDrop;
+            const choice = self.wayland.drop_choice orelse return error.StaleDrop;
             const destination_target = self.dropTarget(drop.x_256, drop.y_256) orelse return error.StaleDrop;
             if (!std.meta.eql(choice.id, drop.id) or !std.meta.eql(choice.target, @as(?DropTarget, destination_target))) return error.StaleDrop;
             const format = choice.format orelse return error.StaleDrop;
             if (drop.phase == .awaiting_read) {
                 // Share the ordinary receive lane and revoke any previous
                 // primary paste; a drop is never a second pending paste.
-                if (self.primary) |*primary| {
+                if (self.wayland.primary) |*primary| {
                     if (primary.kittyTicket() == null) try primary.cancel();
                 }
                 try clipboard.beginDrop(drop.id, destination_target.destination, self.now);
@@ -951,36 +989,37 @@ pub const App = struct {
             // The worker now owns the complete copied paste intent.
             // No finish for invalid data or a refused worker admission.
             try clipboard.finishDrop(drop.id);
-            self.drop_choice = null;
-            if (self.ime_field != null) self.retireFieldPresentation();
-            self.window.invalidate();
+            self.wayland.drop_choice = null;
+            if (self.wayland.ime_field != null) self.retireFieldPresentation();
+            self.invalidate();
             return;
         }
         const hover = clipboard.hover() catch |failure| switch (failure) {
             error.MimeLimit => null,
             else => return failure,
         } orelse {
-            self.drop_choice = null;
+            self.wayland.drop_choice = null;
             return;
         };
         const destination_target = if (hover.id.surface == self.window.surface.stamp and hover.copy_offered and clipboard.readIdle())
             self.dropTarget(hover.x_256, hover.y_256)
         else
             null;
-        if (self.drop_choice) |previous| {
+        if (self.wayland.drop_choice) |previous| {
             // Motion within the same admitted pane is not a new MIME
             // decision. On a boundary change chooseDrag still receives the
             // exact current hover revision from Platform.
             if (std.meta.eql(previous.id, hover.id) and std.meta.eql(previous.target, destination_target)) return;
         }
-        self.drop_choice = null;
+        self.wayland.drop_choice = null;
         const format = try clipboard.chooseDrop(hover, destination_target != null);
-        self.drop_choice = .{ .id = hover.id, .target = destination_target, .format = format };
+        self.wayland.drop_choice = .{ .id = hover.id, .target = destination_target, .format = format };
     }
 
     fn cancelClipboardRead(self: *App) void {
-        self.drop_choice = null;
-        inline for (.{ &self.clipboard, &self.primary }) |slot| {
+        if (win32) return;
+        self.wayland.drop_choice = null;
+        inline for (.{ &self.wayland.clipboard, &self.wayland.primary }) |slot| {
             if (slot.*) |*channel| {
                 if (channel.kittyTicket()) |ticket| {
                     if (self.broker.?.receiving(ticket, self.clipboardNow())) self.clipboardSuperseded(ticket.location);
@@ -993,9 +1032,10 @@ pub const App = struct {
     /// Publish the exact completed user selection on primary only.
     /// Unsupported primary managers do not prevent ordinary selection.
     pub fn publishPrimarySelection(self: *App, p: *Pane) !void {
-        const primary = if (self.primary) |*value| value else return;
+        if (win32) return;
+        const primary = if (self.wayland.primary) |*value| value else return;
         if (!self.focused or self.overlay() or clipboard_ui.prompt(self) != null or self.pane() != p) return;
-        const trigger = self.clipboard_trigger orelse return error.NoClipboardTrigger;
+        const trigger = self.wayland.clipboard_trigger orelse return error.NoClipboardTrigger;
         const owner = try p.requireOwner();
         const bytes = owner.copySelectionAt(allocator, @import("selection.zig").copy_limit, p.selection_serial) catch |failure| switch (failure) {
             error.NoSelection => return,
@@ -1012,7 +1052,7 @@ pub const App = struct {
     fn pasteEvent(self: *App, destination: selection_clipboard.Destination, location: VT.KittyLocation) !bool {
         const mode = destination.paste_event_generation orelse return false;
         const broker = self.broker orelse return error.ClipboardUnavailable;
-        try self.checkClipboardTrigger(location, self.clipboard_trigger orelse return error.NoClipboardTrigger);
+        try self.checkClipboardTrigger(location, self.wayland.clipboard_trigger orelse return error.NoClipboardTrigger);
         clipboard_ui.syncClipboardFocus(self);
         const offer = switch (self.clipboardSelection(location)) {
             .known => |value| value,
@@ -1036,10 +1076,10 @@ pub const App = struct {
         defer allocator.free(bytes);
         defer std.crypto.secureZero(u8, bytes);
         const event = broker.reservePaste(destination.worker, mode, location, &password, self.clipboardNow()) orelse return error.NoClipboardDestination;
-        self.paste_offers.set(location, .{ .digest = event.digest, .offer = offer });
+        self.wayland.paste_offers.set(location, .{ .digest = event.digest, .offer = offer });
         errdefer {
             broker.cancelPaste(event);
-            self.paste_offers.set(location, null);
+            self.wayland.paste_offers.set(location, null);
         }
         try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes, .event = event } });
         return true;
@@ -1047,7 +1087,8 @@ pub const App = struct {
 
     /// Read only the primary channel into the actual clicked terminal pane.
     pub fn pastePrimarySelection(self: *App, p: *Pane) void {
-        const primary = if (self.primary) |*value| value else return self.reportClipboardTransfer(error.PrimarySelectionUnavailable);
+        if (win32) return self.reportClipboardTransfer(error.PrimarySelectionUnavailable);
+        const primary = if (self.wayland.primary) |*value| value else return self.reportClipboardTransfer(error.PrimarySelectionUnavailable);
         if (self.pane() != p or self.overlay() or clipboard_ui.prompt(self) != null) return;
         const destination = self.clipboardDestination() orelse return self.reportClipboardTransfer(error.NoClipboardDestination);
         if (destination.field) return;
@@ -1057,7 +1098,11 @@ pub const App = struct {
     }
 
     fn beginClipboardPaste(self: *App) void {
-        const clipboard = if (self.clipboard) |*value| value else return self.reportClipboardTransfer(error.ClipboardUnavailable);
+        if (win32) {
+            self.pasteWin32() catch |failure| self.reportClipboardTransfer(failure);
+            return;
+        }
+        const clipboard = if (self.wayland.clipboard) |*value| value else return self.reportClipboardTransfer(error.ClipboardUnavailable);
         self.cancelClipboardRead();
         // Retire composed ink before capturing the committed destination.
         if (self.overlay()) self.localFieldChange();
@@ -1066,28 +1111,42 @@ pub const App = struct {
         clipboard.begin(destination, self.now) catch |failure| self.reportClipboardTransfer(failure);
     }
 
+    fn pasteWin32(self: *App) !void {
+        const destination = self.clipboardDestination() orelse return error.NoClipboardDestination;
+        if (destination.paste_event_generation != null) return error.ClipboardUnavailable;
+        const storage = try allocator.alloc(u8, selection_clipboard.paste_limit);
+        defer allocator.free(storage);
+        const bytes = try @import("wattle_platform").read(try self.window.windowHandle(), storage, storage.len);
+        if (destination.field) try self.fieldKey(null, null, .{}, bytes) else try self.pane().submit(.{ .selection_paste = .{ .bytes = bytes } });
+        self.invalidate();
+    }
+
     fn copyClipboard(self: *App, bytes: []const u8) !void {
-        const clipboard = if (self.clipboard) |*value| value else return error.ClipboardUnavailable;
+        if (win32) {
+            if (!self.focused) return error.NoClipboardDestination;
+            return @import("wattle_platform").publish(try self.window.windowHandle(), bytes, @import("selection.zig").copy_limit);
+        }
+        const clipboard = if (self.wayland.clipboard) |*value| value else return error.ClipboardUnavailable;
         self.clipboardSuperseded(.clipboard);
-        try clipboard.publish(self.clipboard_trigger, bytes);
+        try clipboard.publish(self.wayland.clipboard_trigger, bytes);
     }
 
     fn clipboardTurn(self: *App) void {
         if (self.broker != null) {
             self.observeClipboard();
             clipboard_ui.turn(self);
-            inline for (.{ &self.clipboard, &self.primary }) |slot| {
+            inline for (.{ &self.wayland.clipboard, &self.wayland.primary }) |slot| {
                 if (slot.*) |*channel| self.kittyReadTurn(@TypeOf(channel.*), channel);
             }
-            if (self.clipboard_approval) |approved| {
+            if (self.wayland.clipboard_approval) |approved| {
                 if (self.broker.?.deadlineFor(approved.ticket.owner) == null) self.retireClipboardApproval();
             }
         }
-        if (self.clipboard) |*clipboard| self.dropTurn(clipboard) catch |failure| self.reportClipboardTransfer(failure);
+        if (self.wayland.clipboard) |*clipboard| self.dropTurn(clipboard) catch |failure| self.reportClipboardTransfer(failure);
         // Distinct leases and pipe interests, singular complete-paste
         // admission. Failure or absence of one channel cannot service
         // the other channel's payload or prevent its outgoing progress.
-        inline for (.{ &self.clipboard, &self.primary }) |slot| {
+        inline for (.{ &self.wayland.clipboard, &self.wayland.primary }) |slot| {
             if (slot.*) |*channel| {
                 channel.sendTurn(self.now) catch |failure| self.report(failure);
                 if (!channel.readingDrop()) {
@@ -1102,24 +1161,25 @@ pub const App = struct {
                             // Complete payload, not a manufactured physical key.
                             self.fieldKey(null, null, .{}, value.bytes()) catch |failure| self.reportClipboardTransfer(failure);
                         } else self.pane().submit(.{ .selection_paste = .{ .bytes = value.bytes() } }) catch |failure| self.reportClipboardTransfer(failure);
-                        self.window.invalidate();
+                        self.invalidate();
                     }
                 }
             }
         }
     }
 
-    fn route(self: *App, fact: *const key.Fact) !bool {
-        if (clipboard_ui.prompt(self)) |prompt| {
+    /// Route a physical fact through the sole keyboard owner and dispatch its effect.
+    pub fn route(self: *App, fact: *const key_input.Fact) !bool {
+        if (!win32) if (clipboard_ui.prompt(self)) |prompt| {
             clipboard_ui.admitPrompt(self, prompt);
-            self.clipboard_press = null;
+            self.wayland.clipboard_press = null;
             // Retain the shared physical key/held-release bookkeeping but
             // never turn a modal key into an editor or terminal operation.
             // zig-audit: acknowledge discard
             // reason: The consent modal deliberately consumes all text and key routes.
-            _ = try key.route(&self.keyboard, fact, null, null, true);
+            _ = try key_input.routeFact(&self.keyboard, fact, null, null, true);
             return false;
-        }
+        };
         if (fact.transition.action != .release) self.cancelClipboardRead();
         if (fact.transition.action == .press) {
             if (!self.overlay() and self.preedit.len != 0 and
@@ -1144,7 +1204,7 @@ pub const App = struct {
             break :blk index;
         } else null;
         const owner = self.pane().owner;
-        const result = try key.route(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, field_owned);
+        const result = try key_input.routeFact(&self.keyboard, fact, owner, if (command) |i| bindings_module.definitions[i].target else null, field_owned);
         switch (result.route) {
             .command => |action| self.dispatch(action) catch |failure| self.report(failure),
             .overlay => self.fieldKey(fact.transition.named, fact.shortcut, fact.transition.mods.effective, result.text) catch |failure| self.report(failure),
@@ -1209,7 +1269,8 @@ pub const App = struct {
         if (!std.meta.eql(before, self.settingsFieldOwner())) self.settingsFieldBoundary();
     }
 
-    fn fieldKey(self: *App, named: ?VT.NamedKey, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
+    /// Deliver a named key or an independently admitted text commit to the active editor.
+    pub fn fieldKey(self: *App, named: ?VT.NamedKey, shortcut: ?bindings_module.Key, mods: VT.InputModifier, bytes: ?[]const u8) !void {
         if (self.rename_editor) |*editor| {
             if (named == .escape) return fields.finishRename(self, false);
             if (named == .enter) return fields.finishRename(self, true);
@@ -1271,7 +1332,8 @@ pub const App = struct {
         self.localFieldChange();
     }
 
-    fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier, clicks: u8) !bool {
+    /// Give the active editor first admission of a local pointer press.
+    pub fn fieldPointer(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier, clicks: u8) !bool {
         if (self.rename_editor) |*editor| {
             if (button == .middle) return true;
             const rect = try fields.renameField(self);
@@ -1379,13 +1441,13 @@ pub const App = struct {
             return;
         };
         const caret: render.Rect = .{ .x = @intFromFloat(@floor(anchor.x)), .y = @intFromFloat(@floor(anchor.y)), .width = @intFromFloat(@ceil(anchor.width)), .height = @intFromFloat(@ceil(anchor.height)) };
-        if (active and self.focused and std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) self.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.context_cause);
+        if (!win32 and active and self.focused and std.meta.eql(visible.intersect(caret), @as(?render.Rect, caret))) self.wayland.painted_context = try FieldContext.capture(self.field_epoch, bytes, edit.*, anchor, self.scale, self.width, self.height, self.wayland.context_cause);
     }
 
     // Terminal input is a worker occurrence, not an editor over echoed
     // PTY output. Never offer history, prompt bytes or screen contents.
     fn terminalImeOwner(self: *App) ?*terminal.Terminal {
-        if (!self.focused or !self.workspace.running or self.window.closed or self.workspace.tab_count == 0 or
+        if (!self.focused or !self.workspace.running or self.windowClosed() or self.workspace.tab_count == 0 or
             self.overlay() or clipboard_ui.prompt(self) != null) return null;
         const p = self.pane();
         const owner = p.owner orelse return null;
@@ -1436,7 +1498,7 @@ pub const App = struct {
                 const child = try sink.canvas.child(visible);
                 try child.fill(rgb(colors.panel));
                 try self.ui_painter.draw(child, @errorName(failure), rgb(colors.accent), 0, 0);
-                self.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.context_cause);
+                self.wayland.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.wayland.context_cause);
                 return;
             };
             const width = self.ui_painter.logicalPosition(try content.line.width());
@@ -1450,13 +1512,13 @@ pub const App = struct {
             try child.fill(rgb(colors.panel));
             anchor = try retained.paint(self.ui_painter, child, "", &view, &self.preedit, "", colors, self.scale, true, true);
         }
-        self.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.context_cause);
+        self.wayland.painted_context = FieldContext.captureTerminal(self.field_epoch, owner.occurrenceIdentity(), anchor, self.scale, self.width, self.height, self.wayland.context_cause);
     }
 
     fn admitProviderEdit(self: *App, held: api.ime.Field, tx: *const api.ime.Transaction, edit: *widgets.Text, bytes: []u8, len: *usize) !?ime.Prepared {
         if (!std.meta.eql(held, tx.field)) return null;
         if (tx.batch.before != 0 or tx.batch.after != 0) {
-            const published = if (self.published_context) |*value| value else return error.NoImeSurroundingText;
+            const published = if (self.wayland.published_context) |*value| value else return error.NoImeSurroundingText;
             try published.surrounding.guardDeletion(bytes[0..len.*], edit.*, &tx.batch);
         }
         return ime.applyEditor(held, tx, edit, bytes, len);
@@ -1464,16 +1526,16 @@ pub const App = struct {
 
     fn providerEvent(self: *App, event: *const api.ime.Event) !void {
         switch (event.*) {
-            .enter => self.window.invalidate(),
+            .enter => self.invalidate(),
             .leave => |focus| {
-                if (self.ime_field) |held| if (std.meta.eql(held.field.focus, focus)) {
-                    self.ime_field = null;
+                if (self.wayland.ime_field) |held| if (std.meta.eql(held.field.focus, focus)) {
+                    self.wayland.ime_field = null;
                     self.retireFieldPresentation();
-                    self.window.invalidate();
+                    self.invalidate();
                 };
             },
             .transaction => |*tx| {
-                const held = self.ime_field orelse return;
+                const held = self.wayland.ime_field orelse return;
                 if (held.epoch != self.field_epoch or !self.focused or !std.meta.eql(held.field, tx.field)) return;
                 var next = self.preedit;
                 if (held.worker) |worker| {
@@ -1485,9 +1547,9 @@ pub const App = struct {
                     self.preedit = next;
                     if (changed or (admitted.commit != null and admitted.commit.?.len != 0)) {
                         self.display.input.cancelActiveRepeat();
-                        self.context_cause = .input_method;
-                        self.painted_context = null;
-                        self.window.invalidate();
+                        self.wayland.context_cause = .input_method;
+                        self.wayland.painted_context = null;
+                        self.invalidate();
                     }
                     return;
                 }
@@ -1562,9 +1624,9 @@ pub const App = struct {
                 self.preedit = next;
                 if (changed or preedit_changed) {
                     self.keyboard.beginComposition();
-                    self.context_cause = .input_method;
-                    self.painted_context = null;
-                    self.window.invalidate();
+                    self.wayland.context_cause = .input_method;
+                    self.wayland.painted_context = null;
+                    self.invalidate();
                 }
             },
         }
@@ -1574,46 +1636,46 @@ pub const App = struct {
         const focus = self.display.input.imeFocus();
         const worker: ?u64 = if (self.terminalImeOwner()) |owner| owner.occurrenceIdentity() else null;
         const eligible = self.focused and clipboard_ui.prompt(self) == null and (self.overlay() or worker != null);
-        if (self.ime_field) |held| {
+        if (self.wayland.ime_field) |held| {
             if (focus == null or !std.meta.eql(held.field.focus, focus.?)) {
-                self.ime_field = null;
+                self.wayland.ime_field = null;
                 self.retireFieldPresentation();
-                self.window.invalidate();
+                self.invalidate();
             } else if (held.epoch != self.field_epoch or !eligible or held.worker != worker) {
                 if (held.epoch == self.field_epoch) {
                     self.retireFieldPresentation();
-                    self.window.invalidate();
+                    self.invalidate();
                 }
                 self.display.disableIme(held.field) catch |failure| switch (failure) {
                     error.ImeTransitionPending => return,
                     else => return failure,
                 };
-                self.ime_field = null;
-                self.published_context = null;
+                self.wayland.ime_field = null;
+                self.wayland.published_context = null;
             }
         }
         if (focus == null or !eligible or self.display.input.imeTransitionPending() or self.window.dirty) return;
-        const context = self.painted_context orelse {
+        const context = self.wayland.painted_context orelse {
             // No admitted visual geometry: retire provider authority
             // rather than inventing a candidate anchor.
-            if (self.ime_field) |held| {
+            if (self.wayland.ime_field) |held| {
                 self.retireFieldPresentation();
                 self.display.disableIme(held.field) catch |failure| switch (failure) {
                     error.ImeTransitionPending => return,
                     else => return failure,
                 };
-                self.ime_field = null;
-                self.window.invalidate();
+                self.wayland.ime_field = null;
+                self.invalidate();
             }
             return;
         };
         if (context.epoch != self.field_epoch or context.worker != worker) return;
-        if (self.ime_field) |held| {
-            if (self.published_context) |*published| {
+        if (self.wayland.ime_field) |held| {
+            if (self.wayland.published_context) |*published| {
                 if (std.meta.eql(published.*, context)) return;
                 if (published.surrounding.available != context.surrounding.available) {
                     self.retireFieldPresentation();
-                    self.window.invalidate();
+                    self.invalidate();
                     return;
                 }
             }
@@ -1623,14 +1685,14 @@ pub const App = struct {
                 error.ImeTransitionPending => return,
                 else => return failure,
             };
-            self.ime_field = .{ .field = field, .epoch = self.field_epoch, .worker = worker };
+            self.wayland.ime_field = .{ .field = field, .epoch = self.field_epoch, .worker = worker };
         }
-        self.published_context = context;
+        self.wayland.published_context = context;
     }
 
     fn finishModifier(self: *App) !void {
-        if (self.adapter.finishFence()) |fact| {
-            self.sync_covers_modifier = false;
+        if (self.wayland.adapter.finishFence()) |fact| {
+            self.wayland.sync_covers_modifier = false;
             // zig-audit: acknowledge discard
             // reason: Modifier transitions never arm repeat.
             _ = try self.route(&fact);
@@ -1655,16 +1717,72 @@ pub const App = struct {
         };
     }
 
+    /// Retire every gesture whose native pointer occurrence has ended.
+    pub fn pointerLeave(self: *App) !void {
+        try Gestures.finishPointer(self);
+        Gestures.cancelPaneDrag(self);
+        self.wheel.reset();
+        self.hover_point = null;
+        self.settings_scroll_grab = null;
+        self.color_drag = null;
+        if (self.chooser) |chooser| chooser.list.hovered = null;
+        if (self.settings_editor) |*editor| editor.list.hovered = null;
+        if (self.palette) |*value| value.list.hovered = null;
+        self.chrome_pressed = .none;
+        self.window_grab = false;
+        self.consume_left_release = false;
+    }
+
+    /// Apply logical pointer motion to the current editor or terminal gesture.
+    pub fn pointerMotion(self: *App, x: f32, y: f32, mods: VT.InputModifier) !void {
+        self.hover_point = .{ .x = x, .y = y };
+        if (self.window_grab or self.chrome_pressed != .none) return;
+        if (self.chooser != null) {
+            font_chooser.chooserHover(self, x, y);
+            return;
+        }
+        if (self.settings_editor != null) {
+            if (self.settings_scroll_grab != null) settings_input.settingsScrollbarMove(self, y) else if (self.color_drag) |channel| {
+                self.localFieldChange();
+                try settings_input.colorPoint(self, channel, x);
+            } else try settings_input.settingsHover(self, x, y);
+            return;
+        }
+        if (self.palette != null) {
+            try picker.paletteHover(self, x, y);
+            return;
+        }
+        if (self.rename_editor == null and !try Gestures.moveGesture(self, x, y, mods)) try Gestures.terminalMotion(self, x, y, mods);
+    }
+
+    /// Complete the held logical gesture and any settings edit.
+    pub fn pointerRelease(self: *App, x: f32, y: f32, button: VT.MouseButton, mods: VT.InputModifier) !void {
+        if (button == .left and self.settings_scroll_grab != null) {
+            settings_input.settingsScrollbarMove(self, y);
+            self.settings_scroll_grab = null;
+        }
+        if (button == .left and self.color_drag != null) {
+            const channel = self.color_drag.?;
+            self.color_drag = null;
+            self.localFieldChange();
+            try settings_input.colorPoint(self, channel, x);
+        }
+        try Gestures.pointerBodyUp(self, x, y, button, mods);
+    }
+
+    /// Route a bounded vertical wheel sample to its current local owner.
+    pub fn pointerScroll(self: *App, scroll: pointer.Scroll) !void {
+        if (self.rename_editor != null) self.wheel.reset() else if (self.chooser != null) font_chooser.chooserScroll(self, scroll.detents()) else if (self.settings_editor != null) try settings_input.settingsWheel(self, scroll) else if (self.palette != null) try picker.paletteScroll(self, scroll.detents()) else try Gestures.wheelTerminal(self, scroll);
+    }
+
     fn pointerFact(self: *App, event: api.input.Event) !void {
         if (self.clipboardPointer(event)) return;
-        if (try self.axes.observe(event)) |batch| {
+        if (try self.wayland.axes.observe(event)) |batch| {
             if (batch.samples.len != 0) {
-                if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
+                if (!self.overlay() and self.wayland.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
             }
             if (batch.reset_before) self.wheel.reset();
-            for (batch.samples) |scroll| {
-                if (self.rename_editor != null) self.wheel.reset() else if (self.chooser != null) font_chooser.chooserScroll(self, scroll.detents()) else if (self.settings_editor != null) try settings_input.settingsWheel(self, scroll) else if (self.palette != null) try picker.paletteScroll(self, scroll.detents()) else try Gestures.wheelTerminal(self, scroll);
-            }
+            for (batch.samples) |scroll| try self.pointerScroll(scroll);
             if (batch.reset_after) self.wheel.reset();
         }
         const mods = key.modifiers(event.pointer_modifiers);
@@ -1673,42 +1791,8 @@ pub const App = struct {
                 self.hover_point = .{ .x = mouse.logical(e.at.x), .y = mouse.logical(e.at.y) };
                 self.consume_left_release = false;
             },
-            .pointer_leave => {
-                try Gestures.finishPointer(self);
-                Gestures.cancelPaneDrag(self);
-                self.wheel.reset();
-                self.hover_point = null;
-                self.settings_scroll_grab = null;
-                self.color_drag = null;
-                if (self.chooser) |chooser| chooser.list.hovered = null;
-                if (self.settings_editor) |*editor| editor.list.hovered = null;
-                if (self.palette) |*value| value.list.hovered = null;
-                self.chrome_pressed = .none;
-                self.window_grab = false;
-                self.consume_left_release = false;
-            },
-            .motion => |e| {
-                const x = mouse.logical(e.at.x);
-                const y = mouse.logical(e.at.y);
-                self.hover_point = .{ .x = x, .y = y };
-                if (self.window_grab or self.chrome_pressed != .none) return;
-                if (self.chooser != null) {
-                    font_chooser.chooserHover(self, x, y);
-                    return;
-                }
-                if (self.settings_editor != null) {
-                    if (self.settings_scroll_grab != null) settings_input.settingsScrollbarMove(self, y) else if (self.color_drag) |channel| {
-                        self.localFieldChange();
-                        try settings_input.colorPoint(self, channel, x);
-                    } else try settings_input.settingsHover(self, x, y);
-                    return;
-                }
-                if (self.palette != null) {
-                    try picker.paletteHover(self, x, y);
-                    return;
-                }
-                if (self.rename_editor == null and !try Gestures.moveGesture(self, x, y, mods)) try Gestures.terminalMotion(self, x, y, mods);
-            },
+            .pointer_leave => try self.pointerLeave(),
+            .motion => |e| try self.pointerMotion(mouse.logical(e.at.x), mouse.logical(e.at.y), mods),
             .button => |b| {
                 const button = mouse.button(b.code) orelse return;
                 const x = mouse.logical(b.at.x);
@@ -1718,7 +1802,7 @@ pub const App = struct {
                     return;
                 }
                 if (b.pressed) {
-                    if (!self.overlay() and self.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
+                    if (!self.overlay() and self.wayland.ime_field != null) self.retireFieldPresentation() else self.cancelClipboardRead();
                     if (try self.fieldPointer(x, y, button, mods, b.clicks)) return;
                     if (try Gestures.continueCapture(self, x, y, button, mods)) return;
                     if (button == .left and self.drag == .none) {
@@ -1759,17 +1843,7 @@ pub const App = struct {
                         }
                         return;
                     }
-                    if (button == .left and self.settings_scroll_grab != null) {
-                        settings_input.settingsScrollbarMove(self, y);
-                        self.settings_scroll_grab = null;
-                    }
-                    if (button == .left and self.color_drag != null) {
-                        const channel = self.color_drag.?;
-                        self.color_drag = null;
-                        self.localFieldChange();
-                        try settings_input.colorPoint(self, channel, x);
-                    }
-                    try Gestures.pointerBodyUp(self, x, y, button, mods);
+                    try self.pointerRelease(x, y, button, mods);
                 }
             },
             else => {},
@@ -1778,9 +1852,9 @@ pub const App = struct {
 
     fn drain(self: *App) !void {
         self.observeClipboard();
-        if ((self.clipboard_displayed != null or self.clipboard_candidate != null) and !self.clipboardGeometryCurrent()) {
-            self.clipboard_displayed = null;
-            self.clipboard_press = null;
+        if ((self.wayland.clipboard_displayed != null or self.wayland.clipboard_candidate != null) and !self.clipboardGeometryCurrent()) {
+            self.wayland.clipboard_displayed = null;
+            self.wayland.clipboard_press = null;
             self.retireClipboardPresentation();
         }
         while (self.display.input.popDeliveryFor(self.window.surface)) |delivery| {
@@ -1792,29 +1866,29 @@ pub const App = struct {
                         if (batch.before != 0 or batch.after != 0 or batch.commit.length != 0 or batch.preedit.text.length != 0 or self.preedit.len != 0)
                             self.cancelClipboardRead();
                     }
-                    if (self.adapter.needsFence()) try self.finishModifier();
+                    if (self.wayland.adapter.needsFence()) try self.finishModifier();
                     self.providerEvent(&provider) catch |failure| self.report(failure);
                     continue;
                 },
                 .input => |event| event,
             };
             // Non-owning pointer activity is not a keyboard fence.
-            if (self.adapter.needsFence()) switch (event.value) {
+            if (self.wayland.adapter.needsFence()) switch (event.value) {
                 .key, .keyboard_enter, .keyboard_leave, .keyboard_map, .inherited_release, .button => try self.finishModifier(),
                 else => {},
             };
-            self.clipboard_trigger = event.dataTrigger();
-            defer self.clipboard_trigger = null;
-            if (self.clipboard_approval != null and (self.clipboard_trigger != null or event.value == .keyboard_map or event.value == .pointer_leave))
-                self.clipboardSuperseded(self.clipboard_approval.?.ticket.location);
+            self.wayland.clipboard_trigger = event.dataTrigger();
+            defer self.wayland.clipboard_trigger = null;
+            if (self.wayland.clipboard_approval != null and (self.wayland.clipboard_trigger != null or event.value == .keyboard_map or event.value == .pointer_leave))
+                self.clipboardSuperseded(self.wayland.clipboard_approval.?.ticket.location);
             // Keep the delivered occurrence for asynchronous terminal output.
             // Window owns the serial and consumes it once per selection.
             if (self.broker) |broker| {
-                if (self.clipboard_trigger) |trigger| {
-                    self.osc52_trigger = trigger;
+                if (self.wayland.clipboard_trigger) |trigger| {
+                    self.wayland.osc52_trigger = trigger;
                     broker.setWriteTicket(trigger.ticket);
                 } else if (event.value == .keyboard_map or event.value == .pointer_leave) {
-                    self.osc52_trigger = null;
+                    self.wayland.osc52_trigger = null;
                     broker.setWriteTicket(0);
                 }
             }
@@ -1825,26 +1899,26 @@ pub const App = struct {
                 },
                 .keyboard_leave => {
                     try self.loseKeyboard();
-                    try self.adapter.retireOccurrence(&self.keyboard);
+                    try self.wayland.adapter.retireOccurrence(&self.keyboard);
                     self.focused = false;
                 },
                 .keyboard_map => |map| {
                     self.retireFieldPresentation();
-                    try self.adapter.replaceMap(&self.keyboard, map.modifiers);
+                    try self.wayland.adapter.replaceMap(&self.keyboard, map.modifiers);
                 },
                 .inherited_release => |m| {
-                    try self.adapter.inheritedRelease(m);
-                    self.keyboard.observeModifiers(self.adapter.modifierState());
+                    try self.wayland.adapter.inheritedRelease(m);
+                    self.keyboard.observeModifiers(self.wayland.adapter.modifierState());
                 },
                 .modifiers => |m| {
-                    if (try self.adapter.observe(m)) |fact| {
-                        self.sync_covers_modifier = false;
+                    if (try self.wayland.adapter.observe(m)) |fact| {
+                        self.wayland.sync_covers_modifier = false;
                         // zig-audit: acknowledge discard
                         // reason: Resolved modifiers are not repeat candidates.
                         _ = try self.route(&fact);
-                    } else self.keyboard.observeModifiers(self.adapter.modifierState());
+                    } else self.keyboard.observeModifiers(self.wayland.adapter.modifierState());
                 },
-                .key => |k| if (try self.adapter.key(&k)) |fact| {
+                .key => |k| if (try self.wayland.adapter.key(&k)) |fact| {
                     if (try self.route(&fact)) {
                         // zig-audit: acknowledge discard
                         // reason: False denotes an explicitly declined/stale repeat ticket.
@@ -1853,16 +1927,16 @@ pub const App = struct {
                 },
                 else => self.pointerFact(event) catch |failure| self.report(failure),
             }
-            self.window.invalidate();
+            self.invalidate();
         }
-        if (self.pending_sync and self.display.sync == null) {
-            self.pending_sync = false;
-            if (self.sync_covers_modifier) try self.finishModifier();
+        if (self.wayland.pending_sync and self.display.sync == null) {
+            self.wayland.pending_sync = false;
+            if (self.wayland.sync_covers_modifier) try self.finishModifier();
         }
-        if (self.adapter.needsFence() and !self.pending_sync) {
+        if (self.wayland.adapter.needsFence() and !self.wayland.pending_sync) {
             try self.display.barrier();
-            self.pending_sync = true;
-            self.sync_covers_modifier = true;
+            self.wayland.pending_sync = true;
+            self.wayland.sync_covers_modifier = true;
         }
         self.armClipboardConsent();
     }
@@ -1872,7 +1946,7 @@ pub const App = struct {
         if (scale == self.scale) return;
         const replacement = try painter(self.renderer, self.fonts, scale);
         self.retireWorkspace();
-        self.painted_context = null;
+        if (!win32) self.wayland.painted_context = null;
         self.ui_painter.deinit();
         self.ui_painter = replacement;
         self.scale = scale;
@@ -1908,7 +1982,8 @@ pub const App = struct {
         }
     }
 
-    fn prepare(self: *App, width: f32, height: f32, scale: f32) !void {
+    /// Prepare the exact visible pane cuts and chrome for the selected surface geometry.
+    pub fn prepare(self: *App, width: f32, height: f32, scale: f32) !void {
         try self.configure(width, height, scale);
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
@@ -1948,7 +2023,8 @@ pub const App = struct {
         }
         try self.header.prepare(self);
     }
-    fn paint(self: *App, pixels: render.Target) !void {
+    /// Paint the shared scene into one admitted CPU render target.
+    pub fn paint(self: *App, pixels: render.Target) !void {
         const colors = try self.uiPalette();
         const drawing = try self.renderer.begin(pixels, null);
         // zig-audit: acknowledge catch_unreachable
@@ -1961,7 +2037,7 @@ pub const App = struct {
         const root = try drawing.canvas();
         const sink = Chrome{ .app = self, .canvas = root, .painter = self.ui_painter, .scale = self.scale };
         self.cursor_deadline = null;
-        self.painted_context = null;
+        if (!win32) self.wayland.painted_context = null;
         self.field_used = false;
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
@@ -1998,7 +2074,7 @@ pub const App = struct {
                     try sink.fill(bar.track, if (dragging or self.isHovered(bar.track)) Palette.hover(colors.idle) else colors.idle);
                     try sink.fill(bar.thumb, if (dragging or self.isHovered(bar.thumb)) Palette.hover(colors.border) else colors.border);
                 };
-                if (focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
+                if (!win32 and focused and p.graphics_failure == null) try self.paintTerminalIme(sink, p, cut, status, bounds);
             }
             if (p.finder) |*editor| {
                 const field = gestures.findField(rect);
@@ -2050,22 +2126,27 @@ pub const App = struct {
             try settings_paint.drawSettings(self, &settings_sink);
         }
         if (!self.field_used) self.retireWorkspace();
-        var consent_sink = sink;
-        self.clipboard_painted = try clipboard_ui.draw(self, &consent_sink);
+        if (!win32) {
+            var consent_sink = sink;
+            self.wayland.clipboard_painted = try clipboard_ui.draw(self, &consent_sink);
+        }
     }
-    fn presented(self: *App) void {
-        if (self.clipboard_painted) |consent| {
-            if (!std.meta.eql(self.clipboard_displayed, @as(?clipboard_ui.Consent, consent))) {
-                self.clipboard_displayed = null;
-                self.clipboard_press = null;
-                self.clipboard_candidate = consent;
-                self.clipboard_configures = self.window.configures;
-                self.clipboard_scale = self.window.scale;
+    /// Give visible terminal workers publication credit after presentation.
+    pub fn presented(self: *App) void {
+        if (!win32) {
+            if (self.wayland.clipboard_painted) |consent| {
+                if (!std.meta.eql(self.wayland.clipboard_displayed, @as(?clipboard_ui.Consent, consent))) {
+                    self.wayland.clipboard_displayed = null;
+                    self.wayland.clipboard_press = null;
+                    self.wayland.clipboard_candidate = consent;
+                    self.wayland.clipboard_configures = self.window.configures;
+                    self.wayland.clipboard_scale = self.window.scale;
+                }
+            } else {
+                self.wayland.clipboard_displayed = null;
+                self.wayland.clipboard_press = null;
+                self.wayland.clipboard_candidate = null;
             }
-        } else {
-            self.clipboard_displayed = null;
-            self.clipboard_press = null;
-            self.clipboard_candidate = null;
         }
         for (self.tab().panes, 0..) |maybe, i| if (maybe) |p| {
             // A GPU admission banner earns normal credit for subsequent
@@ -2074,10 +2155,10 @@ pub const App = struct {
         };
     }
     fn publishOsc52(self: *App, owner: *terminal.Terminal, sets: terminal.ClipboardSets) void {
-        const trigger = self.osc52_trigger orelse return;
+        const trigger = self.wayland.osc52_trigger orelse return;
         const broker = self.broker orelse return;
         if (broker.writeTicket(owner.occurrenceIdentity()) != trigger.ticket) return;
-        inline for (.{ sets.clipboard, sets.primary }, .{ &self.clipboard, &self.primary }) |pending, channel| {
+        inline for (.{ sets.clipboard, sets.primary }, .{ &self.wayland.clipboard, &self.wayland.primary }) |pending, channel| {
             if (pending) |set| {
                 if (set.ticket == trigger.ticket) {
                     if (channel.*) |*selection| selection.publishOsc52(trigger, set.bytes) catch |failure| self.report(failure);
@@ -2088,15 +2169,15 @@ pub const App = struct {
 
     /// Deliver queued worker consequences before a retiring pane loses its owner.
     pub fn consequences(self: *App) !void {
-        try self.display.serviceActivation();
+        if (!win32) try self.display.serviceActivation();
         var attention = false;
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |p| if (p) |value| if (value.owner) |owner| {
             const sets = owner.takeClipboardSets();
             defer sets.deinit();
-            if (sets.clipboard != null or sets.primary != null) self.publishOsc52(owner, sets);
+            if (!win32 and (sets.clipboard != null or sets.primary != null)) self.publishOsc52(owner, sets);
             if (owner.takeAttention()) attention = true;
         };
-        if (attention and !self.focused) {
+        if (!win32 and attention and !self.focused) {
             // zig-audit: acknowledge discard
             // reason: Window owns the exact pending/coalesced token receipt; no caller serial or focus grant.
             _ = self.display.requestAttention(self.window.surface) catch |failure| {
@@ -2105,7 +2186,8 @@ pub const App = struct {
             };
         }
     }
-    fn deadline(self: *const App, earliest: u64, paint_clock_eligible: bool) u64 {
+    /// Combine the host deadline with eligible app-owned paint and gesture clocks.
+    pub fn deadline(self: *const App, earliest: u64, paint_clock_eligible: bool) u64 {
         var due = earliest;
         if (paint_clock_eligible) {
             if (self.cursor_deadline) |d| due = @min(due, d * ms);
@@ -2118,12 +2200,15 @@ pub const App = struct {
         };
         return due;
     }
-    fn deinit(self: *App) void {
+    /// Retire editors, panes and painter before the host releases their borrowed resources.
+    pub fn deinit(self: *App) void {
         self.setClipboardFocus(null);
-        if (self.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
-        self.clipboard = null;
-        if (self.primary) |*primary| primary.close() catch |failure| std.log.err("retire primary selection: {s}", .{@errorName(failure)});
-        self.primary = null;
+        if (!win32) {
+            if (self.wayland.clipboard) |*clipboard| clipboard.close() catch |failure| std.log.err("retire clipboard: {s}", .{@errorName(failure)});
+            self.wayland.clipboard = null;
+            if (self.wayland.primary) |*primary| primary.close() catch |failure| std.log.err("retire primary selection: {s}", .{@errorName(failure)});
+            self.wayland.primary = null;
+        }
         if (self.chooser != null) font_chooser.releaseChooser(self);
         settings_input.discardSettings(self);
         for (self.workspace.tabs[0..self.workspace.tab_count]) |value| workspace.destroyTab(self, value.?);
@@ -2140,6 +2225,11 @@ pub const App = struct {
     }
 };
 
+/// Open the selected CPU renderer with the common host texture budget.
+pub fn openCpuRenderer() !*Renderer {
+    return Renderer.init(allocator, .{ .backend = .cpu, .limits = .{ .max_textures = 64 * 260 + 256, .max_texture_bytes = 64 * 1024 * 1024, .max_total_texture_bytes = 256 * 1024 * 1024 } });
+}
+
 // Each surface owns its own export pool and borrows the process renderer.
 const Presentation = struct {
     renderer: *Renderer,
@@ -2151,12 +2241,8 @@ const Presentation = struct {
         return .{ .width = dimensions.width, .height = dimensions.height };
     }
 
-    fn openRenderer(surface: *W.Surface, host: *Host) !*Renderer {
-        if (comptime !gpu_window) return Renderer.init(allocator, .{ .backend = .cpu, .limits = .{
-            .max_textures = 64 * 260 + 256,
-            .max_texture_bytes = 64 * 1024 * 1024,
-            .max_total_texture_bytes = 256 * 1024 * 1024,
-        } });
+    fn openRenderer(surface: *W.Surface, host: *WaylandHost) !*Renderer {
+        if (comptime !gpu_window) return openCpuRenderer();
         if (comptime backend == .gles) {
             const read = host.init.environ_map.get("HOWL_GLES_READ") orelse return error.GlesReadRequired;
             const destination_read = std.meta.stringToEnum(graphics.DestinationRead, read) orelse return error.InvalidGlesRead;
@@ -2227,7 +2313,7 @@ const Presentation = struct {
         return surface.canDraw();
     }
 
-    fn acquire(self: *Presentation, app: *App, host: *Host) !Admission {
+    fn acquire(self: *Presentation, app: *App, host: *WaylandHost) !Admission {
         const paint = canPaint(app.window) and app.window.dirty;
         if (comptime !gpu_window) return if (paint) .{ .ready = {} } else .idle;
 
@@ -2330,7 +2416,7 @@ const Window = struct {
         allocator.destroy(self);
     }
 
-    fn start(self: *Window, host: *Host) !void {
+    fn start(self: *Window, host: *WaylandHost) !void {
         if (try api.wait.nowNs() >= self.startup_deadline) return error.DisplayTimeout;
         const display = self.display;
         if (!display.ready()) return;
@@ -2344,24 +2430,24 @@ const Window = struct {
         const renderer = host.renderer.?;
         self.presentation = .{ .renderer = renderer };
         const app = &self.app;
-        app.* = .{ .init = host.init, .configuration = &self.configuration, .fonts = &self.fonts, .display = display, .window = surface, .renderer = renderer, .wake_descriptor = self.fd, .bindings = try bindings_module.Bindings.fromOverrides(self.configuration.value.keybindings), .ui_painter = try painter(renderer, &self.fonts, 1) };
+        app.* = try App.create(host.init, &self.configuration, &self.fonts, display, surface, renderer, self.fd, 1);
         errdefer app.deinit();
-        app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
+        app.wayland.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
             error.ClipboardUnavailable, error.SeatRequired => null,
             else => return failure,
         };
-        app.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
+        app.wayland.primary = selection_clipboard.Primary.open(display) catch |failure| switch (failure) {
             error.PrimarySelectionUnavailable, error.SeatRequired => null,
             else => return failure,
         };
-        self.broker.paste_events = app.clipboard != null;
-        if (app.clipboard != null or app.primary != null) app.broker = &self.broker;
+        self.broker.paste_events = app.wayland.clipboard != null;
+        if (app.wayland.clipboard != null or app.wayland.primary != null) app.broker = &self.broker;
         app.now = try api.wait.nowNs();
         try workspace.createTab(app, self.selection.profile, null, self.selection.origin);
         self.live = true;
     }
 
-    fn turn(self: *Window, host: *Host) !void {
+    fn turn(self: *Window, host: *WaylandHost) !void {
         self.scheduled = false;
         if (self.surface) |surface| if (surface.closed) return;
         if (!self.live) {
@@ -2371,7 +2457,7 @@ const Window = struct {
         const app = &self.app;
         const surface = app.window;
         app.now = try api.wait.nowNs();
-        if (!self.display.input.hasFor(surface.surface) and !app.adapter.needsFence()) {
+        if (!self.display.input.hasFor(surface.surface) and !app.wayland.adapter.needsFence()) {
             if (try self.display.advanceRepeat(app.now, repeatAllowed)) surface.invalidate();
         }
         try app.drain();
@@ -2420,8 +2506,8 @@ const Pending = struct {
             // Do not spin on an expired paint clock behind a frame callback.
             self.deadline = app.deadline(due, !app.window.dirty or (Presentation.canPaint(app.window) and !window.blocked));
             fds[1] = .{ .fd = window.fd, .events = linux.POLL.IN, .revents = 0 };
-            if (app.clipboard) |*channel| try channel.interests(fds[2..][0..selection_fds], &self.deadline);
-            if (app.primary) |*channel| try channel.interests(fds[2 + selection_fds ..][0..selection_fds], &self.deadline);
+            if (app.wayland.clipboard) |*channel| try channel.interests(fds[2..][0..selection_fds], &self.deadline);
+            if (app.wayland.primary) |*channel| try channel.interests(fds[2 + selection_fds ..][0..selection_fds], &self.deadline);
             if (gpu_window and !app.window.closed and try window.presentation.frames.interests(app.window, try Presentation.extent(app.window), window.blocked, fds[2 + 2 * selection_fds ..])) window.scheduled = true;
         }
         if (window.scheduled) return;
@@ -2452,7 +2538,7 @@ const Pending = struct {
     }
 };
 
-const Host = struct {
+const WaylandHost = struct {
     init: std.process.Init,
     domain: api.Domain = api.Domain.init(window_limit),
     render_node: ?[:0]const u8 = null,
@@ -2460,7 +2546,7 @@ const Host = struct {
     windows: [window_limit]?*Window = @splat(null),
     count: usize = 0,
 
-    fn deinit(self: *Host) void {
+    fn deinit(self: *WaylandHost) void {
         for (self.windows) |entry| if (entry) |window| window.destroy();
         if (self.renderer) |renderer| {
             if (gpu_window) renderer.deinit() catch |failure| std.debug.panic("renderer retirement: {t}", .{failure}) else renderer.deinit();
@@ -2468,7 +2554,7 @@ const Host = struct {
         self.domain.deinit() catch |failure| std.debug.panic("display domain retirement: {t}", .{failure});
     }
 
-    fn open(self: *Host, request: cli.Launch) !void {
+    fn open(self: *WaylandHost, request: cli.Launch) !void {
         const slot = for (&self.windows) |*entry| {
             if (entry.* == null) break entry;
         } else return error.WindowLimit;
@@ -2493,7 +2579,7 @@ const Host = struct {
     }
 
     // All windows share one device budget. No frame is recording here.
-    fn evictOptional(self: *Host) !bool {
+    fn evictOptional(self: *WaylandHost) !bool {
         var evicted = false;
         for (self.windows) |entry| {
             const window = entry orelse continue;
@@ -2507,13 +2593,13 @@ const Host = struct {
         return evicted;
     }
 
-    fn close(self: *Host, entry: *?*Window) void {
+    fn close(self: *WaylandHost, entry: *?*Window) void {
         entry.*.?.destroy();
         entry.* = null;
         self.count -= 1;
     }
 
-    fn wait(self: *Host) !void {
+    fn wait(self: *WaylandHost) !void {
         var pending: [window_limit]Pending = @splat(.{});
         defer for (self.windows, &pending) |entry, *p| {
             if (entry) |window| p.cancel(window.display);
@@ -2544,7 +2630,7 @@ const Host = struct {
         }
     }
 
-    fn serve(self: *Host) !void {
+    fn serve(self: *WaylandHost) !void {
         while (self.count != 0) {
             for (&self.windows) |*entry| {
                 const window = entry.* orelse continue;
@@ -2607,14 +2693,14 @@ noinline fn dispatchArguments(init: std.process.Init) !u8 {
 
 fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     var init = initial;
-    const win32 = @import("builtin").os.tag == .windows;
     const inherited = if (win32) init.minimal.environ else try workspace.profileEnvironment(allocator, init.environ_map, &.{});
     defer if (!win32) inherited.block.deinit(allocator);
     var threaded = std.Io.Threaded.init(allocator, .{ .environ = inherited });
     defer threaded.deinit();
     init.minimal.environ = inherited;
     init.io = threaded.io();
-    var host: Host = .{ .init = init };
+    if (win32) return @import("win32_host.zig").serve(init, request);
+    var host: WaylandHost = .{ .init = init };
     defer host.deinit();
     host.open(request) catch |failure| return cli.writeError(init, @errorName(failure));
     try host.serve();
@@ -2622,6 +2708,7 @@ fn run(initial: std.process.Init, request: cli.Launch) !u8 {
 }
 
 test {
+    if (win32) return error.SkipZigTest;
     std.testing.refAllDecls(cli);
     std.testing.refAllDecls(field_view);
     std.testing.refAllDecls(canvas);
@@ -2646,6 +2733,7 @@ test {
 }
 
 test "hover tracks stationary pointers, split junctions, grabs and modal fields" {
+    if (win32) return error.SkipZigTest;
     var cfg = config.Config.defaults(std.testing.allocator);
     defer cfg.deinit();
     cfg.value.hide_single_tab = true;
@@ -2691,6 +2779,7 @@ test "hover tracks stationary pointers, split junctions, grabs and modal fields"
 }
 
 test "painted context keeps committed scalar offsets and clamps physical anchor to surface" {
+    if (win32) return error.SkipZigTest;
     const bytes = "e\xcc\x81";
     const edit: widgets.Text = .{ .editor = try @import("wattle_ui_editor").Editor.init(bytes, 1, 0) };
     const context = try FieldContext.capture(7, bytes, edit, .{ .x = 321, .y = 15, .width = 1.5, .height = 27 }, 1.5, 214, 30, .other);
@@ -2702,6 +2791,7 @@ test "painted context keeps committed scalar offsets and clamps physical anchor 
 }
 
 test "terminal context exposes only the exact worker and bounded candidate geometry" {
+    if (win32) return error.SkipZigTest;
     const context = FieldContext.captureTerminal(9, 71, .{ .x = 321, .y = 15, .width = 1.5, .height = 27 }, 1.5, 214, 30, .other);
     const wire = context.wire();
     try std.testing.expectEqual(@as(?u64, 71), context.worker);
@@ -2713,6 +2803,7 @@ test "terminal context exposes only the exact worker and bounded candidate geome
 }
 
 test "shared configuration transaction stages the actual Wattle painter and workers before persistence" {
+    if (win32) return error.SkipZigTest;
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -2855,6 +2946,7 @@ pub fn testFonts(a: std.mem.Allocator) !fonts_module.Fonts {
     return fonts;
 }
 test "Local child keeps copied profile environment after caller retirement and terminal identity stays canonical" {
+    if (win32) return error.SkipZigTest;
     const a = std.testing.allocator;
     var parent = try std.process.Environ.createMap(std.testing.environ, a);
     defer parent.deinit();
@@ -2894,6 +2986,7 @@ test "Local child keeps copied profile environment after caller retirement and t
 }
 
 test "large discovered menus filter and page independently of saved settings" {
+    if (win32) return error.SkipZigTest;
     var configuration = config.Config.defaults(std.testing.allocator);
     defer configuration.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2949,6 +3042,7 @@ test "large discovered menus filter and page independently of saved settings" {
 }
 
 test "session visibility follows tab zoom and explicit window state not focus" {
+    if (win32) return error.SkipZigTest;
     var first: workspace.Tab = .{ .recipe = undefined };
     var second: workspace.Tab = .{ .recipe = undefined };
     const split_slot = try first.tree.split(.horizontal);
@@ -2977,6 +3071,7 @@ test "session visibility follows tab zoom and explicit window state not focus" {
 }
 
 test "rename and preedit retire with the exact tab while notices expire once" {
+    if (win32) return error.SkipZigTest;
     var cfg = config.Config.defaults(std.testing.allocator);
     defer cfg.deinit();
     var display: W.Display = undefined;
@@ -3008,6 +3103,7 @@ test "rename and preedit retire with the exact tab while notices expire once" {
 }
 
 test "clipboard transfer refusals use the bounded window notice" {
+    if (win32) return error.SkipZigTest;
     var cfg = config.Config.defaults(std.testing.allocator);
     defer cfg.deinit();
     var display: W.Display = undefined;
@@ -3042,6 +3138,7 @@ test "clipboard transfer refusals use the bounded window notice" {
 }
 
 test "clipboard worker preserves ordered replies and revokes consent on focus loss" {
+    if (win32) return error.SkipZigTest;
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -3074,7 +3171,7 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     var app = try testApp(&display, &window, &cfg);
     app.init.io = threaded.io();
     app.broker = &broker;
-    app.clipboard_selection = .{ .known = null };
+    app.wayland.clipboard_selection = .{ .known = null };
     app.focused = true;
     var pane: Pane = .{ .owner = owner, .recipe = undefined, .canvas = undefined };
     var tab: workspace.Tab = .{ .recipe = undefined };
@@ -3115,11 +3212,11 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     const x = buttons.allow.x + 5;
     const y = buttons.allow.y + 5;
     try std.testing.expect(clipboard_ui.press(&app, x, y, true));
-    try std.testing.expect(app.clipboard_press == null);
+    try std.testing.expect(app.wayland.clipboard_press == null);
     try std.testing.expect(clipboard_ui.release(&app, x, y, true));
-    app.clipboard_displayed = .{ .ticket = first.ticket, .buttons = buttons };
+    app.wayland.clipboard_displayed = .{ .ticket = first.ticket, .buttons = buttons };
     try std.testing.expect(clipboard_ui.press(&app, x, y, false));
-    try std.testing.expect(app.clipboard_press == null);
+    try std.testing.expect(app.wayland.clipboard_press == null);
     try std.testing.expect(clipboard_ui.release(&app, x, y, true));
     try std.testing.expect(!app.admitClipboardApproval(first.ticket));
 
@@ -3141,17 +3238,18 @@ test "clipboard worker preserves ordered replies and revokes consent on focus lo
     const second = (try Helper.awaitNotice(&broker, owner, fd, .prompt)).prompt;
     try std.testing.expect(!broker.decide(first.ticket, .once, app.clipboardNow()));
     clipboard_ui.turn(&app);
-    app.clipboard_displayed = .{ .ticket = second.ticket, .buttons = buttons };
+    app.wayland.clipboard_displayed = .{ .ticket = second.ticket, .buttons = buttons };
     try std.testing.expect(clipboard_ui.press(&app, x, y, true));
-    try std.testing.expect(app.clipboard_press != null);
+    try std.testing.expect(app.wayland.clipboard_press != null);
     app.focused = false;
     clipboard_ui.syncClipboardFocus(&app);
-    try std.testing.expect(app.clipboard_press == null);
+    try std.testing.expect(app.wayland.clipboard_press == null);
     try std.testing.expect(!broker.decide(second.ticket, .once, app.clipboardNow()));
     try Helper.waitTitle(owner, threaded.io(), "DENIED");
 }
 
 test "drop survives a configure with unchanged geometry but never changes destination" {
+    if (win32) return error.SkipZigTest;
     var window: W.Surface = undefined;
     window.logical = .{ .width = 800, .height = 600 };
     window.scale = 120;
@@ -3169,6 +3267,7 @@ test "drop survives a configure with unchanged geometry but never changes destin
 }
 
 test "paint clock eligibility preserves the independent selection deadline" {
+    if (win32) return error.SkipZigTest;
     var cfg = config.Config.defaults(std.testing.allocator);
     defer cfg.deinit();
     var display: W.Display = undefined;
@@ -3190,6 +3289,7 @@ test "paint clock eligibility preserves the independent selection deadline" {
 }
 
 test "worker readiness schedules only its window and drains the wake" {
+    if (win32) return error.SkipZigTest;
     const fd = try wake.open();
     defer wake.close(fd);
     var pending = Pending{ .deadline = 10 };

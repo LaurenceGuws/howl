@@ -24,7 +24,7 @@ invariants:
   - exact bounds, errors, rollback, cleanup, and ownership remain explicit
 
 active:
-  - qualify the Win32 CPU window and presentation host over the independently qualified shared terminal worker
+  - qualify the Win32 CPU app host with its actual shared terminal worker, workspace, native input and presentation; extend exact Windows keyboard, managed IME, clipboard and desktop action capabilities
   - keep the basic native cursor path independently qualified: content reuse, clipped glyph recoloring, complete immutable publications and visible-pane pixel composition, with CPU and memory tradeoffs measured separately
   - qualify the Wattle CPU and Vulkan compute renderers over one terminal worker and immutable output contract
   - retain historical ABI and Flutter products only in Git history and immutable published releases

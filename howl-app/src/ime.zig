@@ -5,7 +5,7 @@ const std = @import("std");
 const window = @import("wattle_window");
 const shared = @import("wattle_ui_editor");
 const widgets = @import("widgets.zig");
-const keyboard = @import("keyboard.zig");
+const key_input = @import("input.zig");
 const terminal = @import("terminal.zig");
 
 /// Current transaction's presentation-only bytes and exact scalar
@@ -172,7 +172,7 @@ pub fn applyEditor(current: ?window.ime.Field, transaction: *const window.ime.Tr
 /// reinterpret provider byte deletions as PTY backspaces. A current
 /// commit uses the canonical text-only event, independent of any earlier
 /// physical key or stale shortcut text suppression.
-pub fn applyTerminal(current: ?window.ime.Field, transaction: *const window.ime.Transaction, router: *keyboard.Keyboard, owner: *terminal.Terminal) !?Prepared {
+pub fn applyTerminal(current: ?window.ime.Field, transaction: *const window.ime.Transaction, router: *key_input.AppKeyboard, owner: *terminal.Terminal) !?Prepared {
     const value = (try prepare(current, transaction)) orelse return null;
     if (value.before != 0 or value.after != 0) return error.NoTerminalSurroundingText;
     if (value.commit) |commit| {

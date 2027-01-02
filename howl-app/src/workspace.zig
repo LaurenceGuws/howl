@@ -206,7 +206,7 @@ pub fn destroyTab(self: *Host, value: *Tab) void {
 /// Observe tab, zoom and host visibility together.
 pub fn panePotentiallyVisible(self: *const Host, tab_index: usize, slot: usize) bool {
     const tree = &self.workspace.tabs[tab_index].?.tree;
-    return !self.window.closed and tab_index == self.workspace.active and (!tree.zoomed or slot == tree.active);
+    return self.windowVisible() and tab_index == self.workspace.active and (!tree.zoomed or slot == tree.active);
 }
 
 /// Apply existing visible-worker projection policy.
@@ -402,6 +402,7 @@ pub fn actionEnabled(self: *Host, action: keybindings.Action) bool {
         .reset_tab_title => self.tab().title.len != 0,
         .take_size_control => !self.pane().size_control,
         .stop_resizing => self.pane().size_control,
+        .new_window, .toggle_fullscreen => @import("builtin").os.tag != .windows,
         else => true,
     };
 }

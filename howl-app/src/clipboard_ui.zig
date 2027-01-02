@@ -43,10 +43,10 @@ pub fn wakeClipboardWorkers(self: *Host) void {
 pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
     const broker = self.broker orelse return;
     if (owner == null) {
-        self.clipboard_repeat = .initFill(null);
-        self.paste_offers = .initFill(null);
+        self.wayland.clipboard_repeat = .initFill(null);
+        self.wayland.paste_offers = .initFill(null);
     }
-    if (!broker.updateFocus(owner, .{ .clipboard = self.clipboard_selection.availability(), .primary = self.primary_selection.availability() }, self.clipboardNow())) return;
+    if (!broker.updateFocus(owner, .{ .clipboard = self.wayland.clipboard_selection.availability(), .primary = self.wayland.primary_selection.availability() }, self.clipboardNow())) return;
     reset(self);
     self.retireClipboardApproval();
     wakeClipboardWorkers(self);
@@ -57,8 +57,8 @@ pub fn setClipboardFocus(self: *Host, owner: ?u64) void {
 /// A newer selection revokes uncommitted clipboard work.
 pub fn clipboardSuperseded(self: *Host, location: @import("howl_vt").Terminal.KittyLocation) void {
     const broker = self.broker orelse return;
-    self.clipboard_repeat.set(location, null);
-    self.paste_offers.set(location, null);
+    self.wayland.clipboard_repeat.set(location, null);
+    self.wayland.paste_offers.set(location, null);
     if (!broker.supersede(location)) return;
     reset(self);
     self.retireClipboardApproval();
@@ -67,17 +67,18 @@ pub fn clipboardSuperseded(self: *Host, location: @import("howl_vt").Terminal.Ki
 
 fn reset(self: *Host) void {
     self.retireClipboardPresentation();
-    self.clipboard_input_prompt = null;
-    self.clipboard_displayed = null;
-    self.clipboard_press = null;
+    self.wayland.clipboard_input_prompt = null;
+    self.wayland.clipboard_displayed = null;
+    self.wayland.clipboard_press = null;
 }
 
 /// Reconcile broker focus with the exact live terminal occurrence,
 /// never granting the broker authority over another app editor.
 pub fn syncClipboardFocus(self: *Host) void {
+    if (@import("builtin").os.tag == .windows) return;
     if (self.broker == null) return;
     const owner: ?u64 = blk: {
-        if (!self.workspace.running or !self.focused or self.window.closed or self.workspace.tab_count == 0 or
+        if (!self.workspace.running or !self.focused or self.windowClosed() or self.workspace.tab_count == 0 or
             self.rename_editor != null or self.palette != null or self.settings_editor != null or
             self.chooser != null or self.pane().finder != null) break :blk null;
         const worker = self.pane().owner orelse break :blk null;
@@ -97,11 +98,11 @@ pub fn prompt(self: *Host) ?broker_module.Prompt {
 /// Retire held terminal input before the modal owns subsequent gestures.
 pub fn admitPrompt(self: *Host, value: broker_module.Prompt) void {
     const broker = self.broker orelse return;
-    if (std.meta.eql(self.clipboard_input_prompt, @as(?broker_module.Ticket, value.ticket))) return;
+    if (std.meta.eql(self.wayland.clipboard_input_prompt, @as(?broker_module.Ticket, value.ticket))) return;
     reset(self);
     self.retireClipboardApproval();
-    self.clipboard_repeat.set(value.ticket.location, null);
-    self.clipboard_input_prompt = value.ticket;
+    self.wayland.clipboard_repeat.set(value.ticket.location, null);
+    self.wayland.clipboard_input_prompt = value.ticket;
     self.retireClipboardInput() catch |failure| {
         self.report(failure);
         if (broker.decide(value.ticket, .deny, self.clipboardNow())) wakeClipboardWorkers(self);
@@ -158,39 +159,39 @@ pub fn turn(self: *Host) void {
 /// A fresh press on the actual painted prompt starts one exact gesture.
 pub fn press(self: *Host, x: f32, y: f32, fresh: bool) bool {
     const value = prompt(self) orelse {
-        self.clipboard_consume_release = false;
-        self.clipboard_press = null;
+        self.wayland.clipboard_consume_release = false;
+        self.wayland.clipboard_press = null;
         return false;
     };
     admitPrompt(self, value);
-    self.clipboard_consume_release = true;
-    self.clipboard_press = null;
-    const shown = self.clipboard_displayed orelse return true;
+    self.wayland.clipboard_consume_release = true;
+    self.wayland.clipboard_press = null;
+    const shown = self.wayland.clipboard_displayed orelse return true;
     if (!fresh or !std.meta.eql(shown.ticket, value.ticket)) return true;
-    if (shown.buttons.hit(x, y)) |choice| self.clipboard_press = .{ .consent = shown, .choice = choice };
+    if (shown.buttons.hit(x, y)) |choice| self.wayland.clipboard_press = .{ .consent = shown, .choice = choice };
     return true;
 }
 
 /// Only a matching fresh release can decide the exact displayed prompt.
 /// The concrete host may additionally require a real publication ticket.
 pub fn release(self: *Host, x: f32, y: f32, fresh: bool) bool {
-    if (!self.clipboard_consume_release) return prompt(self) != null;
-    self.clipboard_consume_release = false;
-    const pressed = self.clipboard_press orelse return true;
-    self.clipboard_press = null;
-    const shown = self.clipboard_displayed orelse return true;
+    if (!self.wayland.clipboard_consume_release) return prompt(self) != null;
+    self.wayland.clipboard_consume_release = false;
+    const pressed = self.wayland.clipboard_press orelse return true;
+    self.wayland.clipboard_press = null;
+    const shown = self.wayland.clipboard_displayed orelse return true;
     if (!fresh or !std.meta.eql(shown, pressed.consent)) return true;
     if (shown.buttons.hit(x, y) != pressed.choice) return true;
     const broker = self.broker orelse return true;
     syncClipboardFocus(self);
     var decision: Choice = .deny;
     if (pressed.choice != .deny and self.admitClipboardApproval(shown.ticket)) {
-        if (pressed.choice == .once or self.clipboard_approval.?.offer != null) decision = pressed.choice;
+        if (pressed.choice == .once or self.wayland.clipboard_approval.?.offer != null) decision = pressed.choice;
     }
     if (decision == .deny) self.retireClipboardApproval();
     if (broker.decide(shown.ticket, decision, self.clipboardNow())) {
         if (decision == .timed) {
-            self.clipboard_repeat.set(shown.ticket.location, .{ .ticket = shown.ticket, .offer = self.clipboard_approval.?.offer.? });
+            self.wayland.clipboard_repeat.set(shown.ticket.location, .{ .ticket = shown.ticket, .offer = self.wayland.clipboard_approval.?.offer.? });
         }
         reset(self);
         wakeClipboardWorkers(self);

@@ -1,6 +1,8 @@
 //! Shared caption geometry and native window hit policy.
 const std = @import("std");
 const Rect = @import("layout.zig").Rect;
+/// Windows uses its decorated native toplevel.
+pub const client_caption = @import("builtin").os.tag != .windows;
 
 /// Logical-pixel chrome rhythm. Four-pixel outer and peer gaps keep full-size
 /// interactive surfaces aligned; the close highlight is deliberately smaller
@@ -57,9 +59,9 @@ pub const Geometry = struct {
     /// Native caption space before Settings.
     pub const caption_gap: f32 = 4;
     /// Settings, three window controls, their group gap, and the right margin.
-    pub const settings_reserved: f32 = action_width + 3 * caption_width + action_gap + right;
+    pub const settings_reserved: f32 = action_width + right + (if (client_caption) 3 * caption_width + action_gap else 0);
     /// Fixed allocation for right-side chrome plus flexible caption space.
-    pub const tab_strip_reserved: f32 = 266;
+    pub const tab_strip_reserved: f32 = if (client_caption) 266 else 136;
 };
 
 /// The header gives 30-pixel chips four pixels above and below.
@@ -148,7 +150,7 @@ pub fn caption(count: u8, width: f32) Rect {
 }
 /// One caption button; none has no hit area.
 pub fn control(button: Button, width: f32) Rect {
-    if (button == .none) return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    if (!client_caption or button == .none) return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
     return .{ .x = width - Geometry.right - @as(f32, @floatFromInt(4 - @as(u8, @backingInt(button)))) * Geometry.caption_width, .y = Geometry.top, .width = Geometry.caption_width, .height = Geometry.chip_height };
 }
 /// Resolves a caption control with the same painted geometry.
