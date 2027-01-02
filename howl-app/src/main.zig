@@ -315,7 +315,7 @@ pub const App = struct {
     window: *W.Surface,
     renderer: *Renderer,
     ui_painter: *Painter,
-    wake_fd: std.posix.fd_t,
+    wake_descriptor: wake.Descriptor,
     new_windows: u8 = 0,
     bindings: bindings_module.Bindings,
     width: f32 = 1000,
@@ -1866,18 +1866,16 @@ pub const App = struct {
         }
         self.armClipboardConsent();
     }
-    fn configure(self: *App) !void {
-        const logical = self.window.logical orelse return;
-        self.width = @floatFromInt(logical.width);
-        self.height = @floatFromInt(logical.height);
-        const next = @as(f32, @floatFromInt(self.window.scale)) / 120;
-        if (next == self.scale) return;
-        const replacement = try painter(self.renderer, self.fonts, next);
+    fn configure(self: *App, width: f32, height: f32, scale: f32) !void {
+        self.width = width;
+        self.height = height;
+        if (scale == self.scale) return;
+        const replacement = try painter(self.renderer, self.fonts, scale);
         self.retireWorkspace();
         self.painted_context = null;
         self.ui_painter.deinit();
         self.ui_painter = replacement;
-        self.scale = next;
+        self.scale = scale;
         self.header.deinit();
         for (self.workspace.tabs[0..self.workspace.tab_count]) |t| for (t.?.panes) |maybe| if (maybe) |p| {
             const status = p.snapshot();
@@ -1910,8 +1908,8 @@ pub const App = struct {
         }
     }
 
-    fn prepare(self: *App) !void {
-        try self.configure();
+    fn prepare(self: *App, width: f32, height: f32, scale: f32) !void {
+        try self.configure(width, height, scale);
         var places: [layout.pane_limit]layout.Placement = undefined;
         var dividers: [layout.pane_limit - 1]layout.Divider = undefined;
         const result = self.tab().tree.layout(self.terminalBody(), &places, &dividers);
@@ -1950,9 +1948,9 @@ pub const App = struct {
         }
         try self.header.prepare(self);
     }
-    fn paint(self: *App, frame: W.Frame) !void {
+    fn paint(self: *App, pixels: render.Target) !void {
         const colors = try self.uiPalette();
-        const drawing = try self.renderer.begin(try target(std.mem.sliceAsBytes(frame.pixels), frame.layout.extent.width, frame.layout.extent.height, frame.layout.stride), null);
+        const drawing = try self.renderer.begin(pixels, null);
         // zig-audit: acknowledge catch_unreachable
         // reason: Exact frame borrow ends at successful completion.
         errdefer drawing.abort() catch unreachable;
@@ -2107,16 +2105,9 @@ pub const App = struct {
             };
         }
     }
-    fn canPaint(self: *const App) bool {
-        if (comptime gpu_window) return !self.window.closed and self.window.logical != null and self.window.callback == null;
-        return self.window.canDraw();
-    }
-    fn deadline(self: *const App, buffer_blocked: bool) u64 {
-        var due = self.display.repeatDeadline() orelse std.math.maxInt(u64);
-        if (self.display.activationDeadline()) |d| due = @min(due, d);
-        // A dirty surface already requests the next available draw.
-        // Do not spin on an expired paint clock behind a frame callback.
-        if (!self.window.dirty or (self.canPaint() and !buffer_blocked)) {
+    fn deadline(self: *const App, earliest: u64, paint_clock_eligible: bool) u64 {
+        var due = earliest;
+        if (paint_clock_eligible) {
             if (self.cursor_deadline) |d| due = @min(due, d * ms);
             if (self.notice_len != 0) due = @min(due, self.notice_until * ms);
             if (self.toast_done_until != 0) due = @min(due, self.toast_done_until * ms);
@@ -2231,8 +2222,13 @@ const Presentation = struct {
     const Slot = if (gpu_window) usize else void;
     const Admission = union(enum) { idle, blocked, ready: Slot };
 
+    fn canPaint(surface: *const W.Surface) bool {
+        if (comptime gpu_window) return !surface.closed and surface.logical != null and surface.callback == null;
+        return surface.canDraw();
+    }
+
     fn acquire(self: *Presentation, app: *App, host: *Host) !Admission {
-        const paint = app.canPaint() and app.window.dirty;
+        const paint = canPaint(app.window) and app.window.dirty;
         if (comptime !gpu_window) return if (paint) .{ .ready = {} } else .idle;
 
         const size = try extent(app.window);
@@ -2253,9 +2249,13 @@ const Presentation = struct {
         return .{ .ready = slot };
     }
 
+    fn paintCpu(app: *App, frame: W.Frame) !void {
+        try app.paint(try target(std.mem.sliceAsBytes(frame.pixels), frame.layout.extent.width, frame.layout.extent.height, frame.layout.stride));
+    }
+
     fn draw(self: *Presentation, app: *App, frame_slot: Slot) !void {
         if (comptime !gpu_window) {
-            if (try app.window.draw(app, App.paint) == .presented) app.presented();
+            if (try app.window.draw(app, paintCpu) == .presented) app.presented();
             return;
         }
         const retained_pane = app.retentionPane();
@@ -2344,7 +2344,7 @@ const Window = struct {
         const renderer = host.renderer.?;
         self.presentation = .{ .renderer = renderer };
         const app = &self.app;
-        app.* = .{ .init = host.init, .configuration = &self.configuration, .fonts = &self.fonts, .display = display, .window = surface, .renderer = renderer, .wake_fd = self.fd, .bindings = try bindings_module.Bindings.fromOverrides(self.configuration.value.keybindings), .ui_painter = try painter(renderer, &self.fonts, 1) };
+        app.* = .{ .init = host.init, .configuration = &self.configuration, .fonts = &self.fonts, .display = display, .window = surface, .renderer = renderer, .wake_descriptor = self.fd, .bindings = try bindings_module.Bindings.fromOverrides(self.configuration.value.keybindings), .ui_painter = try painter(renderer, &self.fonts, 1) };
         errdefer app.deinit();
         app.clipboard = selection_clipboard.Clipboard.open(display) catch |failure| switch (failure) {
             error.ClipboardUnavailable, error.SeatRequired => null,
@@ -2388,7 +2388,10 @@ const Window = struct {
         try Gestures.selectionTick(app);
         const admission = try self.presentation.acquire(app, host);
         self.blocked = admission == .blocked;
-        if (admission == .ready) try app.prepare();
+        if (admission == .ready) {
+            const logical = surface.logical.?;
+            try app.prepare(@floatFromInt(logical.width), @floatFromInt(logical.height), @as(f32, @floatFromInt(surface.scale)) / 120);
+        }
         if (surface.dirty) app.pointerHover() catch |failure| app.report(failure);
         if (admission == .ready) try self.presentation.draw(app, admission.ready);
         try app.imeTurn();
@@ -2411,7 +2414,11 @@ const Pending = struct {
         self.deadline = window.startup_deadline;
         if (window.live) {
             const app = &window.app;
-            self.deadline = app.deadline(window.blocked);
+            var due = display.repeatDeadline() orelse std.math.maxInt(u64);
+            if (display.activationDeadline()) |deadline| due = @min(due, deadline);
+            // A dirty surface already requests its next available draw.
+            // Do not spin on an expired paint clock behind a frame callback.
+            self.deadline = app.deadline(due, !app.window.dirty or (Presentation.canPaint(app.window) and !window.blocked));
             fds[1] = .{ .fd = window.fd, .events = linux.POLL.IN, .revents = 0 };
             if (app.clipboard) |*channel| try channel.interests(fds[2..][0..selection_fds], &self.deadline);
             if (app.primary) |*channel| try channel.interests(fds[2 + selection_fds ..][0..selection_fds], &self.deadline);
@@ -2643,7 +2650,7 @@ test "hover tracks stationary pointers, split junctions, grabs and modal fields"
     defer cfg.deinit();
     cfg.value.hide_single_tab = true;
     var tab: workspace.Tab = .{ .recipe = undefined };
-    var app: App = .{ .init = undefined, .configuration = &cfg, .fonts = undefined, .display = undefined, .window = undefined, .renderer = undefined, .wake_fd = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined, .workspace = .{ .tab_count = 1 } };
+    var app: App = .{ .init = undefined, .configuration = &cfg, .fonts = undefined, .display = undefined, .window = undefined, .renderer = undefined, .wake_descriptor = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined, .workspace = .{ .tab_count = 1 } };
     app.workspace.tabs[0] = &tab;
     app.hover_point = .{ .x = 500, .y = 325 };
     try std.testing.expectEqual(.default, (try Gestures.hover(&app)).shape);
@@ -2749,7 +2756,7 @@ test "shared configuration transaction stages the actual Wattle painter and work
     const second = try tab_value.tree.split(.horizontal);
     tab_value.panes[0] = &panes[0];
     tab_value.panes[second] = &panes[1];
-    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .display = undefined, .window = undefined, .renderer = renderer, .wake_fd = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = try painter(renderer, &fonts, 1), .workspace = .{ .tab_count = 1 } };
+    var app: App = .{ .init = undefined, .configuration = &current, .fonts = &fonts, .display = undefined, .window = undefined, .renderer = renderer, .wake_descriptor = 0, .bindings = try bindings_module.Bindings.init(), .ui_painter = try painter(renderer, &fonts, 1), .workspace = .{ .tab_count = 1 } };
     defer app.ui_painter.deinit();
     app.init.io = io;
     app.init.environ_map = &env;
@@ -2836,7 +2843,7 @@ pub fn testApp(display: *W.Display, window: *W.Surface, cfg: *config.Config) !Ap
     display.input = .{};
     window.closed = false;
     window.dirty = false;
-    var app: App = .{ .init = undefined, .configuration = cfg, .fonts = undefined, .display = display, .window = window, .renderer = undefined, .wake_fd = -1, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined };
+    var app: App = .{ .init = undefined, .configuration = cfg, .fonts = undefined, .display = display, .window = window, .renderer = undefined, .wake_descriptor = -1, .bindings = try bindings_module.Bindings.init(), .ui_painter = undefined };
     app.init.io = std.testing.io;
     return app;
 }
@@ -3159,6 +3166,27 @@ test "drop survives a configure with unchanged geometry but never changes destin
     window.scale = 120;
     window.logical.?.width += 1;
     try std.testing.expect(!std.meta.eql(entered, App.DropTarget.capture(&window, 7, 3)));
+}
+
+test "paint clock eligibility preserves the independent selection deadline" {
+    var cfg = config.Config.defaults(std.testing.allocator);
+    defer cfg.deinit();
+    var display: W.Display = undefined;
+    var window: W.Surface = undefined;
+    var app = try testApp(&display, &window, &cfg);
+    const never = std.math.maxInt(u64);
+    app.now = 100 * ms;
+    try std.testing.expectEqual(never, app.deadline(never, true));
+    app.cursor_deadline = 120;
+    app.setNotice("pending");
+    try std.testing.expectEqual(120 * ms, app.deadline(never, true));
+    try std.testing.expectEqual(never, app.deadline(never, false));
+    try std.testing.expectEqual(110 * ms, app.deadline(110 * ms, true));
+    var pane: Pane = undefined;
+    app.selecting = .{ .pane = &pane, .x = 0, .y = 0, .edge = 1 };
+    app.selection_tick = app.now;
+    try std.testing.expectEqual(150 * ms, app.deadline(never, false));
+    app.selecting = null;
 }
 
 test "worker readiness schedules only its window and drains the wake" {

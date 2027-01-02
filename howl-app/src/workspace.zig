@@ -165,7 +165,7 @@ pub fn launch(self: *Host, recipe: config.Profile, font_size: u16) CreationError
         .cursor_style = self.configuration.value.cursor_shape.style(),
         .rows = 37,
         .columns = 80,
-    }, presentation, self.wake_fd, false, self.broker);
+    }, presentation, self.wake_descriptor, false, self.broker);
 }
 
 /// Create one owned pane or retain its explicit creation failure.
