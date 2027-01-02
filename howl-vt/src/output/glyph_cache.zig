@@ -81,15 +81,45 @@ pub const FontFaces = struct {
         return self.regular.metrics();
     }
 
-    /// Reports whether every supplied style variant preserves identical terminal metrics.
+    /// Reports whether every supplied style variant preserves the regular cell
+    /// lattice and baseline. Decorations use the regular face's metrics.
     pub fn terminalMetricsCompatible(self: FontFaces) bool {
         const regular = self.regular.metrics();
-        if (self.italic) |value| if (!std.meta.eql(regular, value.metrics())) return false;
-        if (self.bold) |value| if (!std.meta.eql(regular, value.metrics())) return false;
-        if (self.bold_italic) |value| if (!std.meta.eql(regular, value.metrics())) return false;
+        for ([_]?*text.FontSet{ self.italic, self.bold, self.bold_italic }) |variant| {
+            if (variant) |value| if (!cellMetricsEqual(regular, value.metrics())) return false;
+        }
         return true;
     }
 };
+
+fn cellMetricsEqual(regular: text.Metrics, variant: text.Metrics) bool {
+    return regular.advance_width == variant.advance_width and
+        regular.line_height == variant.line_height and regular.baseline == variant.baseline;
+}
+
+test "style variants preserve the cell lattice while regular owns decorations" {
+    const regular: text.Metrics = .{
+        .advance_width = 8,
+        .line_height = 18,
+        .baseline = 12,
+        .underline_y = 13,
+        .underline_height = 2,
+        .strike_y = 8,
+        .strike_height = 1,
+    };
+    var bold = regular;
+    bold.strike_y = 7;
+    bold.strike_height = 2;
+    try std.testing.expect(cellMetricsEqual(regular, bold));
+    bold.advance_width += 1;
+    try std.testing.expect(!cellMetricsEqual(regular, bold));
+    bold = regular;
+    bold.line_height += 1;
+    try std.testing.expect(!cellMetricsEqual(regular, bold));
+    bold = regular;
+    bold.baseline += 1;
+    try std.testing.expect(!cellMetricsEqual(regular, bold));
+}
 
 /// Caller-selected memory and packing bounds for one terminal glyph atlas.
 ///

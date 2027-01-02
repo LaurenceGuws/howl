@@ -3,6 +3,7 @@ const bindings = @import("keybindings.zig");
 const colors = @import("colors.zig");
 const themes = @import("themes.zig");
 const cursor = @import("cursor.zig");
+const win32 = @import("builtin").os.tag == .windows;
 
 const file_limit = 2 * 1024 * 1024;
 const allocation_limit = 4 * 1024 * 1024;
@@ -200,14 +201,15 @@ pub const Config = struct {
         defer allocator.free(bytes);
         return parse(allocator, io, bytes);
     }
-    /// Resolves XDG_CONFIG_HOME/howl/app.json; Odin configuration is independent.
+    /// Resolves the platform's user configuration directory and optional XDG override.
     pub fn path(allocator: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
         const xdg = env.get("XDG_CONFIG_HOME") orelse "";
-        const home = env.get("HOME") orelse "";
+        const home = env.get(if (win32) "APPDATA" else "HOME") orelse "";
         const root = if (xdg.len != 0) xdg else home;
         if (root.len == 0) return error.ConfigHomeMissing;
         if (root.len >= 4096 or std.mem.indexOfScalar(u8, root, 0) != null) return error.ConfigPathLimit;
-        const result = try std.fs.path.join(allocator, if (xdg.len != 0) &.{ root, "howl", "app.json" } else &.{ root, ".config", "howl", "app.json" });
+        if (win32 and !std.fs.path.isAbsolute(root)) return error.ConfigPathLimit;
+        const result = try std.fs.path.join(allocator, if (win32 or xdg.len != 0) &.{ root, "howl", "app.json" } else &.{ root, ".config", "howl", "app.json" });
         if (result.len >= 4096) {
             allocator.free(result);
             return error.ConfigPathLimit;
@@ -312,7 +314,9 @@ pub fn validateProfile(p: Profile) !void {
     for (p.environment, 0..) |entry, env_index| {
         if (!text(entry.name, 128, true) or std.mem.indexOfScalar(u8, entry.name, '=') != null or
             !text(entry.value, 2048, false)) return error.InvalidProfileEnvironment;
-        for (p.environment[0..env_index]) |other| if (std.mem.eql(u8, entry.name, other.name)) return error.DuplicateEnvironment;
+        for (p.environment[0..env_index]) |other| {
+            if (if (win32) std.ascii.eqlIgnoreCase(entry.name, other.name) else std.mem.eql(u8, entry.name, other.name)) return error.DuplicateEnvironment;
+        }
     }
 }
 fn validate(io: std.Io, supplied: Schema) ValidationError!Schema {

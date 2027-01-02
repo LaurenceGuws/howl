@@ -4,6 +4,7 @@ const std = @import("std");
 const clipboard_ui = @import("clipboard_ui.zig");
 const fields = @import("field_policy.zig");
 const config = @import("config.zig");
+const discovery = @import("discovery.zig");
 const terminal = @import("terminal.zig");
 const terminal_cursor = @import("cursor.zig");
 const app_presentation = @import("presentation.zig");
@@ -147,16 +148,19 @@ pub fn presentationConfig(self: *Host, fonts: *font_owner.Fonts, pixels: u16, st
 
 /// Create the complete selected terminal worker with the original profile policy.
 pub fn launch(self: *Host, recipe: config.Profile, font_size: u16) CreationError!*terminal.Terminal {
-    const inherited = if (recipe.environment.len != 0) try profileEnvironment(allocator, self.init.environ_map, recipe.environment) else self.init.minimal.environ;
-    defer if (recipe.environment.len != 0) inherited.block.deinit(allocator);
+    var overrides: ?std.process.Environ.Map = if (recipe.environment.len != 0) try self.init.environ_map.clone(allocator) else null;
+    defer if (overrides) |*map| map.deinit();
+    if (overrides) |*map| for (recipe.environment) |entry| try map.put(entry.name, entry.value);
+    const inherited: ?*const std.process.Environ.Map = if (overrides) |*map| map else if (@import("builtin").os.tag == .windows) self.init.environ_map else null;
     const pixels: u16 = @intFromFloat(@round(@as(f32, @floatFromInt(font_size)) * self.scale));
     const presentation = try presentationConfig(self, self.fonts, pixels, self.configuration.value.cursor_stroke_pixels);
     errdefer self.fonts.collect();
-    return terminal.Terminal.createSelected(allocator, self.init.io, inherited, .{
-        .shell = if (recipe.shell.len != 0) recipe.shell else self.init.environ_map.get("SHELL") orelse "/bin/sh",
+    return terminal.Terminal.createSelected(allocator, self.init.io, self.init.minimal.environ, .{
+        .shell = if (recipe.shell.len != 0) recipe.shell else try discovery.defaultShell(self.init.environ_map),
         .command = if (recipe.command.len != 0) recipe.command else null,
         .arguments = recipe.arguments,
         .cwd = if (recipe.cwd.len != 0) recipe.cwd else null,
+        .environment_map = inherited,
         .color_defaults = try self.configuration.value.terminal_colors.resolve(self.configuration.value.terminal_theme),
         .cursor_style = self.configuration.value.cursor_shape.style(),
         .rows = 37,

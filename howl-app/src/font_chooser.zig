@@ -1,6 +1,8 @@
 const std = @import("std");
 const workspace = @import("workspace.zig");
-const c = @import("fontconfig");
+const win32 = @import("builtin").os.tag == .windows;
+const c = if (win32) void else @import("fontconfig");
+const desktop = if (win32) @import("win32_fonts.zig") else void;
 const widgets = @import("widgets.zig");
 const config = @import("config.zig");
 
@@ -48,7 +50,8 @@ pub const Chooser = struct {
         try self.load();
         self.refresh();
         for (self.results[0..self.result_count], 0..) |index, number| {
-            if (std.mem.eql(u8, self.families[index].path(self.face()), selected_path)) self.list.selected = @intCast(number);
+            const path = self.families[index].path(self.face());
+            if (if (win32) std.ascii.eqlIgnoreCase(path, selected_path) else std.mem.eql(u8, path, selected_path)) self.list.selected = @intCast(number);
         }
         return self;
     }
@@ -76,10 +79,10 @@ pub const Chooser = struct {
         self.original.deinit();
         allocator.destroy(self);
     }
-    fn add(self: *Chooser, name: []const u8, style: []const u8, path: []const u8, spacing: c_int) void {
-        if (spacing != c.FC_MONO and spacing != c.FC_DUAL) return;
+    fn add(self: *Chooser, name: []const u8, style: []const u8, path: []const u8, monospaced: bool) void {
+        if (!monospaced) return;
         if (name.len == 0 or name.len >= 128 or !std.unicode.utf8ValidateSlice(name) or
-            path.len == 0 or path.len >= path_limit or path[0] != '/' or !std.unicode.utf8ValidateSlice(path)) return;
+            path.len == 0 or path.len >= path_limit or !std.fs.path.isAbsolute(path) or !std.unicode.utf8ValidateSlice(path)) return;
         var index: usize = 0;
         while (index < self.count and !std.ascii.eqlIgnoreCase(self.families[index].name(), name)) : (index += 1) {}
         if (index == self.count) {
@@ -118,6 +121,18 @@ pub const Chooser = struct {
         family.scores[slot] = score;
     }
     fn load(self: *Chooser) !void {
+        if (win32) try self.loadWindows() else try self.loadFontconfig();
+        var count: u16 = 0;
+        for (self.families[0..self.count]) |family| if (family.lengths[0] != 0) {
+            self.families[count] = family;
+            count += 1;
+        };
+        self.count = count;
+        std.mem.sort(Family, self.families[0..self.count], {}, less);
+        if (self.count == 0) return error.FontMissing;
+    }
+
+    fn loadFontconfig(self: *Chooser) !void {
         if (c.FcInit() == 0) return error.Fontconfig;
         const query = c.FcPatternCreate() orelse return error.FontPattern;
         defer c.FcPatternDestroy(query);
@@ -139,16 +154,29 @@ pub const Chooser = struct {
                 c.FcPatternGetString(font, c.FC_STYLE, 0, &style) != c.FcResultMatch or style == null or
                 c.FcPatternGetString(font, c.FC_FILE, 0, &path) != c.FcResultMatch or path == null or
                 c.FcPatternGetInteger(font, c.FC_SPACING, 0, &spacing) != c.FcResultMatch) continue;
-            self.add(std.mem.span(name), std.mem.span(style), std.mem.span(path), spacing);
+            self.add(std.mem.span(name), std.mem.span(style), std.mem.span(path), spacing == c.FC_MONO or spacing == c.FC_DUAL);
         }
-        var count: u16 = 0;
-        for (self.families[0..self.count]) |family| if (family.lengths[0] != 0) {
-            self.families[count] = family;
-            count += 1;
-        };
-        self.count = count;
-        std.mem.sort(Family, self.families[0..self.count], {}, less);
-        if (self.count == 0) return error.FontMissing;
+    }
+
+    fn loadWindows(self: *Chooser) !void {
+        var catalogue = try desktop.Catalogue.open();
+        defer catalogue.close();
+        for (0..catalogue.count) |index| {
+            var family = try catalogue.family(@intCast(index));
+            defer family.close();
+            var name_bytes: [128]u8 = undefined;
+            const name = family.name(&name_bytes) catch continue;
+            var regular_path: [desktop.path_limit]u8 = undefined;
+            const regular = (try family.exact(.regular, &regular_path)) orelse continue;
+            if (regular.path.len >= path_limit) continue;
+            self.add(name, "Regular", regular.path, true);
+            var path: [desktop.path_limit]u8 = undefined;
+            for ([_]desktop.Style{ .italic, .bold, .bold_italic }, [_][]const u8{ "Italic", "Bold", "Bold Italic" }) |style, style_name| {
+                const file = (try family.exact(style, &path)) orelse continue;
+                if (std.ascii.eqlIgnoreCase(file.path, regular.path)) continue;
+                self.add(name, style_name, file.path, true);
+            }
+        }
     }
     /// Strong case-insensitive substrings precede fuzzy subsequences in alphabetic family order.
     pub fn refresh(self: *Chooser) void {
@@ -263,14 +291,14 @@ test "terminal-family catalogue owns exact styles and ranks substring before fuz
     defer a.destroy(chooser);
     chooser.* = .{ .original = try config.Config.fromValue(a, io, current.value) };
     defer chooser.original.deinit();
-    chooser.add("Zulu Mono", "Regular", "/fonts/zulu.ttf", c.FC_MONO);
-    chooser.add("Alpha Mono", "Bold Italic", font, c.FC_DUAL);
-    chooser.add("Alpha Mono", "Book", "/fonts/alpha-book.ttf", c.FC_DUAL);
-    chooser.add("Alpha Mono", "Regular", font, c.FC_DUAL);
-    chooser.add("Alpha Mono", "Oblique", "/fonts/alpha-oblique.ttf", c.FC_DUAL);
-    chooser.add("Alpha Mono", "Italic", font, c.FC_DUAL);
-    chooser.add("Proportional", "Regular", "/fonts/proportional.ttf", 0);
-    chooser.add("JetBrains Mono", "Regular", "/fonts/jetbrains.ttf", c.FC_MONO);
+    chooser.add("Zulu Mono", "Regular", "/fonts/zulu.ttf", true);
+    chooser.add("Alpha Mono", "Bold Italic", font, true);
+    chooser.add("Alpha Mono", "Book", "/fonts/alpha-book.ttf", true);
+    chooser.add("Alpha Mono", "Regular", font, true);
+    chooser.add("Alpha Mono", "Oblique", "/fonts/alpha-oblique.ttf", true);
+    chooser.add("Alpha Mono", "Italic", font, true);
+    chooser.add("Proportional", "Regular", "/fonts/proportional.ttf", false);
+    chooser.add("JetBrains Mono", "Regular", "/fonts/jetbrains.ttf", true);
     std.mem.sort(Family, chooser.families[0..chooser.count], {}, less);
     chooser.refresh();
     try std.testing.expectEqual(@as(u16, 3), chooser.count);
@@ -316,7 +344,7 @@ fn candidateOwnershipProof(a: std.mem.Allocator) !void {
     defer chooser.original.deinit();
     const path = try a.dupe(u8, font);
     defer a.free(path);
-    chooser.add("Owned Mono", "Regular", path, c.FC_MONO);
+    chooser.add("Owned Mono", "Regular", path, true);
     @memset(path, 'x');
     chooser.refresh();
     var candidate = try chooser.candidate(a, io);
@@ -347,16 +375,16 @@ test "font catalogue and query bounds reject overlong paths without inventing a 
     defer chooser.original.deinit();
     var path: [512]u8 = @splat('x');
     path[0] = '/';
-    chooser.add("Too long", "Regular", &path, c.FC_MONO);
+    chooser.add("Too long", "Regular", &path, true);
     try std.testing.expectEqual(@as(u16, 0), chooser.count);
     for (0..family_limit) |number| {
         var name: [32]u8 = undefined;
-        chooser.add(try std.fmt.bufPrint(&name, "Mono {d}", .{number}), "Regular", "/font.ttf", c.FC_MONO);
+        chooser.add(try std.fmt.bufPrint(&name, "Mono {d}", .{number}), "Regular", "/font.ttf", true);
     }
-    chooser.add("Overflow", "Regular", "/font.ttf", c.FC_MONO);
+    chooser.add("Overflow", "Regular", "/font.ttf", true);
     try std.testing.expectEqual(@as(u16, family_limit), chooser.count);
     try std.testing.expect(chooser.truncated);
-    chooser.add("Mono 0", "Bold", "/font-bold.ttf", c.FC_MONO);
+    chooser.add("Mono 0", "Bold", "/font-bold.ttf", true);
     try std.testing.expectEqualStrings("/font-bold.ttf", chooser.families[0].path(2));
     chooser.refresh();
     try std.testing.expectEqual(@as(u16, family_limit), chooser.result_count);
@@ -375,9 +403,9 @@ test "face chooser lists only installed faces and changes one override" {
     defer a.destroy(chooser);
     chooser.* = .{ .original = config.Config.defaults(a), .mode = .{ .face = 2 } };
     defer chooser.original.deinit();
-    chooser.add("No Bold", "Regular", font, c.FC_MONO);
-    chooser.add("Bold Present", "Regular", font, c.FC_MONO);
-    chooser.add("Bold Present", "Bold", font, c.FC_MONO);
+    chooser.add("No Bold", "Regular", font, true);
+    chooser.add("Bold Present", "Regular", font, true);
+    chooser.add("Bold Present", "Bold", font, true);
     chooser.refresh();
     try std.testing.expectEqualStrings("Installed bold fonts", chooser.title());
     try std.testing.expectEqual(@as(u16, 1), chooser.result_count);
@@ -637,8 +665,8 @@ test "font choice merges selected faces into live preview without inheriting pen
     defer chooser.destroy(a);
     chooser.* = .{ .original = config.Config.defaults(a), .mode = .{ .face = 2 } };
     chooser.original.value.font.fallback = "/draft-fallback.ttf";
-    chooser.add("Chosen Mono", "Regular", "/chosen-regular.ttf", c.FC_MONO);
-    chooser.add("Chosen Mono", "Bold", "/chosen-bold.ttf", c.FC_MONO);
+    chooser.add("Chosen Mono", "Regular", "/chosen-regular.ttf", true);
+    chooser.add("Chosen Mono", "Bold", "/chosen-bold.ttf", true);
     chooser.refresh();
     const live: config.Font = .{ .regular = "/live-regular.ttf", .bold = "/live-bold.ttf", .fallback = "/live-fallback.ttf" };
     const preview = try chooser.selectedFont(live);

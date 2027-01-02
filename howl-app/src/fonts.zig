@@ -1,7 +1,9 @@
 //! Owns the desktop font recipe and shared native text owners per physical size.
 
 const std = @import("std");
-const c = @import("fontconfig");
+const win32 = @import("builtin").os.tag == .windows;
+const c = if (win32) void else @import("fontconfig");
+const desktop = if (win32) @import("win32_fonts.zig") else void;
 const app_presentation = @import("presentation.zig");
 const output = @import("howl_vt_output");
 const canonical_vt = @import("howl_vt");
@@ -20,6 +22,18 @@ pub const Fonts = struct {
         var self: Fonts = .{ .allocator = allocator };
         errdefer self.deinit();
         const variables = [_][]const u8{ "HOWL_FONT", "HOWL_ITALIC_FONT", "HOWL_BOLD_FONT", "HOWL_BOLD_ITALIC_FONT", "HOWL_FALLBACK_FONT", "HOWL_SECONDARY_FALLBACK_FONT" };
+        for (variables, 0..) |variable, index| {
+            const explicit = if (saved[index].len != 0) saved[index] else env.get(variable);
+            if (explicit) |path| {
+                if (path.len == 0 or path.len >= 4096 or !std.fs.path.isAbsolute(path)) return error.InvalidFontPath;
+                self.paths[index] = try allocator.dupe(u8, path);
+            }
+        }
+        if (win32) try self.discoverWindows() else try self.discoverFontconfig();
+        return self;
+    }
+
+    fn discoverFontconfig(self: *Fonts) !void {
         const patterns = [_][:0]const u8{
             "JetBrainsMono Nerd Font:style=Regular",
             "JetBrainsMono Nerd Font:style=Italic",
@@ -29,15 +43,11 @@ pub const Fonts = struct {
             "Noto Sans CJK JP",
         };
         if (c.FcInit() == 0) return error.Fontconfig;
-        for (variables, patterns, 0..) |variable, pattern, index| {
-            const explicit = if (saved[index].len != 0) saved[index] else env.get(variable);
-            if (explicit) |path| {
-                if (path.len == 0 or path.len >= 4096 or path[0] != '/') return error.InvalidFontPath;
-                self.paths[index] = try allocator.dupe(u8, path);
-                continue;
-            }
-            if (index >= 1 and index <= 3 and (saved[0].len != 0 or env.get("HOWL_FONT") != null)) continue;
-            self.paths[index] = match(allocator, pattern) catch |failure| {
+        const explicit_primary = self.paths[0].len != 0;
+        for (patterns, 0..) |pattern, index| {
+            if (self.paths[index].len != 0) continue;
+            if (index >= 1 and index <= 3 and explicit_primary) continue;
+            self.paths[index] = match(self.allocator, pattern) catch |failure| {
                 if (index >= 1 and index <= 3) continue;
                 return failure;
             };
@@ -48,12 +58,68 @@ pub const Fonts = struct {
             "Noto Sans Bengali",
         };
         for (optional, 6..) |pattern, index| {
-            self.paths[index] = match(allocator, pattern) catch |failure| switch (failure) {
+            self.paths[index] = match(self.allocator, pattern) catch |failure| switch (failure) {
                 error.FontMissing => "",
                 else => return failure,
             };
         }
-        return self;
+    }
+
+    fn useWindowsFamily(self: *Fonts, family: desktop.Family) !bool {
+        var path: [desktop.path_limit]u8 = undefined;
+        const regular = (try family.exact(.regular, &path)) orelse return false;
+        self.paths[0] = try self.allocator.dupe(u8, regular.path);
+        for ([_]desktop.Style{ .italic, .bold, .bold_italic }, 1..) |style, index| {
+            if (self.paths[index].len != 0) continue;
+            const file = (try family.exact(style, &path)) orelse continue;
+            // The persisted recipe identifies a path, so a named variation
+            // sharing the default face file cannot supply a distinct style.
+            if (std.ascii.eqlIgnoreCase(file.path, self.paths[0])) continue;
+            self.paths[index] = try self.allocator.dupe(u8, file.path);
+        }
+        return true;
+    }
+
+    fn discoverWindows(self: *Fonts) !void {
+        var catalogue = try desktop.Catalogue.open();
+        defer catalogue.close();
+        if (self.paths[0].len == 0) {
+            for ([_][]const u8{ "JetBrainsMono Nerd Font", "JetBrains Mono", "Consolas", "Cascadia Mono", "Courier New" }) |name| {
+                var family = (try catalogue.named(name)) orelse continue;
+                defer family.close();
+                if (try self.useWindowsFamily(family)) break;
+            }
+            if (self.paths[0].len == 0) for (0..catalogue.count) |index| {
+                var family = try catalogue.family(@intCast(index));
+                defer family.close();
+                if (try self.useWindowsFamily(family)) break;
+            };
+            if (self.paths[0].len == 0) return error.FontMissing;
+        }
+        const preferred = [_]struct { names: []const []const u8, scalar: u32, color: bool = false }{
+            .{ .names = &.{ "Segoe UI", "Tahoma", "Arial" }, .scalar = 0x0627 },
+            .{ .names = &.{ "MS Gothic", "Yu Gothic", "Meiryo", "Microsoft YaHei", "Malgun Gothic" }, .scalar = 0x65e5 },
+            .{ .names = &.{"Segoe UI Emoji"}, .scalar = 0x1f600, .color = true },
+            .{ .names = &.{ "Nirmala UI", "Mangal" }, .scalar = 0x0915 },
+            .{ .names = &.{ "Nirmala UI", "Vrinda" }, .scalar = 0x0995 },
+        };
+        var path: [desktop.path_limit]u8 = undefined;
+        for (preferred, 4..) |entry, index| {
+            if (self.paths[index].len != 0) continue;
+            var selected: ?desktop.File = null;
+            for (entry.names) |name| {
+                var family = (try catalogue.named(name)) orelse continue;
+                defer family.close();
+                selected = try family.covering(.regular, &.{entry.scalar}, entry.color, true, &path);
+                if (selected != null) break;
+            }
+            const file = selected orelse (try catalogue.covering(.regular, &.{entry.scalar}, entry.color, true, &path)) orelse continue;
+            // The dynamic resolver can admit nonzero collection indices on
+            // demand; the static path recipe only represents face zero.
+            for (self.paths[0..index]) |existing| {
+                if (std.ascii.eqlIgnoreCase(file.path, existing)) break;
+            } else self.paths[index] = try self.allocator.dupe(u8, file.path);
+        }
     }
 
     /// Frees the owned path strings after all borrowers have retired.
@@ -100,7 +166,7 @@ pub const Fonts = struct {
                 .italic = if (self.paths[1].len == 0) null else .{ .path = .{ .primary = self.paths[1], .fallbacks = fallbacks, .size = .{ .pixels = pixels } } },
                 .bold = if (self.paths[2].len == 0) null else .{ .path = .{ .primary = self.paths[2], .fallbacks = fallbacks, .size = .{ .pixels = pixels } } },
                 .bold_italic = if (self.paths[3].len == 0) null else .{ .path = .{ .primary = self.paths[3], .fallbacks = fallbacks, .size = .{ .pixels = pixels } } },
-                .fallback_factory = fallback.fontconfig,
+                .fallback_factory = fallback.factory,
             }, .{ .shape_cache = shape_cache, .shaped_capacity = 32, .raster_bytes = 512 * 512 });
             slot.* = .{ .pixels = pixels, .owner = owner };
             return presentation(owner, shape_cache);
@@ -163,6 +229,67 @@ test "saved font paths take precedence and remain owned after their input retire
         try std.testing.expectEqualStrings(original, path);
         try std.testing.expect(path.ptr != original.ptr);
     }
+}
+
+test "Win32 desktop discovers real styled faces, shapes fallback glyphs and supplies the chooser" {
+    if (!win32) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var fonts = try Fonts.discover(a, &env, @splat(""));
+    defer fonts.deinit();
+    try std.testing.expect(std.fs.path.isAbsolute(fonts.paths[0]));
+    for (fonts.paths[0..4]) |path| {
+        if (path.len == 0) continue;
+        const face = try @import("wattle_text").FontSet.init(a, .{ .primary = path, .size = .{ .pixels = 15 } });
+        defer face.deinit();
+        std.debug.print("{s}: {any}\n", .{ path, face.metrics() });
+    }
+    for ([_]u16{ 8, 23, 30, 48 }) |pixels| {
+        const sized = try fonts.config(io, pixels);
+        const cell = output.presentationStoreCellSize(sized.text.shared);
+        try std.testing.expect(cell.width != 0 and cell.height != 0);
+    }
+    const cfg = try fonts.config(io, 15);
+    const store = cfg.text.shared;
+    const owner = try output.Terminal.initShared(a, store, .{
+        .cursor_stroke_pixels = cfg.cursor_stroke_pixels,
+        .box_drawing = cfg.box_drawing,
+        .atlas = cfg.atlas,
+    });
+    // zig-audit: acknowledge catch_unreachable
+    // reason: The exact borrowed output lease is released before destroying the presentation owner.
+    defer owner.deinit() catch unreachable;
+    try owner.feed("Howl λ 日本 العربية 😀");
+    try owner.flush();
+    const held = try owner.hold();
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Retire the exact live output lease before its owner.
+    defer owner.release(held) catch unreachable;
+    try std.testing.expect(held.snapshot.glyphs[0].len > 5);
+
+    const context = fallback.factory.create(a) orelse return error.OutOfMemory;
+    defer fallback.factory.destroy(context);
+    const face_set = try @import("wattle_text").FontSet.init(a, .{ .primary = fonts.paths[0], .size = .{ .pixels = 15 } });
+    defer face_set.deinit();
+    const japanese = fallback.factory.find(context, .regular, &.{0x65e5}) orelse return error.FontMissing;
+    try std.testing.expect(std.fs.path.isAbsolute(japanese.path));
+    try std.testing.expect(try face_set.appendFallback(japanese, &.{0x65e5}));
+    const emoji = fallback.factory.find(context, .regular, &.{0x1f600}) orelse return error.FontMissing;
+    try std.testing.expect(std.fs.path.isAbsolute(emoji.path));
+    try std.testing.expect(try face_set.appendFallback(emoji, &.{0x1f600}));
+
+    var config = @import("config.zig").Config.defaults(a);
+    defer config.deinit();
+    const chooser = try @import("font_chooser.zig").Chooser.create(a, io, &config, .family, fonts.paths[0]);
+    defer chooser.destroy(a);
+    const selected = try chooser.selectedPath();
+    try std.testing.expect(std.ascii.eqlIgnoreCase(selected, fonts.paths[0]));
+    var chosen = try chooser.candidate(a, io);
+    defer chosen.deinit();
+    try std.testing.expect(std.ascii.eqlIgnoreCase(chosen.value.font.paths()[0], selected));
+    std.debug.print("Win32 desktop regular={s}, chooser families={d}, glyphs={d}\n", .{ fonts.paths[0], chooser.count, held.snapshot.glyphs[0].len });
 }
 
 test "desktop presentation renders the full canonical cell scalar bound" {

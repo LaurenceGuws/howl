@@ -20,6 +20,8 @@ pub const Launch = struct {
     command: ?[]const u8 = null,
     arguments: ?[]const []const u8 = null,
     cwd: ?[]const u8 = null,
+    /// Optional caller-owned snapshot copied during construction, including brokered profile overrides.
+    environment_map: ?*const std.process.Environ.Map = null,
     rows: u16,
     columns: u16,
     history_rows: u16 = 4096,
@@ -122,16 +124,20 @@ pub const PtyVt = struct {
     pub fn initInto(self: *PtyVt, allocator: std.mem.Allocator, environ: std.process.Environ, launch: Launch, cell: vt.Terminal.CellPixelSize) !void {
         if (launch.rows == 0 or launch.columns == 0 or cell.width == 0 or cell.height == 0)
             return error.InvalidDimensions;
-        var transport = if (launch.arguments) |arguments| blk: {
+        const win32 = @import("builtin").os.tag == .windows;
+        var inherited = environ;
+        if (!win32) if (launch.environment_map) |map| {
+            inherited = .{ .block = try map.createPosixBlock(allocator, .{}) };
+        };
+        defer if (!win32 and launch.environment_map != null) inherited.block.deinit(allocator);
+        const child_environment: pty.ChildEnvironment = .{ .term = launch.term, .colorterm = launch.colorterm };
+        var transport = if (win32 and launch.environment_map != null) blk: {
             if (launch.command != null) return error.InvalidArgument;
-            break :blk try pty.Owned.initProgram(allocator, environ, launch.shell, arguments, launch.cwd, .{
-                .term = launch.term,
-                .colorterm = launch.colorterm,
-            });
-        } else try pty.Owned.init(allocator, environ, launch.shell, launch.command, launch.cwd, .{
-            .term = launch.term,
-            .colorterm = launch.colorterm,
-        });
+            break :blk try pty.Owned.initProgramMap(allocator, launch.environment_map.?, launch.shell, launch.arguments orelse &.{}, launch.cwd, child_environment);
+        } else if (launch.arguments) |arguments| blk: {
+            if (launch.command != null) return error.InvalidArgument;
+            break :blk try pty.Owned.initProgram(allocator, inherited, launch.shell, arguments, launch.cwd, child_environment);
+        } else try pty.Owned.init(allocator, inherited, launch.shell, launch.command, launch.cwd, child_environment);
         errdefer transport.deinit();
         const width = try pixelExtent(launch.columns, cell.width);
         const height = try pixelExtent(launch.rows, cell.height);

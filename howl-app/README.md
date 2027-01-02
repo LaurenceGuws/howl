@@ -252,8 +252,10 @@ and cancellation. Font updates are transactional: failed saves restore
 presentation against the unchanged canonical grid/history. Child environment
 overlays are owned and copied before caller retirement; parent state is unchanged.
 
-Configuration is a strict Local schema at XDG_CONFIG_HOME/howl/app.json, or
-~/.config/howl/app.json. Missing files choose Local shell. It owns one built-in
+Configuration is a strict Local schema at XDG_CONFIG_HOME/howl/app.json,
+falling back to ~/.config/howl/app.json on Linux or %APPDATA%/howl/app.json
+on Windows. Missing files choose Local shell (`SHELL` on Linux, `ComSpec` on
+Windows). It owns one built-in
 Local recipe and up to six custom recipes. Unknown fields and invalid saved data
 fail explicitly. No route migration or Odin compatibility parser is retained;
 odin.json stays independent.
@@ -360,8 +362,19 @@ zig build test-build:input -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 Copy the installed `bin` tree to Windows and run `howl-worker-win32.exe` from
 that directory so the tracked `testdata/primary.ttf` fixture resolves. The
 font-linked worker proof uses Wattle Text's scoped LLVM/LLD exception for the
-native COFF linker's `NAME_EXPORTAS` limitation. The Win32 CPU window host is
-the next application qualification gate.
+native COFF linker's `NAME_EXPORTAS` limitation.
+
+```sh
+zig build test-build:desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+```
+
+The desktop discovery proof builds native DirectWrite catalogue and local
+profile tests, plus a font-linked test for the actual chooser, Text store and
+fallback raster path. Windows scans use native `.exe` paths, the semicolon
+PATH separator, and OpenSSH's user and ProgramData configuration locations.
+Include component matching supports `*`, `?` and bracket ranges, with explicit
+refusal of POSIX named character classes and collation forms on Windows.
+The Win32 CPU window host is the next application qualification gate.
 
 ## Rendering
 

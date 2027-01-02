@@ -1,24 +1,26 @@
-//! Desktop-only, presentation-owned Fontconfig discovery for uncached missing glyphs.
-//! The canonical VT and portable text engine never depend on Fontconfig.
+//! Desktop-only, presentation-owned installed-font discovery for missing glyphs.
 const std = @import("std");
-const c = @import("fontconfig");
+const win32 = @import("builtin").os.tag == .windows;
+const c = if (win32) void else @import("fontconfig");
+const desktop = if (win32) @import("win32_fonts.zig") else void;
+const vt = @import("howl_vt");
 const output = @import("howl_vt_output");
 const text = @import("wattle_text");
 
 const buckets_per_style = 2;
 const bucket_count = 4 * buckets_per_style;
 
-const Resolver = struct {
+const LinuxResolver = struct {
     allocator: std.mem.Allocator,
     attempted: [bucket_count]bool = @splat(false),
     candidates: [bucket_count]?*c.FcFontSet = @splat(null),
 
-    fn deinit(self: *Resolver) void {
+    fn deinit(self: *LinuxResolver) void {
         for (self.candidates) |set| if (set) |value| c.FcFontSetDestroy(value);
         self.allocator.destroy(self);
     }
 
-    fn sorted(self: *Resolver, variant: output.FontVariant, color: bool) ?*c.FcFontSet {
+    fn sorted(self: *LinuxResolver, variant: output.FontVariant, color: bool) ?*c.FcFontSet {
         const slot = @as(usize, @backingInt(variant)) * buckets_per_style + @intFromBool(color);
         if (self.attempted[slot]) return self.candidates[slot];
         self.attempted[slot] = true;
@@ -51,7 +53,7 @@ const Resolver = struct {
         return found;
     }
 
-    fn find(self: *Resolver, variant: output.FontVariant, codepoints: []const u32) ?text.FallbackFile {
+    fn find(self: *LinuxResolver, variant: output.FontVariant, codepoints: []const u32) ?text.FallbackFile {
         var required: usize = 0;
         for (codepoints) |cp| if (!isShapingControl(cp) and !isVariationSelector(cp)) {
             required += 1;
@@ -81,6 +83,54 @@ const Resolver = struct {
         return null;
     }
 };
+
+const WindowsResolver = struct {
+    allocator: std.mem.Allocator,
+    catalogue: ?desktop.Catalogue = null,
+    attempted: bool = false,
+    path: [text.max_font_path_bytes]u8 = undefined,
+
+    fn deinit(self: *WindowsResolver) void {
+        if (self.catalogue) |*catalogue| catalogue.close();
+        self.allocator.destroy(self);
+    }
+
+    fn find(self: *WindowsResolver, variant: output.FontVariant, codepoints: []const u32) ?text.FallbackFile {
+        if (codepoints.len > vt.scalar.maximum_scalars) return null;
+        var required: [vt.scalar.maximum_scalars]u32 = undefined;
+        var count: usize = 0;
+        for (codepoints) |cp| {
+            if (isShapingControl(cp) or isVariationSelector(cp)) continue;
+            required[count] = cp;
+            count += 1;
+        }
+        if (count == 0) return null;
+        if (!self.attempted) {
+            self.attempted = true;
+            self.catalogue = desktop.Catalogue.open() catch null;
+        }
+        const catalogue = self.catalogue orelse return null;
+        const style: desktop.Style = switch (variant) {
+            .regular => .regular,
+            .italic => .italic,
+            .bold => .bold,
+            .bold_italic => .bold_italic,
+        };
+        var selected: ?desktop.File = null;
+        if (prefersColor(codepoints)) {
+            if (catalogue.named("Segoe UI Emoji") catch null) |named| {
+                var family = named;
+                defer family.close();
+                selected = family.covering(style, required[0..count], true, false, &self.path) catch null;
+            }
+            if (selected == null) selected = catalogue.covering(style, required[0..count], true, false, &self.path) catch null;
+        }
+        const file = selected orelse (catalogue.covering(style, required[0..count], false, false, &self.path) catch null) orelse return null;
+        return .{ .path = file.path, .collection_index = file.collection_index };
+    }
+};
+
+const Resolver = if (win32) WindowsResolver else LinuxResolver;
 
 fn isVariationSelector(cp: u32) bool {
     return (cp >= 0xfe00 and cp <= 0xfe0f) or (cp >= 0xe0100 and cp <= 0xe01ef);
@@ -124,7 +174,7 @@ fn destroy(context: output.FallbackContext) void {
 }
 
 /// Lets the presentation owner construct and release this optional lookup.
-pub const fontconfig: output.FallbackFactory = .{
+pub const factory: output.FallbackFactory = .{
     .create = create,
     .find = find,
     .destroy = destroy,

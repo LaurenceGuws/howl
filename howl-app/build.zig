@@ -39,15 +39,33 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    const font_header = headers.add("fontconfig.h", "#include <fontconfig/fontconfig.h>\n");
-    const font_translation = b.addTranslateC(.{ .root_source_file = font_header, .target = target, .optimize = optimize });
-    const font_module = font_translation.createModule();
-    font_module.linkSystemLibrary("fontconfig", .{});
-    root.addImport("fontconfig", font_module);
+    const desktop_build = if (win32) b.step("test-build:desktop", "Build native Windows desktop discovery proofs") else null;
+    const catalogue_tests = if (win32) tests: {
+        const header = headers.add("win32-font.h", "#define WIN32_LEAN_AND_MEAN\n#define NO_STRICT\n#define CINTERFACE\n#define INITGUID\n#include <windows.h>\n#include <dwrite_2.h>\n");
+        const translation = b.addTranslateC(.{ .root_source_file = header, .target = target, .optimize = optimize, .link_libc = true });
+        const abi = b.createModule(.{ .root_source_file = translation.getOutput(), .target = target, .optimize = optimize, .link_libc = false });
+        abi.linkSystemLibrary("dwrite", .{});
+        root.addImport("win32_font_abi", abi);
+        const catalogue_module = b.createModule(.{ .root_source_file = b.path("src/win32_fonts.zig"), .target = target, .optimize = optimize });
+        catalogue_module.addImport("win32_font_abi", abi);
+        const proof = b.addTest(.{ .name = "howl-win32-fonts", .root_module = catalogue_module, .use_llvm = false, .use_lld = false });
+        desktop_build.?.dependOn(&b.addInstallArtifact(proof, .{}).step);
+        test_step.dependOn(&b.addRunArtifact(proof).step);
+        break :tests proof;
+    } else tests: {
+        const font_header = headers.add("fontconfig.h", "#include <fontconfig/fontconfig.h>\n");
+        const font_translation = b.addTranslateC(.{ .root_source_file = font_header, .target = target, .optimize = optimize });
+        const font_module = font_translation.createModule();
+        font_module.linkSystemLibrary("fontconfig", .{});
+        root.addImport("fontconfig", font_module);
+        break :tests null;
+    };
     root.addImport("cli_mod", b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli"));
-    const match_header = headers.add("discovery-match.h", "#include <fnmatch.h>\n");
-    const match_translation = b.addTranslateC(.{ .root_source_file = match_header, .target = target, .optimize = optimize });
-    root.addImport("discovery_match", match_translation.createModule());
+    if (!win32) {
+        const match_header = headers.add("discovery-match.h", "#include <fnmatch.h>\n");
+        const match_translation = b.addTranslateC(.{ .root_source_file = match_header, .target = target, .optimize = optimize });
+        root.addImport("discovery_match", match_translation.createModule());
+    }
     root.addImport("howl_pty", pty.module("howl_pty"));
     root.addImport("howl_vt", vt.module("howl_vt"));
     root.addImport("wattle_text", text.module("wattle_text"));
@@ -59,6 +77,24 @@ pub fn build(b: *std.Build) void {
     root.addImport("howl_vt_output_commands", vt.module("howl_vt_output_commands"));
     root.addImport("howl_vt_output_limits", vt.module("howl_vt_output_limits"));
     root.addImport("test_fonts", text.module("wattle_text_test_fonts"));
+    const desktop_font_tests = if (win32) tests: {
+        const proof = b.createModule(.{ .root_source_file = b.path("src/fonts.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        for ([_][]const u8{ "howl_vt", "howl_pty", "howl_vt_output", "output_state", "howl_vt_output_commands", "howl_vt_output_limits", "wattle_text", "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition", "test_fonts", "win32_font_abi" }) |name|
+            proof.addImport(name, root.import_table.get(name).?);
+        const font_linker = text_build.fontProofNeedsLlvm(target);
+        const artifact = b.addTest(.{ .name = "howl-desktop-fonts-win32", .root_module = proof, .filters = &.{"Win32 desktop"}, .use_llvm = font_linker, .use_lld = font_linker });
+        desktop_build.?.dependOn(&b.addInstallArtifact(artifact, .{}).step);
+        test_step.dependOn(&b.addRunArtifact(artifact).step);
+        break :tests artifact;
+    } else null;
+    const profile_tests = if (win32) tests: {
+        const proof = b.createModule(.{ .root_source_file = b.path("src/discovery.zig"), .target = target, .optimize = optimize });
+        for ([_][]const u8{ "howl_vt", "howl_vt_output_commands" }) |name| proof.addImport(name, root.import_table.get(name).?);
+        const artifact = b.addTest(.{ .name = "howl-desktop-profiles-win32", .root_module = proof, .filters = &.{"Win32 desktop"}, .use_llvm = false, .use_lld = false });
+        desktop_build.?.dependOn(&b.addInstallArtifact(artifact, .{}).step);
+        test_step.dependOn(&b.addRunArtifact(artifact).step);
+        break :tests artifact;
+    } else null;
     // Exercise the terminal owner without a window or renderer.
     const output_proof = b.createModule(.{ .root_source_file = b.path("src/terminal_output_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
     output_proof.addImport("howl_vt", vt.module("howl_vt"));
@@ -142,6 +178,9 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .name = "howl-app", .root_module = root, .use_llvm = false, .use_lld = false });
     const check = b.step("check", "Compile the application and its proofs");
     inline for (.{ app, tests, output_tests, input_tests }) |artifact| check.dependOn(&artifact.step);
+    if (catalogue_tests) |proof| check.dependOn(&proof.step);
+    if (desktop_font_tests) |proof| check.dependOn(&proof.step);
+    if (profile_tests) |proof| check.dependOn(&proof.step);
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));

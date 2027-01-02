@@ -2572,18 +2572,27 @@ fn repeatAllowed(k: api.input.Key) bool {
 
 /// Selected Local executable entrypoint. The default launch needs no grammar scratch.
 pub fn main(initial: std.process.Init) !u8 {
+    if (@import("builtin").os.tag == .windows) return dispatchArguments(initial);
     const args = initial.minimal.args.vector;
     if (args.len == 1) return run(initial, .{});
     return dispatchArguments(initial);
 }
 
 noinline fn dispatchArguments(init: std.process.Init) !u8 {
-    const args = init.minimal.args.vector;
-    if (args.len == 0 or args.len - 1 > cli.argument_capacity)
-        return cli.writeError(init, "too many arguments");
     var argv: [cli.argument_capacity][]const u8 = undefined;
-    for (args[1..], 0..) |arg, index| argv[index] = std.mem.span(arg);
-    return switch (try cli.dispatch(init, argv[0 .. args.len - 1])) {
+    const count = if (@import("builtin").os.tag == .windows) count: {
+        const args = try init.minimal.args.toSlice(init.arena.allocator());
+        if (args.len == 1) return run(init, .{});
+        if (args.len == 0 or args.len - 1 > cli.argument_capacity) return cli.writeError(init, "too many arguments");
+        for (args[1..], 0..) |arg, index| argv[index] = arg;
+        break :count args.len - 1;
+    } else count: {
+        const args = init.minimal.args.vector;
+        if (args.len == 0 or args.len - 1 > cli.argument_capacity) return cli.writeError(init, "too many arguments");
+        for (args[1..], 0..) |arg, index| argv[index] = std.mem.span(arg);
+        break :count args.len - 1;
+    };
+    return switch (try cli.dispatch(init, argv[0..count])) {
         .exit => |code| code,
         .launch => |request| run(init, request),
     };
@@ -2591,8 +2600,9 @@ noinline fn dispatchArguments(init: std.process.Init) !u8 {
 
 fn run(initial: std.process.Init, request: cli.Launch) !u8 {
     var init = initial;
-    const inherited = try workspace.profileEnvironment(allocator, init.environ_map, &.{});
-    defer inherited.block.deinit(allocator);
+    const win32 = @import("builtin").os.tag == .windows;
+    const inherited = if (win32) init.minimal.environ else try workspace.profileEnvironment(allocator, init.environ_map, &.{});
+    defer if (!win32) inherited.block.deinit(allocator);
     var threaded = std.Io.Threaded.init(allocator, .{ .environ = inherited });
     defer threaded.deinit();
     init.minimal.environ = inherited;

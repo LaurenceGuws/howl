@@ -1,7 +1,9 @@
 //! Read-only launch discovery. Never executes a candidate or evaluates SSH directives.
 const std = @import("std");
-const c = @import("discovery_match");
+const win32 = @import("builtin").os.tag == .windows;
+const c = if (win32) void else @import("discovery_match");
 const config = @import("config.zig");
+const path_separators = if (win32) "/\\" else "/";
 
 /// A menu holds at most 512 discovered recipes; saved profiles have a separate bound.
 pub const limit = config.scanned_limit;
@@ -23,7 +25,7 @@ const presets = [_]Preset{
     .{ .executable = "fish", .name = "Fish", .arguments = &.{"-i"} },
     .{ .executable = "nu", .name = "Nushell" },
     .{ .executable = "pwsh", .name = "PowerShell", .arguments = &.{"-NoLogo"} },
-    .{ .executable = "powershell", .name = "PowerShell", .arguments = &.{"-NoLogo"} },
+    .{ .executable = "powershell", .name = "Windows PowerShell", .arguments = &.{"-NoLogo"} },
     .{ .executable = "dash", .name = "Dash", .arguments = &.{"-i"} },
     .{ .executable = "ksh", .name = "Ksh", .arguments = &.{"-i"} },
     .{ .executable = "mksh", .name = "Mksh", .arguments = &.{"-i"} },
@@ -73,12 +75,18 @@ pub const Catalogue = struct {
         if (value.discover_shells) try self.shells(io, env, "/etc/shells");
         if (value.discover_ssh_hosts) {
             const a = self.arena.allocator();
-            const home = env.get("HOME") orelse return error.DiscoveryHomeMissing;
+            const home = homePath(env) orelse return error.DiscoveryHomeMissing;
             const base = try std.fs.path.join(a, &.{ home, ".ssh" });
             const user_file = try std.fs.path.join(a, &.{ base, "config" });
             if (try resolveExecutable(a, io, .cwd(), env.get("PATH") orelse "", "ssh")) |ssh| {
                 try self.sshFile(io, env, user_file, base, ssh, 0);
-                try self.sshFile(io, env, "/etc/ssh/ssh_config", "/etc/ssh", ssh, 0);
+                if (win32) {
+                    if (env.get("ProgramData")) |data| {
+                        const system_base = try std.fs.path.join(a, &.{ data, "ssh" });
+                        const system_file = try std.fs.path.join(a, &.{ system_base, "ssh_config" });
+                        try self.sshFile(io, env, system_file, system_base, ssh, 0);
+                    }
+                } else try self.sshFile(io, env, "/etc/ssh/ssh_config", "/etc/ssh", ssh, 0);
             }
         }
         return self;
@@ -113,9 +121,15 @@ pub const Catalogue = struct {
     }
     fn shells(self: *Catalogue, io: std.Io, env: *const std.process.Environ.Map, shells_file: []const u8) !void {
         const a = self.arena.allocator();
+        if (win32) {
+            const shell = env.get("ComSpec") orelse "cmd";
+            if (try resolveExecutable(a, io, .cwd(), env.get("PATH") orelse "", shell)) |program|
+                try self.add(.shell, "Command Prompt", program, &.{"/D"});
+        }
         for (presets) |preset| if (try resolveExecutable(a, io, .cwd(), env.get("PATH") orelse "", preset.executable)) |program| {
             try self.add(preset.kind, preset.name, program, preset.arguments);
         };
+        if (win32) return;
         const bytes = (try self.read(io, shells_file)) orelse return;
         defer a.free(bytes);
         var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -183,7 +197,10 @@ pub const Catalogue = struct {
                     defer temporary.deinit();
                     const pattern = try includePath(temporary.allocator(), env, token, base);
                     var matches: Matches = .{ .allocator = temporary.allocator(), .inspected = &self.inspected };
-                    try matches.expand(io, "/", pattern[1..], 0);
+                    const disk = std.fs.path.diskDesignator(pattern);
+                    const root = if (win32) disk else "/";
+                    if (root.len == 0) return error.InvalidSshInclude;
+                    try matches.expand(io, root, std.mem.trimStart(u8, pattern[disk.len..], path_separators), 0);
                     std.mem.sort([]const u8, matches.paths[0..matches.count], {}, struct {
                         fn less(_: void, left: []const u8, right: []const u8) bool {
                             return std.mem.lessThan(u8, left, right);
@@ -294,27 +311,61 @@ const SshError = std.Io.Dir.RealPathFileAllocError ||
 pub fn resolveExecutable(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, name: []const u8) !?[]const u8 {
     if (path.len > 64 * 1024) return error.DiscoveryPathLimit;
     if (name.len == 0 or name.len >= path_limit or std.mem.indexOfScalar(u8, name, 0) != null) return error.DiscoveryPathLimit;
-    const direct = std.mem.indexOfScalar(u8, name, '/') != null;
-    var directories = std.mem.splitScalar(u8, if (direct) "" else path, ':');
-    while (directories.next()) |directory| {
-        const candidate = if (direct) try a.dupe(u8, name) else try std.fs.path.join(a, &.{ if (directory.len == 0) "." else directory, name });
+    const direct = std.mem.indexOfAny(u8, name, path_separators) != null;
+    if (win32 and std.fs.path.diskDesignator(name).len != 0 and !std.fs.path.isAbsolute(name)) return null;
+    const suffix = win32 and std.fs.path.extension(name).len == 0;
+    const executable = if (suffix) try std.fmt.allocPrint(a, "{s}.exe", .{name}) else name;
+    defer if (suffix) a.free(executable);
+    if (win32 and !std.ascii.eqlIgnoreCase(std.fs.path.extension(executable), ".exe")) return null;
+    var directories = std.mem.splitScalar(u8, if (direct) "" else path, std.fs.path.delimiter);
+    while (directories.next()) |raw_directory| {
+        const directory = if (win32 and raw_directory.len >= 2 and raw_directory[0] == '"' and raw_directory[raw_directory.len - 1] == '"') raw_directory[1 .. raw_directory.len - 1] else raw_directory;
+        const candidate = if (direct) try a.dupe(u8, executable) else try std.fs.path.join(a, &.{ if (directory.len == 0) "." else directory, executable });
         defer a.free(candidate);
         if (candidate.len >= path_limit) return error.DiscoveryPathLimit;
-        dir.access(io, candidate, .{ .execute = true }) catch |failure| {
-            if (failure == error.FileNotFound or failure == error.AccessDenied or failure == error.PermissionDenied or failure == error.NotDir) {
-                if (direct) return null;
-                continue;
-            }
-            return failure;
-        };
-        const stat = try dir.statFile(io, candidate, .{});
-        if (stat.kind != .file) continue;
+        if (win32) {
+            // Inspect the entry itself before following ordinary filesystem
+            // links. App Execution Aliases are reparse objects, not installed
+            // executable files, and must not be opened or executed by a scan.
+            const metadata = dir.statFile(io, candidate, .{ .follow_symlinks = false }) catch |failure| switch (failure) {
+                error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.NotDir, error.IsDir, error.BadPathName => continue,
+                else => return failure,
+            };
+            const kind = if (metadata.kind == .sym_link) (dir.statFile(io, candidate, .{}) catch |failure| switch (failure) {
+                error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.NotDir, error.IsDir, error.BadPathName => continue,
+                else => return failure,
+            }).kind else metadata.kind;
+            if (kind != .file) continue;
+        } else {
+            dir.access(io, candidate, .{ .execute = true }) catch |failure| {
+                if (failure == error.FileNotFound or failure == error.AccessDenied or failure == error.PermissionDenied or failure == error.NotDir) {
+                    if (direct) return null;
+                    continue;
+                }
+                return failure;
+            };
+            if ((try dir.statFile(io, candidate, .{})).kind != .file) continue;
+        }
         // Canonicalise the directory, preserving executable symlink names such as sh.
         const parent = try dir.realPathFileAlloc(io, std.fs.path.dirname(candidate) orelse ".", a);
         defer a.free(parent);
         return try std.fs.path.join(a, &.{ parent, std.fs.path.basename(candidate) });
     }
     return null;
+}
+
+fn homePath(env: *const std.process.Environ.Map) ?[]const u8 {
+    return env.get(if (win32) "USERPROFILE" else "HOME");
+}
+
+/// Select the platform's inherited local shell without executing discovery candidates.
+pub fn defaultShell(env: *const std.process.Environ.Map) error{ShellUnavailable}![]const u8 {
+    if (win32) {
+        const shell = env.get("ComSpec") orelse return error.ShellUnavailable;
+        if (!std.fs.path.isAbsolute(shell)) return error.ShellUnavailable;
+        return shell;
+    }
+    return env.get("SHELL") orelse "/bin/sh";
 }
 fn alias(value: []const u8) bool {
     if (value.len == 0 or value.len > 240 or value[0] == '-') return false;
@@ -325,8 +376,8 @@ fn includePath(a: std.mem.Allocator, env: *const std.process.Environ.Map, input:
     var buffer: [path_limit]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var i: usize = 0;
-    if (std.mem.startsWith(u8, input, "~/")) {
-        try out.writeAll(env.get("HOME") orelse return error.DiscoveryHomeMissing);
+    if (input.len >= 2 and input[0] == '~' and std.fs.path.isSep(input[1])) {
+        try out.writeAll(homePath(env) orelse return error.DiscoveryHomeMissing);
         i = 1;
     } else if (std.mem.startsWith(u8, input, "~")) return error.UnsupportedSshInclude;
     while (i < input.len) {
@@ -338,7 +389,7 @@ fn includePath(a: std.mem.Allocator, env: *const std.process.Environ.Map, input:
             if (i + 1 == input.len) return error.InvalidSshInclude;
             switch (input[i + 1]) {
                 '%' => try out.writeByte('%'),
-                'd' => try out.writeAll(env.get("HOME") orelse return error.DiscoveryHomeMissing),
+                'd' => try out.writeAll(homePath(env) orelse return error.DiscoveryHomeMissing),
                 else => return error.UnsupportedSshInclude,
             }
             i += 2;
@@ -355,7 +406,70 @@ fn includePath(a: std.mem.Allocator, env: *const std.process.Environ.Map, input:
     return result;
 }
 const GlobError = std.mem.Allocator.Error || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
-    error{ SshIncludeFileLimit, SshIncludeDirectoryLimit, DiscoveryPathLimit, NoSpaceLeft };
+    error{ SshIncludeFileLimit, SshIncludeDirectoryLimit, DiscoveryPathLimit, NoSpaceLeft, UnsupportedSshInclude, SshIncludePatternLimit };
+
+// Match one Windows filesystem component with the SSH include glob operators.
+// A single remembered '*' retry point bounds storage even for hostile input.
+fn windowsGlob(pattern: []const u8, name: []const u8) GlobError!bool {
+    if (name.len != 0 and name[0] == '.' and (pattern.len == 0 or pattern[0] != '.')) return false;
+    var p: usize = 0;
+    var n: usize = 0;
+    var star: ?usize = null;
+    var retry: usize = 0;
+    var steps: usize = 0;
+    while (n < name.len) {
+        steps += 1;
+        if (steps > 64 * 1024) return error.SshIncludePatternLimit;
+        if (p < pattern.len) {
+            if (pattern[p] == '*') {
+                p += 1;
+                star = p;
+                retry = n;
+                continue;
+            }
+            const token = try globToken(pattern, p, name[n]);
+            steps += token.next - p;
+            if (token.matches) {
+                p = token.next;
+                n += 1;
+                continue;
+            }
+        }
+        p = star orelse return false;
+        retry += 1;
+        n = retry;
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
+
+fn globToken(pattern: []const u8, start: usize, byte: u8) GlobError!struct { next: usize, matches: bool } {
+    const folded = std.ascii.toLower(byte);
+    if (pattern[start] == '?') return .{ .next = start + 1, .matches = true };
+    if (pattern[start] != '[') return .{ .next = start + 1, .matches = folded == std.ascii.toLower(pattern[start]) };
+    var p = start + 1;
+    const negate = p < pattern.len and (pattern[p] == '!' or pattern[p] == '^');
+    if (negate) p += 1;
+    const first = p;
+    var matched = false;
+    while (p < pattern.len) {
+        if (pattern[p] == ']' and p != first) return .{ .next = p + 1, .matches = matched != negate };
+        if (pattern[p] == '[' and p + 1 < pattern.len and std.mem.indexOfScalar(u8, ":.=", pattern[p + 1]) != null)
+            return error.UnsupportedSshInclude;
+        const low = std.ascii.toLower(pattern[p]);
+        if (p + 2 < pattern.len and pattern[p + 1] == '-' and pattern[p + 2] != ']') {
+            const high = std.ascii.toLower(pattern[p + 2]);
+            matched = matched or (folded >= low and folded <= high);
+            p += 3;
+        } else {
+            matched = matched or folded == low;
+            p += 1;
+        }
+    }
+    // An unclosed bracket is a literal, as in the POSIX component matcher.
+    return .{ .next = start + 1, .matches = byte == '[' };
+}
+
 const Matches = struct {
     allocator: std.mem.Allocator,
     inspected: *usize,
@@ -363,7 +477,7 @@ const Matches = struct {
     count: u8 = 0,
     fn expand(self: *Matches, io: std.Io, base: []const u8, rest: []const u8, depth: u8) GlobError!void {
         if (depth == 32) return error.DiscoveryPathLimit;
-        const split = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const split = std.mem.indexOfAny(u8, rest, path_separators) orelse rest.len;
         const component = rest[0..split];
         const tail = if (split < rest.len) rest[split + 1 ..] else null;
         var path_buffer: [path_limit]u8 = undefined;
@@ -385,7 +499,9 @@ const Matches = struct {
             self.inspected.* += 1;
             var name_buffer: [path_limit + 1]u8 = undefined;
             const name = try std.fmt.bufPrintSentinel(&name_buffer, "{s}", .{entry.name}, 0);
-            if (c.fnmatch(pattern.ptr, name.ptr, c.FNM_PERIOD) != 0) continue;
+            if (win32) {
+                if (!try windowsGlob(component, entry.name)) continue;
+            } else if (c.fnmatch(pattern.ptr, name.ptr, c.FNM_PERIOD) != 0) continue;
             const path = try std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ base, entry.name });
             if (tail) |next| try self.expand(io, path, next, depth + 1) else try self.append(path);
         }
@@ -455,6 +571,75 @@ test "SSH alias discovery follows quoted relative Includes, deduplicates cycles 
     defer recipe.deinit();
     catalogue.entries[2].recipe = .{};
     try std.testing.expectEqualStrings("third", recipe.value.arguments.?[2]);
+}
+
+test "Win32 desktop executable, config and read-only profile discovery" {
+    if (!win32) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try std.process.Environ.createMap(std.testing.environ, a);
+    defer env.deinit();
+    const shell = try defaultShell(&env);
+    const system_dir = std.fs.path.dirname(shell) orelse return error.ShellUnavailable;
+    const ssh_dir = try std.fs.path.join(a, &.{ system_dir, "OpenSSH" });
+    defer a.free(ssh_dir);
+    const path = try std.fmt.allocPrint(a, "\"{s}\";{s};{s}", .{ system_dir, ssh_dir, env.get("PATH") orelse "" });
+    defer a.free(path);
+    try env.put("PATH", path);
+    const resolved = (try resolveExecutable(a, io, .cwd(), path, "cmd")) orelse return error.ExecutableNotFound;
+    defer a.free(resolved);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(std.fs.path.basename(resolved), "cmd.exe"));
+    try std.testing.expect(try resolveExecutable(a, io, .cwd(), path, "cmd.bat") == null);
+
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try env.put("USERPROFILE", root);
+    try env.put("ProgramData", root);
+    try env.put("APPDATA", root);
+    if (env.orderedRemove("XDG_CONFIG_HOME")) {}
+    const expected_config = try std.fs.path.join(a, &.{ root, "howl", "app.json" });
+    defer a.free(expected_config);
+    const config_path = try config.Config.path(a, &env);
+    defer a.free(config_path);
+    try std.testing.expectEqualStrings(expected_config, config_path);
+    var cfg = config.Config.defaults(a);
+    defer cfg.deinit();
+    try cfg.save(io, &env);
+    var loaded = try config.Config.load(a, io, &env);
+    defer loaded.deinit();
+    try std.testing.expectEqual(cfg.value.terminal_font_pixels, loaded.value.terminal_font_pixels);
+
+    try temporary.dir.createDirPath(io, ".ssh/conf space");
+    try temporary.dir.writeFile(io, .{ .sub_path = ".ssh/config", .data = "Host first\nInclude \"conf space/[a-c]?.conf\"\nMatch exec \"touch NEVER\"\n" });
+    try temporary.dir.writeFile(io, .{ .sub_path = ".ssh/conf space/a1.conf", .data = "Host third\n" });
+    try temporary.dir.writeFile(io, .{ .sub_path = ".ssh/conf space/z1.conf", .data = "Host excluded\n" });
+    try temporary.dir.writeFile(io, .{ .sub_path = ".ssh/conf space/.a1.conf", .data = "Host hidden\n" });
+    loaded.value.discover_shells = true;
+    loaded.value.discover_ssh_hosts = true;
+    const catalogue = try Catalogue.create(a, io, &env, loaded.value);
+    defer catalogue.destroy(a);
+    var shell_found = false;
+    var aliases: usize = 0;
+    for (catalogue.entries[0..catalogue.count]) |entry| {
+        if (entry.kind == .shell and std.mem.eql(u8, entry.recipe.name, "Command Prompt")) shell_found = true;
+        if (entry.kind == .ssh) {
+            try std.testing.expect(std.mem.eql(u8, entry.recipe.name, "first") or std.mem.eql(u8, entry.recipe.name, "third"));
+            aliases += 1;
+        }
+    }
+    try std.testing.expect(shell_found);
+    try std.testing.expectEqual(@as(usize, 2), aliases);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "NEVER", .{}));
+    if (try resolveExecutable(a, io, .cwd(), path, "pwsh")) |powershell| {
+        defer a.free(powershell);
+        for (catalogue.entries[0..catalogue.count]) |entry| {
+            if (entry.kind == .shell and std.ascii.eqlIgnoreCase(entry.recipe.shell, powershell)) break;
+        } else return error.MissingPowerShellProfile;
+        std.debug.print("Win32 desktop PowerShell={s}\n", .{powershell});
+    }
+    std.debug.print("Win32 desktop profiles: {d}, SSH aliases: {d}, local executable: {s}\n", .{ catalogue.count, aliases, resolved });
 }
 
 test "discovery rejects ambiguous aliases, unsupported expansions, malformed quotes and explicit bounds" {

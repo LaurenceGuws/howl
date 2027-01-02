@@ -217,10 +217,10 @@ pub fn select(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     if (owned_dir != null) recipe.cwd = try dir.realPathFileAlloc(io, ".", a);
     if (request.forwarded.len != 0) {
         var path = env.get("PATH");
-        for (recipe.environment) |entry| if (std.mem.eql(u8, entry.name, "PATH")) {
+        for (recipe.environment) |entry| if (if (@import("builtin").os.tag == .windows) std.ascii.eqlIgnoreCase(entry.name, "PATH") else std.mem.eql(u8, entry.name, "PATH")) {
             path = entry.value;
         };
-        if (path == null and std.mem.indexOfScalar(u8, recipe.shell, '/') == null) return error.ExecutableNotFound;
+        if (path == null and std.mem.indexOfAny(u8, recipe.shell, if (@import("builtin").os.tag == .windows) "/\\" else "/") == null) return error.ExecutableNotFound;
         recipe.shell = try discovery.resolveExecutable(a, io, dir, path orelse "", recipe.shell) orelse return error.ExecutableNotFound;
     }
     try config.validateProfile(recipe);

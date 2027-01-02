@@ -350,6 +350,37 @@ pub const Owned = struct {
         child_environment: ChildEnvironment,
     ) InitError!Self {
         if (comptime @import("builtin").os.tag != .windows) return error.UnsupportedPlatform;
+        var environment_map = std.process.Environ.createMap(inherited_environment, allocator) catch |failure| switch (failure) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidEnvironment,
+        };
+        defer environment_map.deinit();
+        return initProgramFromMap(allocator, &environment_map, executable, arguments, start_path, child_environment);
+    }
+
+    /// Copies an explicit caller-owned environment snapshot without modifying the process environment.
+    pub fn initProgramMap(
+        allocator: std.mem.Allocator,
+        inherited_environment: *const std.process.Environ.Map,
+        executable: []const u8,
+        arguments: []const []const u8,
+        start_path: ?[]const u8,
+        child_environment: ChildEnvironment,
+    ) InitError!Self {
+        try validateEnvironmentMap(inherited_environment);
+        var environment_map = try inherited_environment.clone(allocator);
+        defer environment_map.deinit();
+        return initProgramFromMap(allocator, &environment_map, executable, arguments, start_path, child_environment);
+    }
+
+    fn initProgramFromMap(
+        allocator: std.mem.Allocator,
+        environment_map: *std.process.Environ.Map,
+        executable: []const u8,
+        arguments: []const []const u8,
+        start_path: ?[]const u8,
+        child_environment: ChildEnvironment,
+    ) InitError!Self {
         try validateEnvironmentValue(child_environment.term);
         if (child_environment.colorterm) |value| try validateEnvironmentValue(value);
 
@@ -363,18 +394,13 @@ pub const Owned = struct {
         const start_path_w = if (start_path) |value| try launchPath(allocator, value) else null;
         errdefer if (start_path_w) |value| allocator.free(value);
 
-        var environment_map = std.process.Environ.createMap(inherited_environment, allocator) catch |failure| switch (failure) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidEnvironment,
-        };
-        defer environment_map.deinit();
         try environment_map.put("TERM", child_environment.term);
         if (child_environment.colorterm) |value| {
             try environment_map.put("COLORTERM", value);
         } else {
             if (environment_map.orderedRemove("COLORTERM")) {}
         }
-        if (environment_map.count() > environment_max_entries) return error.EnvironmentCountLimit;
+        try validateEnvironmentMap(environment_map);
         const environment = environment_map.createWindowsBlock(allocator, .{}) catch |failure| switch (failure) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidWtf8 => return error.InvalidEnvironment,
@@ -803,6 +829,24 @@ fn validateEnvironmentValue(value: []const u8) error{InvalidEnvironment}!void {
         return error.InvalidEnvironment;
 }
 
+fn validateEnvironmentMap(map: *const std.process.Environ.Map) InitError!void {
+    if (map.count() > environment_max_entries) return error.EnvironmentCountLimit;
+    const limit = environment_max_bytes / @sizeOf(u16);
+    var units: usize = 1;
+    var entries = map.iterator();
+    while (entries.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+        if (!std.process.Environ.Map.validateKeyForPut(key) or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidEnvironment;
+        if (key.len > limit * 3 or value.len > limit * 3) return error.EnvironmentByteLimit;
+        const key_units = std.unicode.calcWtf16LeLen(key) catch return error.InvalidEnvironment;
+        const value_units = std.unicode.calcWtf16LeLen(value) catch return error.InvalidEnvironment;
+        const needed = key_units + value_units + 2;
+        if (needed > limit - units) return error.EnvironmentByteLimit;
+        units += needed;
+    }
+}
+
 fn hresultSucceeded(result: HRESULT) bool {
     return result >= 0;
 }
@@ -887,6 +931,17 @@ test "Windows direct launch refuses malformed and oversized command lines" {
     defer allocator.free(exact);
     try std.testing.expectEqual(command_line_max_units, exact.len);
     try std.testing.expectError(error.ArgumentByteLimit, encodeCommandLine(allocator, "child.exe", &.{large[0 .. large.len - overhead + 1]}));
+}
+
+test "Windows explicit environment rejects embedded NUL before native launch" {
+    const allocator = std.testing.allocator;
+    var map = std.process.Environ.Map.init(allocator);
+    defer map.deinit();
+    try map.put("HOWL_TEST", "first\x00SECOND=bad");
+    try std.testing.expectError(error.InvalidEnvironment, Owned.initProgramMap(allocator, &map, "cmd.exe", &.{}, null, .{
+        .term = "xterm-256color",
+        .colorterm = null,
+    }));
 }
 
 test "Windows output completion preserves exact bytes, quiet readiness, EOF, and cancellation" {

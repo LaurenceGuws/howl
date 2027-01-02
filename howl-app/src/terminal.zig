@@ -1517,17 +1517,23 @@ test "Win32 terminal worker runs a real shell with hidden canonical progress and
     var environ = try std.process.Environ.createMap(std.testing.environ, allocator);
     defer environ.deinit();
     const shell = environ.get("ComSpec") orelse return error.MissingCommandShell;
+    try environ.put("HOWL_WIN32_PROFILE_WITNESS", "READY");
     const notification = try host_wake.open();
     defer host_wake.close(notification);
     const owner = try Terminal.create(allocator, threaded.io(), std.testing.environ, .{
         .shell = shell,
-        .arguments = &.{ "/D", "/Q", "/K", "title HOWL_READY" },
+        .arguments = &.{ "/D", "/Q", "/K", "title HOWL_%HOWL_WIN32_PROFILE_WITNESS%" },
+        .environment_map = &environ,
         .rows = 24,
         .columns = 80,
         .history_rows = 64,
     }, testPresentation(), notification, false);
     defer owner.destroy();
     const ready = try waitWindowsStatus(owner, notification, "HOWL_READY");
+    try environ.put("HOWL_WIN32_PROFILE_WITNESS", "MUTATED");
+    try owner.submit(.{ .input = .{ .bytes = "title HOWL_ENV_%HOWL_WIN32_PROFILE_WITNESS%\r" } });
+    const environment_ready = try waitWindowsStatus(owner, notification, "HOWL_ENV_READY");
+    try std.testing.expect(environment_ready.revision > ready.revision);
 
     // The worker must sleep while a hidden shell is idle. Sample its own
     // kernel/user CPU time rather than the controller or ConPTY processes.
@@ -1544,7 +1550,7 @@ test "Win32 terminal worker runs a real shell with hidden canonical progress and
     for (0..batches) |_| try owner.submit(.{ .input = .{ .bytes = &batch } });
     try owner.submit(.{ .input = .{ .bytes = "title HOWL_COUNT_%HOWL_COUNT%\r" } });
     const counted = try waitWindowsStatus(owner, notification, "HOWL_COUNT_4096");
-    try std.testing.expect(counted.revision > ready.revision);
+    try std.testing.expect(counted.revision > environment_ready.revision);
     std.debug.print("Win32 hidden worker: {d} ordered shell commands, {d} input bytes\n", .{ batch_commands * batches, batch.len * batches });
 
     try owner.submit(.{ .resize = .{ .rows = 31, .columns = 91 } });
