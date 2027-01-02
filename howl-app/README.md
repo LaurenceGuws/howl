@@ -383,13 +383,15 @@ zig build test-build:host -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 ```
 
 The Windows host admits native committed text, conventional named keys and
-ASCII control shortcuts, pointer gestures and direct user-authorized text
-copy/paste. Managed IMM32 composition uses the shared painted terminal or
+ASCII control shortcuts (including negotiated key identity), keypad
+navigation identities, pointer gestures and direct user-authorized text
+copy/paste. Observed sided modifier presses retain their physical identity;
+a later native keyboard snapshot retires a grouped release omitted by Win32. Managed IMM32 composition uses the shared painted terminal or
 editor caret and the exact logical field occurrence. Result text is committed
 once; preedit, layout retirement and field retirement remain independently
 owned. The native title bar owns window movement and resizing. The next
-Windows capability cuts are exact enhanced keyboard/layout and text
-association, clipboard qualification, protocol consent and drag/drop, desktop
+Windows capability cuts are complete printable layout and associated text
+identity, clipboard qualification, protocol consent and drag/drop, desktop
 actions, independent windows and Direct3D 12 presentation. The CPU executable and
 font-linked host proofs use the existing scoped Windows COFF linker exception.
 

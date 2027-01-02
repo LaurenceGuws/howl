@@ -22,8 +22,26 @@ const Key = @FieldType(api.InputEvent, "key");
 const Modifiers = @FieldType(Key, "modifiers");
 const repeat_limit = 256;
 
-fn modifiers(value: Modifiers) VT.InputModifier {
-    return .{ .shift = value.shift, .control = value.control, .alt = value.alt, .super = value.logo, .caps_lock = value.caps_lock, .num_lock = value.num_lock };
+fn modifiers(value: Modifiers) key_input.ModifierState {
+    return .{
+        .effective = .{ .shift = value.shift, .control = value.control, .alt = value.alt, .super = value.logo, .caps_lock = value.caps_lock, .num_lock = value.num_lock },
+        .sides = .{
+            .left_shift = @intFromBool(value.left_shift),
+            .right_shift = @intFromBool(value.right_shift),
+            .left_control = @intFromBool(value.left_control),
+            .right_control = @intFromBool(value.right_control),
+            .left_alt = @intFromBool(value.left_alt),
+            .right_alt = @intFromBool(value.right_alt),
+            .left_super = @intFromBool(value.left_super),
+            .right_super = @intFromBool(value.right_super),
+        },
+        .unattributed = .{
+            .shift = value.shift and !value.left_shift and !value.right_shift,
+            .control = value.control and !value.left_control and !value.right_control,
+            .alt = value.alt and !value.left_alt and !value.right_alt,
+            .super = value.logo and !value.left_super and !value.right_super,
+        },
+    };
 }
 
 fn namedKey(value: Key) ?VT.NamedKey {
@@ -32,19 +50,30 @@ fn namedKey(value: Key) ?VT.NamedKey {
         win32_abi.VK_TAB => .tab,
         win32_abi.VK_BACK => .backspace,
         win32_abi.VK_ESCAPE => .escape,
-        win32_abi.VK_UP => .up,
-        win32_abi.VK_DOWN => .down,
-        win32_abi.VK_LEFT => .left,
-        win32_abi.VK_RIGHT => .right,
-        win32_abi.VK_HOME => .home,
-        win32_abi.VK_END => .end,
-        win32_abi.VK_PRIOR => .page_up,
-        win32_abi.VK_NEXT => .page_down,
-        win32_abi.VK_INSERT => .insert,
-        win32_abi.VK_DELETE => .delete,
-        win32_abi.VK_SHIFT => if (value.scan_code == 0x36) .right_shift else .left_shift,
+        win32_abi.VK_UP => if (!value.extended and value.scan_code == 0x48) .keypad_up else .up,
+        win32_abi.VK_DOWN => if (!value.extended and value.scan_code == 0x50) .keypad_down else .down,
+        win32_abi.VK_LEFT => if (!value.extended and value.scan_code == 0x4b) .keypad_left else .left,
+        win32_abi.VK_RIGHT => if (!value.extended and value.scan_code == 0x4d) .keypad_right else .right,
+        win32_abi.VK_HOME => if (!value.extended and value.scan_code == 0x47) .keypad_home else .home,
+        win32_abi.VK_END => if (!value.extended and value.scan_code == 0x4f) .keypad_end else .end,
+        win32_abi.VK_PRIOR => if (!value.extended and value.scan_code == 0x49) .keypad_page_up else .page_up,
+        win32_abi.VK_NEXT => if (!value.extended and value.scan_code == 0x51) .keypad_page_down else .page_down,
+        win32_abi.VK_INSERT => if (!value.extended and value.scan_code == 0x52) .keypad_insert else .insert,
+        win32_abi.VK_DELETE => if (!value.extended and value.scan_code == 0x53) .keypad_delete else .delete,
+        win32_abi.VK_CLEAR => if (!value.extended and value.scan_code == 0x4c) .keypad_begin else null,
+        win32_abi.VK_SHIFT => switch (value.scan_code) {
+            0x2a => .left_shift,
+            0x36 => .right_shift,
+            else => null,
+        },
+        win32_abi.VK_LSHIFT => .left_shift,
+        win32_abi.VK_RSHIFT => .right_shift,
         win32_abi.VK_CONTROL => if (value.extended) .right_control else .left_control,
         win32_abi.VK_MENU => if (value.extended) .right_alt else .left_alt,
+        win32_abi.VK_LCONTROL => .left_control,
+        win32_abi.VK_RCONTROL => .right_control,
+        win32_abi.VK_LMENU => .left_alt,
+        win32_abi.VK_RMENU => .right_alt,
         win32_abi.VK_LWIN => .left_super,
         win32_abi.VK_RWIN => .right_super,
         win32_abi.VK_CAPITAL => .caps_lock,
@@ -56,29 +85,85 @@ fn namedKey(value: Key) ?VT.NamedKey {
     };
 }
 
-fn keyInput(app: *App, value: Key) !void {
-    // VK_PROCESSKEY is a native IME-owned transition, without an app key identity.
-    if (value.virtual_key == win32_abi.VK_PROCESSKEY) return;
-    if (value.repeat_count > repeat_limit) return error.InputRepeatLimit;
-    const mods = modifiers(value.modifiers);
+fn keyFact(value: Key) key_input.Fact {
+    const state = modifiers(value.modifiers);
+    const mods = state.effective;
     const named = namedKey(value);
     // Window captured the virtual-key mapping when receiving the actual key.
-    // Dead keys and non-ASCII characters are delivered as native text.
+    // Native printable text is delivered separately from the key transition.
     const ascii: ?u7 = if (value.unshifted) |scalar| if (scalar >= 32 and scalar < 127) @intCast(std.ascii.toLower(@intCast(scalar))) else null else null;
-    const shortcut: ?bindings_module.Key = if (named) |n| .{ .named = n } else if (ascii) |c| .{ .ascii = c } else null;
+    const control_ascii = if (mods.control and !mods.alt) ascii else null;
+    const shortcut: ?bindings_module.Key = if (named) |n| .{ .named = n } else if (control_ascii) |c| .{ .ascii = c } else null;
     const physical_key: u32 = if (value.scan_code == 0) 512 + @as(u32, value.virtual_key) else @as(u32, value.scan_code) + (if (value.extended) @as(u32, 256) else 0);
+    return .{
+        .transition = .{
+            .physical = physical_key,
+            .action = if (!value.pressed) .release else if (value.previously_down) .repeat else .press,
+            .mods = state,
+            .named = named,
+            .layout = if (control_ascii) |c| key_input.Identity.printable(c, null, null) else null,
+            .legacy_ascii = control_ascii,
+        },
+        .shortcut = if (mods.control and mods.alt) null else shortcut,
+    };
+}
+
+const ModifierSide = enum { left_shift, right_shift, left_control, right_control, left_alt, right_alt, left_super, right_super };
+
+/// Physical occurrences explicitly received during this native focus/layout.
+/// Win32 can collapse the first of two same-group releases and set bit 30
+/// on the second side's initial press. The queued side snapshot supplies
+/// the missing release evidence before the next key is routed.
+pub const ModifierHolds = struct {
+    physical: std.EnumArray(ModifierSide, ?u32) = .initFill(null),
+
+    fn release(self: *ModifierHolds, side: ModifierSide, down: bool) ?u32 {
+        if (down) return null;
+        const held = self.physical.get(side);
+        self.physical.set(side, null);
+        return held;
+    }
+
+    fn press(self: *ModifierHolds, side: ModifierSide, physical: u32) VT.KeyAction {
+        if (self.physical.get(side) != null) return .repeat;
+        self.physical.set(side, physical);
+        return .press;
+    }
+};
+
+fn keyInput(app: *App, value: Key) !void {
+    if (value.repeat_count > repeat_limit) return error.InputRepeatLimit;
+    var fact = keyFact(value);
+    const holds = &app.win32_state.modifier_holds;
+    inline for (std.enums.values(ModifierSide)) |side| {
+        if (holds.release(side, @field(value.modifiers, @tagName(side)))) |physical| {
+            const release: key_input.Fact = .{ .transition = .{
+                .physical = physical,
+                .action = .release,
+                .mods = fact.transition.mods,
+                .named = @field(VT.NamedKey, @tagName(side)),
+            } };
+            // zig-audit: acknowledge discard
+            // reason: A native snapshot release has no repeat admission.
+            _ = try app.route(&release);
+        }
+    }
+    // VK_PROCESSKEY is a native IME-owned transition, without an app key identity.
+    if (value.virtual_key == win32_abi.VK_PROCESSKEY) {
+        app.keyboard.observeModifiers(fact.transition.mods);
+        return;
+    }
+    inline for (std.enums.values(ModifierSide)) |side| {
+        if (fact.transition.named == @as(?VT.NamedKey, @field(VT.NamedKey, @tagName(side)))) {
+            if (!value.pressed or !@field(value.modifiers, @tagName(side))) {
+                app.keyboard.observeModifiers(fact.transition.mods);
+                return;
+            }
+            fact.transition.action = holds.press(side, fact.transition.physical);
+        }
+    }
     for (0..value.repeat_count) |index| {
-        const action: VT.KeyAction = if (!value.pressed) .release else if (value.previously_down or index != 0) .repeat else .press;
-        const fact: key_input.Fact = .{
-            .transition = .{
-                .physical = physical_key,
-                .action = action,
-                .mods = .{ .effective = mods, .unattributed = mods },
-                .named = named,
-                .legacy_ascii = if (mods.control and !mods.alt) ascii else null,
-            },
-            .shortcut = if (mods.control and mods.alt or (named == null and !mods.control)) null else shortcut,
-        };
+        if (index != 0 and value.pressed) fact.transition.action = .repeat;
         // The operating system owns repeat timing and text messages.
         // zig-audit: acknowledge discard
         // reason: The shared route's repeat admission is for Wayland's explicit repeat timer.
@@ -167,6 +252,7 @@ fn focus(app: *App, focused: bool) !void {
     if (!focused) {
         try app.loseKeyboard();
         app.keyboard = .{};
+        app.win32_state.modifier_holds = .{};
         app.win32_state.pointer_buttons = 0;
         app.window.releasePointer() catch |failure| switch (failure) {
             error.PointerNotCaptured => {},
@@ -202,6 +288,7 @@ fn layoutChanged(app: *App) !void {
     try app.keyboard.releaseTerminal();
     app.keyboard.retireOverlay();
     app.keyboard = .{};
+    app.win32_state.modifier_holds = .{};
     app.retireFieldPresentation();
 }
 
@@ -261,6 +348,7 @@ fn input(app: *App) !bool {
             try focus(app, false);
             const snapshot = try app.window.inputSnapshot();
             try focus(app, snapshot.focused);
+            if (snapshot.focused) app.keyboard.observeModifiers(modifiers(snapshot.modifiers));
             app.report(failure);
             return false;
         } orelse return false;
@@ -401,6 +489,16 @@ test "Win32 app host preserves extended key identity and bounds repeats" {
     try std.testing.expectEqual(@as(?VT.NamedKey, .right_control), namedKey(value));
     value.extended = false;
     try std.testing.expectEqual(@as(?VT.NamedKey, .left_control), namedKey(value));
+    value.virtual_key = win32_abi.VK_UP;
+    value.scan_code = 0x48;
+    try std.testing.expectEqual(@as(?VT.NamedKey, .keypad_up), namedKey(value));
+    value.extended = true;
+    try std.testing.expectEqual(@as(?VT.NamedKey, .up), namedKey(value));
+    value.extended = false;
+    value.scan_code = 0;
+    try std.testing.expectEqual(@as(?VT.NamedKey, .up), namedKey(value));
+    value.virtual_key = win32_abi.VK_SHIFT;
+    try std.testing.expectEqual(@as(?VT.NamedKey, null), namedKey(value));
     value.repeat_count = repeat_limit + 1;
     var app: App = undefined;
     try std.testing.expectError(error.InputRepeatLimit, keyInput(&app, value));
@@ -460,4 +558,40 @@ test "Win32 app host composition is scoped to the exact editable occurrence" {
     transaction.preedit = .{};
     try app.applyWin32Composition(next_epoch, null, &transaction);
     try std.testing.expectEqualStrings("あb", app.rename_editor.?.bytes[0..app.rename_editor.?.len]);
+}
+
+test "Win32 app host modifier attribution preserves inherited and opposite sides" {
+    const state = modifiers(.{ .shift = true, .left_shift = true, .right_shift = true, .control = true, .caps_lock = true });
+    try std.testing.expect(state.effective.shift and state.effective.control and state.effective.caps_lock);
+    try std.testing.expectEqual(@as(u16, 1), state.sides.left_shift);
+    try std.testing.expectEqual(@as(u16, 1), state.sides.right_shift);
+    try std.testing.expect(!state.unattributed.shift and state.unattributed.control);
+}
+
+test "Win32 app host control chords retain the normalized key identity without fabricating text" {
+    var value: Key = .{ .virtual_key = 'A', .unshifted = 'A', .scan_code = 0x1e, .extended = false, .pressed = true, .previously_down = false, .system = false, .alt_context = false, .repeat_count = 1, .modifiers = .{ .control = true, .left_control = true } };
+    const fact = keyFact(value);
+    try std.testing.expectEqual(@as(?u7, 'a'), fact.transition.legacy_ascii);
+    try std.testing.expectEqual(key_input.Identity.printable('a', null, null), fact.transition.layout);
+    try std.testing.expectEqual(@as(u32, 0x1e), fact.transition.physical);
+    try std.testing.expectEqual(@as(u8, 0), fact.text_len);
+    value.modifiers.alt = true;
+    value.modifiers.right_alt = true;
+    const altgr = keyFact(value);
+    try std.testing.expect(altgr.transition.layout == null and altgr.transition.legacy_ascii == null and altgr.shortcut == null);
+    value.modifiers = .{};
+    const printable = keyFact(value);
+    try std.testing.expect(printable.transition.layout == null and printable.transition.legacy_ascii == null);
+}
+
+test "Win32 app host grouped modifier messages retain each observed side until snapshot release" {
+    var holds: ModifierHolds = .{};
+    try std.testing.expectEqual(VT.KeyAction.press, holds.press(.left_shift, 0x2a));
+    try std.testing.expectEqual(VT.KeyAction.press, holds.press(.right_shift, 0x36));
+    try std.testing.expectEqual(VT.KeyAction.repeat, holds.press(.right_shift, 0x36));
+    try std.testing.expectEqual(@as(?u32, 0x2a), holds.release(.left_shift, false));
+    try std.testing.expectEqual(@as(?u32, null), holds.release(.right_shift, true));
+    try std.testing.expectEqual(@as(?u32, null), holds.release(.left_shift, false));
+    try std.testing.expectEqual(@as(?u32, 0x36), holds.release(.right_shift, false));
+    try std.testing.expectEqual(@as(?u32, null), holds.release(.left_control, false));
 }

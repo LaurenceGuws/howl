@@ -351,6 +351,7 @@ pub const App = struct {
         closed: bool = false,
         drawable: bool = true,
         pointer_buttons: u8 = 0,
+        modifier_holds: @import("win32_host.zig").ModifierHolds = .{},
     };
     wayland: if (win32) void else WaylandState = if (win32) {} else .{},
     win32_state: if (win32) Win32State else void = if (win32) .{} else {},
