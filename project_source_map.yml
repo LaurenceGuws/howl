@@ -95,8 +95,9 @@ experimental:
     and shared horse configurations; its process-mod dependency never enters
     runtime modules.
     qualification/ owns opt-in native Win32 foreground scenario execution,
-    bounded candidate job and independent console/clipboard witnesses. Its
-    mechanisms and test data never enter the application runtime.
+    bounded candidate job, scoped keyboard/layout and IME ownership, independent
+    console and clipboard witnesses and client RGB observations. Its mechanisms
+    and test data never enter the application runtime.
     Rename and Find use the field_policy.zig lifecycle and logical
     key policy. field_presentation.zig borrows the exact Wattle path-backed
     painter, retaining visual lines, source mapping, selection/preedit

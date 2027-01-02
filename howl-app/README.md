@@ -389,11 +389,14 @@ actual candidate and controller together (also available at the workspace root):
 zig build test-build:qualification -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 ```
 
-On a dedicated interactive Windows desktop, run from the installed `bin`
-directory with explicit permission to replace its clipboard:
+On a dedicated interactive Windows desktop, run the selected scenario from
+the installed `bin` directory. The clipboard and IME scenarios require
+explicit permission to replace the clipboard contents:
 
 ```powershell
+.\howl-qualify-win32.exe .\howl-app.exe --keyboard
 .\howl-qualify-win32.exe .\howl-app.exe --clipboard-disposable
+.\howl-qualify-win32.exe .\howl-app.exe --ime --clipboard-disposable
 ```
 
 The controller launches the exact candidate in a kill-on-close Windows job,
@@ -406,10 +409,16 @@ focus loss, editor copy/cut/paste, and terminal selection copy. Independent
 Unicode markers establish input progress after refusals. The controller
 retires its job, the test clipboard occurrence and the temporary directory.
 Normal `test` runs do not inject input or replace the desktop clipboard.
-The native qualification executable is built with Zig code generation and
-linking, independently of the candidate's font linker requirements. Native
-keyboard-layout and physical IME scenarios still have separate qualification
-evidence and will join this graph as their scenarios are migrated.
+The keyboard scenario exercises negotiated enhanced and basic reporting,
+legacy numeric and application keypads, modifier sides, repeat/release,
+native Alt-number and system commands, dead keys, AltGr, Russian identities
+and Unicode packets. It loads only the exact temporary layout handles needed
+and verifies retirement against the initial layout inventory and lock states.
+The IME scenario uses an already installed Japanese input method, compares
+independent client RGB preedit captures, checks the exact committed console
+scalar and editor title, and verifies composition retirement across tabs.
+The native qualification executable uses Zig code generation and linking,
+independently of the candidate's font linker requirements.
 
 The Windows host admits native committed text, conventional named keys and
 ASCII control shortcuts, printable and navigation keypad identities, pointer gestures and

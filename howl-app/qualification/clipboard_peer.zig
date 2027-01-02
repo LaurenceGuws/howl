@@ -2,13 +2,9 @@
 const std = @import("std");
 const abi = @import("win32-abi");
 const platform = @import("wattle_platform");
+const desktop = @import("desktop.zig");
 
-/// Resource retirement is a proof invariant.
-pub fn require(ok: bool) void {
-    // zig-audit: acknowledge panic
-    // reason: The qualification owns these native resources exclusively; failed retirement invalidates the proof.
-    if (!ok) @panic("Win32 qualification resource retirement failed");
-}
+const require = desktop.require;
 
 /// Supply valid text through the real Wattle platform owner.
 pub fn publish(hwnd: abi.HWND, value: []const u8) !void {
@@ -58,6 +54,16 @@ pub fn expectText(hwnd: abi.HWND, expected: []const u16) !void {
     const bytes: [*]const u8 = @ptrCast(locked);
     const length = expected.len * 2;
     if (!std.mem.eql(u8, bytes[0..length], std.mem.sliceAsBytes(expected)) or bytes[length] != 0 or bytes[length + 1] != 0) return error.ClipboardMismatch;
+}
+
+/// Wait for actual publication by the exact HWND and clipboard close.
+pub fn waitOwner(io: std.Io, hwnd: abi.HWND) !void {
+    const deadline = abi.GetTickCount64() + 3000;
+    while (abi.GetTickCount64() < deadline) {
+        if (abi.GetClipboardOwner() == hwnd and abi.GetOpenClipboardWindow() == null) return;
+        try desktop.pause(io, 20);
+    }
+    return error.ClipboardOwnerDeadline;
 }
 
 /// Clear only the clipboard occurrence belonging to the canary's own HWNDs.

@@ -199,7 +199,7 @@ pub fn build(b: *std.Build) void {
         qualification.addImport("win32-abi", root.import_table.get("win32_window_abi").?);
         qualification.addImport("wattle_platform", root.import_table.get("wattle_platform").?);
         qualification.addImport("debug", b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug"));
-        for ([_][]const u8{ "user32", "kernel32" }) |name| qualification.linkSystemLibrary(name, .{});
+        for ([_][]const u8{ "user32", "kernel32", "imm32", "gdi32" }) |name| qualification.linkSystemLibrary(name, .{});
         const executable = b.addExecutable(.{ .name = "howl-qualify-win32", .root_module = qualification, .use_llvm = false, .use_lld = false });
         const qualification_build = b.step("test-build:qualification", "Build Howl and the native foreground qualification executable");
         qualification_build.dependOn(&b.addInstallArtifact(app, .{}).step);
